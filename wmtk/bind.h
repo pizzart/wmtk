@@ -27,6 +27,10 @@ bool wmtk_overlay_visible();
 // wmtk_frame once per frame, on the main thread.
 void tick_deferred(sol::state& lua);
 
+// Per-frame upkeep for wmtk.teleport_engine's spawn snapshot/restore. Called
+// from wmtk_frame once per frame, on the main thread.
+void tick_teleport();
+
 // Installs the JMP+code-cave hook on the engine's command parser
 // (sub_476580) so every TSC/console command line is observed. Called from
 // register_all once scripts load; safe to call again (no-ops once installed).

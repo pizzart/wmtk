@@ -223,6 +223,33 @@ function coop.teleport(x, y, z, slot)
 	return wmtk.teleport(tonumber(x), tonumber(y), tonumber(z), slot and tonumber(slot) - 1 or nil)
 end
 
+-- Teleport through the game's own teleport request (does not rubber-band).
+-- Enables dat_8d07ac ("ActiveTeleport"), queues agent+0xd70 = 1 and the
+-- destination at agent+0xd74/d78/d7c; the engine's PlayerMove_G::vfunc_13
+-- applies it on the next move update via sub_5eb330 (hard SetTransform).
+--   coop.teleport_engine(x, y, z)                     -> all active players
+--   coop.teleport_engine(x, y, z, slot)               -> one player (1-based)
+--   coop.teleport_engine(x, y, z, slot, true)         -> ... and set the
+--                                                        respawn point there
+-- set_spawn defaults to false: the pawn's spawn/checkpoint transform
+-- (pawn+0xfc/+0x108) is snapshotted by the C++ binding and restored once the
+-- engine consumed the request, so respawning stays where it was.
+-- Returns the number of players queued (-1 on failure).
+function coop.teleport_engine(x, y, z, slot, set_spawn)
+	local s = slot and tonumber(slot) or nil
+	local done = wmtk.teleport_engine(tonumber(x), tonumber(y), tonumber(z),
+		s and (s - 1) or nil, set_spawn and true or false)
+	return done
+end
+
+-- Per-player helper for the coop mod: teleport player number `slot` (1-based).
+function coop.teleport_player(slot, x, y, z, set_spawn)
+	return coop.teleport_engine(x, y, z, slot, set_spawn)
+end
+
+-- Debug/inspection helpers (tp_status, players, debug_player, scans, dumps,
+-- hexdump, poke_*) live in mods/debug.lua as dbg.*.
+
 function coop.status()
 	local w = current_world() or "?"
 	return string.format("wmtk: state=%s players=%d world=%s", S.state, S.players, w)

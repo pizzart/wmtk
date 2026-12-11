@@ -10,6 +10,10 @@
 //   wmtk.engine_ready()                true once script/level globals are live
 //   wmtk.teleport(x,y,z[,slot])        move player(s) to a position; returns
 //                                      count teleported (-1 on failure)
+//   wmtk.teleport_engine(x,y,z[,slot[,set_spawn]])
+//                                      teleport via the engine's own request
+//                                      (no rubber-band); set_spawn = make the
+//                                      destination the respawn point
 //   wmtk.addr(name)                    runtime VA of a named global/function
 //   wmtk.ptr(name)                     dereferenced pointer of a named global
 //   (0 if null) wmtk.mem.read_u8/u16/u32/i32/f32/f64/ptr/str/bytes(addr, ...)
@@ -451,34 +455,125 @@ void set_world_impl(sol::optional<std::string> name) {
 }
 
 // ---------------------------------------------------------------------------
-// Teleport — replicates the engine's own MovePlayerTo debug command
-// (handler sub_6B9EB0, registered by sub_6B9F70).
+// Per-slot player access — the same walk the engine does in sub_6b3740
+// (the generic "give me player N" helper, 313 callers) and sub_6b2240
+// ("how many players are active").
 //
-// Per player slot the command walks a handle chain and pokes a pending-move
-// request that the agent update consumes on the next frame:
-//   slot handle  = *(split_mgr+0x1c)[i]          (count = *(split_mgr+0x18)>>14)
-//   player obj   = resolve_handle(level, &slot[i])
-//   mid obj      = resolve_handle(level, *(player+0x128))  // +0x128 holds a
-//                 // pointer to the handle, not the handle itself
-//   move obj     = resolve_handle(level, mid+0x70)        // handle inline
-//   move+0xd70   = 1 (request flag, cleared by consumer sub_613354)
-//   move+0xd74   = x   (float)
-//   move+0xd78   = y   (float)
-//   move+0xd7c   = z   (float)
-// ---------------------------------------------------------------------------
+//   split_mgr+0x18 >> 14   number of loaded WORLDS (packed count)  <-- NOT players
+//   split_mgr+0x1c         array of world handles
+//   world        = resolve_handle(level, &worldHandles[i])
+//   world+0x164  = number of PLAYERS in that world (sub_6b2240 reads exactly
+//                  this from world[0])
+//   world+0x128  = pointer to the per-slot handle array (one dword per player)
+//   mid          = resolve_handle(level, world+0x128 + slot*4)  <-- slot index!
+//   move agent   = resolve_handle(level, mid+0x70)        (PlayerMove_G)
+//   pawn         = *(agent+0x4a4)                         (P_WALLE)
+//   entity       = resolve_handle(level, pawn+0x58)
+//
+// Earlier versions used world+0x128 with the slot *ignored* and treated
+// split_mgr+0x18>>14 as the player count, so only slot 0 of the first world
+// (i.e. player 1) was ever addressed — the reason multiplayer teleports only
+// moved the first player.
+constexpr int k_max_players = 4; // engine MAX_NUMBER_OF_PLAYERS
 
-// Returns the number of player slots teleported, or -1 on bad args/state.
-int teleport_impl(double x, double y, double z, sol::optional<int> slot) {
+// The engine's player-N accessor (sub_6b3740 @ 0x6b3740): scan the loaded
+// worlds and return the first live player object at index `slot0`.
+// `world_out` (optional) receives the world object that owned it.
+uint32_t find_player_mid(int slot0, uintptr_t *world_out) {
+  if (world_out != nullptr)
+    *world_out = 0;
+  if (slot0 < 0 || slot0 >= k_max_players)
+    return 0;
   if (!we::engine_ready() || we::split_mgr() == nullptr ||
       we::resolve_handle == nullptr)
-    return -1;
+    return 0;
 
   const uintptr_t sm = reinterpret_cast<uintptr_t>(we::split_mgr());
   uint32_t packed = 0, arr = 0;
   if (!mem_read<uint32_t>(sm + 0x18, packed) ||
       !mem_read<uint32_t>(sm + 0x1c, arr) || arr == 0)
-    return -1;
-  const int count = static_cast<int>(packed >> 14);
+    return 0;
+  const int worlds = static_cast<int>(packed >> 14);
+  for (int w = 0; w < worlds; ++w) {
+    const uint32_t world = we::resolve_handle(
+        we::level(), reinterpret_cast<const uint32_t *>(arr + w * 4));
+    if (world == 0)
+      continue;
+    uint32_t slots = 0;
+    if (!mem_read<uint32_t>(world + 0x128, slots) || slots == 0)
+      continue;
+    const uintptr_t entry = slots + static_cast<uintptr_t>(slot0) * 4;
+    uint32_t handle = 0;
+    if (!mem_read<uint32_t>(entry, handle) || handle == 0)
+      continue;
+    const uint32_t mid = we::resolve_handle(
+        we::level(), reinterpret_cast<const uint32_t *>(entry));
+    if (mid != 0) {
+      if (world_out != nullptr)
+        *world_out = world;
+      return mid;
+    }
+  }
+  return 0;
+}
+
+// Returns the number of active players (0 when the level isn't live).
+// Primary source is world+0x164 (what sub_6b2240 returns); if that looks
+// wrong we count the live slots instead.
+int player_count_impl() {
+  if (we::engine_ready() && we::split_mgr() != nullptr &&
+      we::resolve_handle != nullptr) {
+    const uintptr_t sm = reinterpret_cast<uintptr_t>(we::split_mgr());
+    uint32_t packed = 0, arr = 0;
+    if (mem_read<uint32_t>(sm + 0x18, packed) &&
+        mem_read<uint32_t>(sm + 0x1c, arr) && arr != 0 &&
+        (packed >> 14) != 0) {
+      const uint32_t world = we::resolve_handle(
+          we::level(), reinterpret_cast<const uint32_t *>(arr));
+      uint32_t n = 0;
+      if (world != 0 && mem_read<uint32_t>(world + 0x164, n) && n > 0 &&
+          n <= static_cast<uint32_t>(k_max_players))
+        return static_cast<int>(n);
+    }
+  }
+  // Fallback: count the contiguous live slots (player 1 must exist).
+  int n = 0;
+  while (n < k_max_players && find_player_mid(n, nullptr) != 0)
+    ++n;
+  return n;
+}
+
+// Resolve the per-slot object chain shared by teleport_impl,
+// teleport_engine_impl and debug_player_impl. `slot0` is 0-based.
+// Returns false when any link fails. Out-params are runtime addresses (0 on
+// failure for that link).
+bool player_chain(int slot0, uintptr_t &player, uintptr_t &mid,
+                  uintptr_t &agent, uintptr_t &entity) {
+  player = mid = agent = entity = 0;
+  const uint32_t mid_obj = find_player_mid(slot0, &player);
+  if (mid_obj == 0)
+    return false;
+  mid = mid_obj;
+
+  const uint32_t ag = we::resolve_handle(
+      we::level(), reinterpret_cast<const uint32_t *>(mid_obj + 0x70));
+  if (ag == 0)
+    return false;
+  agent = ag;
+
+  // The mover entity: *(agent+0x4a4) is a pointer whose +0x58 holds a handle
+  // (sub_613354: sub_586a70(level, *(v8+0x4a4)+0x58) -> goal object).
+  uint32_t p4a4 = 0;
+  if (mem_read<uint32_t>(agent + 0x4a4, p4a4) && p4a4 != 0) {
+    entity = we::resolve_handle(
+        we::level(), reinterpret_cast<const uint32_t *>(p4a4 + 0x58));
+  }
+  return true;
+}
+
+// Returns the number of player slots teleported, or -1 on bad args/state.
+int teleport_impl(double x, double y, double z, sol::optional<int> slot) {
+  const int count = player_count_impl();
   if (count <= 0)
     return -1;
 
@@ -489,40 +584,293 @@ int teleport_impl(double x, double y, double z, sol::optional<int> slot) {
 
   int done = 0;
   for (int i = first; i <= last; ++i) {
-    const uintptr_t slot_ptr = arr + i * 4;
-    uint32_t handle = 0;
-    if (!mem_read<uint32_t>(slot_ptr, handle) || handle == 0)
-      continue;
-    const uint32_t player = we::resolve_handle(
-        we::level(), reinterpret_cast<const uint32_t *>(slot_ptr));
-    if (player == 0)
+    uintptr_t player = 0, mid = 0, agent = 0, entity = 0;
+    if (!player_chain(i, player, mid, agent, entity) || agent == 0)
       continue;
 
-    // player+0x128 is a pointer to the next handle dword (verified in
-    // sub_6B9EB0: ADD EAX,0x124 / MOV EAX,[EAX+4] / PUSH EAX).
-    uint32_t h2ptr = 0;
-    if (!mem_read<uint32_t>(player + 0x128, h2ptr) || h2ptr == 0)
-      continue;
-    const uint32_t mid = we::resolve_handle(
-        we::level(), reinterpret_cast<const uint32_t *>(h2ptr));
-    if (mid == 0)
-      continue;
-    const uint32_t obj = we::resolve_handle(
-        we::level(), reinterpret_cast<const uint32_t *>(mid + 0x70));
-    if (obj == 0)
+    // Authoritative position node (CreaturesMove_G::vfunc_13 @ 0x5efb10):
+    //   node = *(*(agent + 0x4a8) + 0x78); pos at node + 0x30/0x34/0x38.
+    uint32_t p4a8 = 0, node = 0;
+    if (!mem_read<uint32_t>(agent + 0x4a8, p4a8) || p4a8 == 0 ||
+        !mem_read<uint32_t>(p4a8 + 0x78, node) || node == 0)
       continue;
 
     const float fx = static_cast<float>(x);
     const float fy = static_cast<float>(y);
     const float fz = static_cast<float>(z);
-    if (!mem_write<uint8_t>(obj + 0xd70, 1) ||
-        !mem_write<float>(obj + 0xd74, fx) ||
-        !mem_write<float>(obj + 0xd78, fy) ||
-        !mem_write<float>(obj + 0xd7c, fz))
+    if (!mem_write<float>(node + 0x30, fx) ||
+        !mem_write<float>(node + 0x34, fy) ||
+        !mem_write<float>(node + 0x38, fz))
       continue;
     ++done;
   }
   return done;
+}
+
+// ---------------------------------------------------------------------------
+// Engine teleport — the game's OWN teleport request, the one used by its
+// DUMMY_TELEP / GotoDummyTeleport route (PlayerMove_G::vfunc_13 @ 0x612480).
+//
+// The request is consumed inside PlayerMove_G::vfunc_13, gated on the byte
+// dat_8d07ac (0x8d07ac), which ONLY the TSC command "ActiveTeleport"
+// (handler sub_6a6640 @ 0x6a6640) toggles — so nothing in normal gameplay
+// leaves it enabled.
+//
+// Request fields on the move agent (= our `agent` from player_chain):
+//   agent+0xd70 = 1                 pending teleport (consumed next update)
+//   agent+0xd74/0xd78/0xd7c = x,y,z destination floats
+//   agent+0xd74 is read even when no DUMMY_TELEP entity exists in the level
+//   (0x61339c: only the 0xd70 flag is required).
+//
+// The update then compares the destination against the "current position"
+// mirror (dat_8f4968/6c/70) and, when the target is far enough away, calls
+//   sub_5eb330(entity, &target_pos, &target_quat)   @ 0x5eb330
+// which is the engine's hard SetTransform:
+//   pawn   = resolve(agent+0x4a4) -> +0xfc pos, +0x108 quat
+//   pawn+0xbc = 1
+//   entity+0xb0..0xb8 = pos, entity+0xa0..0xac = quat
+//   sub_5edd20(entity, pos, quat, 1,1,1)  -> normalize quat, sub_417440
+//     (node wrapper rot), sub_416d90 (commit), entity+0x93d = 1
+// The +0x93d "teleported" flag / +0x92c/+0x92e resets are what make the move
+// agent accept the position instead of pulling it back to its integrated
+// state, which is why a raw node+0x30 write rubber-bands and this does not.
+//
+// Quaternion source: when no DUMMY_TELEP node is found the update fills the
+// rotation from the globals dat_8cdbd8/dc/e0/e4 (current player rotation), so
+// the player keeps its facing.
+//
+// SPAWN: sub_5eb330 also writes the pawn's stored spawn/checkpoint transform
+// (pawn+0xfc pos3, pawn+0x108 quat4). The engine's respawn helper
+// (sub_6d1a70 @0x6d1a70) reads exactly those fields when it respawns a player,
+// so every engine teleport moves the respawn point unless we put it back.
+// `set_spawn == false` (default) snapshots the eight floats before queueing and
+// restores them as soon as the request has been consumed (agent+0xd70 != 1),
+// which is detected per frame in tick_teleport(). `set_spawn == true` keeps the
+// engine behaviour: the destination becomes the new respawn point.
+
+// Spawn transform saved from a not-yet-consumed teleport request.
+struct spawn_restore {
+  uintptr_t pawn;
+  uintptr_t agent;
+  float pos[3];  // pawn+0xfc/0x100/0x104
+  float quat[4]; // pawn+0x108/0x10c/0x110/0x114
+  int frames;    // frames waited for the request to be consumed
+};
+
+std::vector<spawn_restore> g_spawn_restores;
+
+// Requests that have been queued but not yet consumed by the engine.
+// Kept for the shared teleport cooldown: dat_8d07b4 (see pmove_v13.c line 487)
+// is one global 1.0s timer for ALL PlayerMove_G agents — the first player to
+// consume a request sets it to 1.0, so without clearing it the other players
+// would teleport one second apart (one per second).
+struct pending_tp {
+  uintptr_t agent;
+  int frames;
+};
+
+std::vector<pending_tp> g_pending_tps;
+
+constexpr int k_spawn_restore_timeout = 300; // ~5s at 60fps
+
+void queue_pending_tp(uintptr_t agent) {
+  for (auto &e : g_pending_tps) {
+    if (e.agent == agent) {
+      e.frames = 0;
+      return;
+    }
+  }
+  g_pending_tps.push_back({agent, 0});
+}
+
+void queue_spawn_restore(uintptr_t pawn, uintptr_t agent) {
+  spawn_restore r{};
+  r.pawn = pawn;
+  r.agent = agent;
+  for (int i = 0; i < 3; ++i)
+    mem_read<float>(pawn + 0xfc + i * 4, r.pos[i]);
+  for (int i = 0; i < 4; ++i)
+    mem_read<float>(pawn + 0x108 + i * 4, r.quat[i]);
+  r.frames = 0;
+  for (auto &e : g_spawn_restores) {
+    if (e.pawn == pawn) { // re-requested before consumption: keep the original
+      e.agent = agent;
+      return;
+    }
+  }
+  g_spawn_restores.push_back(r);
+}
+
+void restore_spawn(const spawn_restore &r) {
+  for (int i = 0; i < 3; ++i)
+    mem_write<float>(r.pawn + 0xfc + i * 4, r.pos[i]);
+  for (int i = 0; i < 4; ++i)
+    mem_write<float>(r.pawn + 0x108 + i * 4, r.quat[i]);
+}
+
+// Returns the number of player slots requested, or -1 on bad args/state.
+int teleport_engine_impl(double x, double y, double z, sol::optional<int> slot,
+                         sol::optional<bool> set_spawn) {
+  const int count = player_count_impl();
+  if (count <= 0)
+    return -1;
+
+  const int first = slot.value_or(0);
+  const int last = slot.has_value() ? first : count - 1;
+  if (first < 0 || last >= count)
+    return -1;
+
+  // ActiveTeleport: enable the engine teleport branch.
+  const uintptr_t active = reinterpret_cast<uintptr_t>(we::at(0x8d07ac));
+  mem_write<uint8_t>(active, 1);
+
+  const float fx = static_cast<float>(x);
+  const float fy = static_cast<float>(y);
+  const float fz = static_cast<float>(z);
+  const bool keep_spawn = !set_spawn.value_or(false);
+
+  int done = 0;
+  for (int i = first; i <= last; ++i) {
+    uintptr_t player = 0, mid = 0, agent = 0, entity = 0;
+    if (!player_chain(i, player, mid, agent, entity) || agent == 0)
+      continue;
+
+    uint32_t pawn = 0;
+    if (keep_spawn && mem_read<uint32_t>(agent + 0x4a4, pawn) && pawn != 0)
+      queue_spawn_restore(pawn, agent);
+
+    if (!mem_write<float>(agent + 0xd74, fx) ||
+        !mem_write<float>(agent + 0xd78, fy) ||
+        !mem_write<float>(agent + 0xd7c, fz))
+      continue;
+    if (!mem_write<uint8_t>(agent + 0xd70, 1))
+      continue;
+    queue_pending_tp(agent);
+    ++done;
+  }
+  return done;
+}
+
+// Per-frame upkeep for the teleport path. Called from wmtk_frame (main thread).
+//  1. drops consumed/timed-out requests from g_pending_tps and keeps the shared
+//     teleport cooldown dat_8d07b4 at 0 while any request is still pending, so
+//     every player teleports on the next move update instead of one per second;
+//  2. puts the saved spawn transform back once the engine consumed a request.
+void tick_teleports() {
+  if (!g_pending_tps.empty()) {
+    for (size_t i = g_pending_tps.size(); i-- > 0;) {
+      pending_tp &p = g_pending_tps[i];
+      uint8_t flag = 0;
+      const bool readable = mem_read<uint8_t>(p.agent + 0xd70, flag);
+      ++p.frames;
+      if ((readable && flag != 1) || p.frames > k_spawn_restore_timeout)
+        g_pending_tps.erase(g_pending_tps.begin() + static_cast<long>(i));
+    }
+    if (!g_pending_tps.empty()) {
+      // PMove vfunc_13: `dat_8d07b4 -= dt; if (0 < dat_8d07b4) return;`
+      // It is global (shared by every player agent) and set to 1.0 whenever a
+      // teleport is applied. Zeroing it while our requests are pending lets
+      // all players be moved in the same update.
+      mem_write<float>(reinterpret_cast<uintptr_t>(we::at(0x8d07b4)), 0.0f);
+    }
+  }
+  for (size_t i = g_spawn_restores.size(); i-- > 0;) {
+    spawn_restore &r = g_spawn_restores[i];
+    uint8_t pending = 0;
+    const bool readable = mem_read<uint8_t>(r.agent + 0xd70, pending);
+    ++r.frames;
+    // pending == 0: the engine applied the transform (it clears the flag in
+    // the same block that calls sub_5eb330), so restoring now is safe.
+    if ((readable && pending != 1) || r.frames > k_spawn_restore_timeout) {
+      restore_spawn(r);
+      g_spawn_restores.erase(g_spawn_restores.begin() + static_cast<long>(i));
+    }
+  }
+}
+
+// Debug dump of the per-slot player object chain and candidate position
+// fields, for finding the authoritative transform offset empirically.
+// Returns a table: {ok, world, mid, agent, entity, p4a4, mirror={x,y,z},
+//                  ent_t={x,y,z}, ent_direct={x,y,z}}
+// `world` is the streamed-world object that holds the per-slot player handle
+// array; `mid` is the player object for this slot inside it.
+sol::table debug_player_impl(sol::this_state ts, int slot0) {
+  sol::state_view lua(ts);
+  sol::table t = lua.create_table();
+  t["ok"] = false;
+  uintptr_t player = 0, mid = 0, agent = 0, entity = 0;
+  if (!player_chain(slot0, player, mid, agent, entity))
+    return t;
+  t["ok"] = true;
+  t["world"] = static_cast<double>(player);
+  t["mid"] = static_cast<double>(mid);
+  t["agent"] = static_cast<double>(agent);
+  t["entity"] = static_cast<double>(entity);
+  t["count"] = player_count_impl();
+
+  uint32_t p4a4 = 0;
+  mem_read<uint32_t>(agent + 0x4a4, p4a4);
+  t["p4a4"] = static_cast<double>(p4a4);
+
+  // "Current position" mirror globals used by camera/LOD/AI code.
+  sol::table mirror = lua.create_table();
+  const uintptr_t posbase = reinterpret_cast<uintptr_t>(we::at(0x8f4968));
+  for (int i = 0; i < 3; ++i) {
+    float f = 0;
+    mem_read<float>(posbase + i * 4, f);
+    mirror[i + 1] = f;
+  }
+  t["mirror"] = mirror;
+
+  if (entity != 0) {
+    // Candidate A: entity -> +0x78 pointer -> +0x30/0x34/0x38 floats
+    // (the pattern used for dummy/spawn position reads in sub_613354).
+    uint32_t t78 = 0;
+    if (mem_read<uint32_t>(entity + 0x78, t78) && t78 != 0) {
+      sol::table tp = lua.create_table();
+      for (int i = 0; i < 3; ++i) {
+        float f = 0;
+        mem_read<float>(t78 + 0x30 + i * 4, f);
+        tp[i + 1] = f;
+      }
+      t["ent_t"] = tp;
+      t["ent_t_ptr"] = static_cast<double>(t78);
+    }
+    // Candidate B: floats directly at entity+0x30/0x34/0x38.
+    sol::table dp = lua.create_table();
+    for (int i = 0; i < 3; ++i) {
+      float f = 0;
+      mem_read<float>(entity + 0x30 + i * 4, f);
+      dp[i + 1] = f;
+    }
+    t["ent_direct"] = dp;
+  }
+
+  // Authoritative position (from CreaturesMove_G::vfunc_13 @ 0x5efb10):
+  //   node = *(*(agent + 0x4a8) + 0x78);  pos = node + 0x30/0x34/0x38
+  // copied each frame into agent+0x9e8/0x9ec/0x9f0.
+  uint32_t p4a8 = 0, node = 0;
+  if (mem_read<uint32_t>(agent + 0x4a8, p4a8) && p4a8 != 0 &&
+      mem_read<uint32_t>(p4a8 + 0x78, node) && node != 0) {
+    sol::table tp = lua.create_table();
+    for (int i = 0; i < 3; ++i) {
+      float f = 0;
+      mem_read<float>(node + 0x30 + i * 4, f);
+      tp[i + 1] = f;
+    }
+    t["auth"] = tp;
+    t["auth_node"] = static_cast<double>(node);
+    // dump 0x60 bytes around the position for velocity/neighbor analysis
+    sol::table around = lua.create_table();
+    for (int i = -8; i < 16; ++i) {
+      float f = 0;
+      mem_read<float>(node + 0x30 + i * 4, f);
+      around[i + 9] = f;
+    }
+    t["auth_around"] = around;
+  }
+  t["p4a8"] = static_cast<double>(p4a8);
+  return t;
 }
 
 // ---------------------------------------------------------------------------
@@ -925,6 +1273,11 @@ bool pop_tsc_command(std::string &out) {
 
 namespace wmtk_bind {
 
+// Per-frame upkeep for the engine teleport binding: restores the spawn
+// transform saved by wmtk.teleport_engine(..., set_spawn=false) once the
+// engine has consumed the queued request. Main thread only.
+void tick_teleport() { tick_teleports(); }
+
 // Resumes every deferred coroutine that is due. Called once per frame from
 // wmtk_frame (next to on_frame). Runs on the main thread — same constraint
 // as on_frame: no ImGui widget calls here.
@@ -1018,12 +1371,33 @@ void register_all(sol::state &lua) {
   wmtk.set_function("remove_all_dialogs",
                     []() { return clear_dialog_agents(); });
   wmtk.set_function("engine_ready", []() { return we::engine_ready(); });
+  // Number of active players in the current level (engine sub_6b2240).
+  // NOTE: split_mgr+0x18>>14 is the *world* count, not the player count.
+  wmtk.set_function("player_count", []() { return player_count_impl(); });
   // Teleport players to x,y,z (engine MovePlayerTo semantics).
-  // slot: optional 0-based index into the split_mgr player array;
-  // omitted = all active players. Returns count teleported, -1 on failure.
+  // slot: optional 0-based player index; omitted = all active players.
+  // Returns count teleported, -1 on failure.
   wmtk.set_function("teleport", [](double x, double y, double z,
                                    sol::optional<int> slot) {
     return teleport_impl(x, y, z, slot);
+  });
+  // Teleport through the game's own request path (does not rubber-band).
+  // Enables the engine's ActiveTeleport branch (dat_8d07ac) and queues the
+  // pending move on the move agent (agent+0xd70/0xd74/d78/d7c); the engine's
+  // PlayerMove_G::vfunc_13 performs sub_5eb330 (hard SetTransform) next tick.
+  //   x, y, z   destination
+  //   slot      0-based player index, nil = every active player
+  //   set_spawn true = the destination also becomes the respawn point
+  //             (engine default behaviour), false/nil = keep the old spawn
+  // Returns count queued, -1 on failure.
+  wmtk.set_function("teleport_engine",
+                    [](double x, double y, double z, sol::optional<int> slot,
+                       sol::optional<bool> set_spawn) {
+                      return teleport_engine_impl(x, y, z, slot, set_spawn);
+                    });
+  // Debug dump of the player object chain + candidate position fields.
+  wmtk.set_function("debug_player", [](sol::this_state ts, int slot) {
+    return debug_player_impl(ts, slot);
   });
   wmtk.set_function("overlay_open", []() { return wmtk_overlay_visible(); });
   wmtk.set_function("test_log", [](const char *msg) {
@@ -1174,6 +1548,74 @@ void register_all(sol::state &lua) {
     memcpy(s.data(), reinterpret_cast<const void *>(addr),
            static_cast<size_t>(n));
     return s;
+  });
+
+  // Scans all committed writable regions for a run of three values near
+  // (x,y,z). kind: "f32" or "f64". Returns {addrs={...}, count=N, capped=bool}.
+  auto scan_pattern = [&](double x, double y, double z, double tol,
+                          const char *kind) {
+    sol::table t = lua.create_table();
+    sol::table addrs = lua.create_table();
+    const bool is_f64 = std::strcmp(kind, "f64") == 0;
+    const size_t esz = is_f64 ? 8 : 4;
+    const double lo_x = x - tol, hi_x = x + tol;
+    const double lo_y = y - tol, hi_y = y + tol;
+    const double lo_z = z - tol, hi_z = z + tol;
+    size_t count = 0, kept = 0;
+    const size_t kMaxKeep = 65536;
+
+    uintptr_t addr = 0x10000;
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (addr < 0x7FFE0000 &&
+           VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi,
+                        sizeof(mbi)) != 0) {
+      uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) +
+                       mbi.RegionSize;
+      const bool readable =
+          mbi.State == MEM_COMMIT &&
+          (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY |
+                          PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) &&
+          !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+      if (readable && mbi.RegionSize >= esz * 3) {
+        const unsigned char *p =
+            reinterpret_cast<const unsigned char *>(mbi.BaseAddress);
+        const size_t n = mbi.RegionSize / esz;
+        for (size_t i = 0; i + 2 < n; ++i) {
+          double a, b, c;
+          if (is_f64) {
+            const double *d = reinterpret_cast<const double *>(p);
+            a = d[i]; b = d[i + 1]; c = d[i + 2];
+          } else {
+            const float *f = reinterpret_cast<const float *>(p);
+            a = f[i]; b = f[i + 1]; c = f[i + 2];
+          }
+          if (a >= lo_x && a <= hi_x && b >= lo_y && b <= hi_y &&
+              c >= lo_z && c <= hi_z) {
+            ++count;
+            if (kept < kMaxKeep) {
+              addrs[kept + 1] = static_cast<double>(
+                  reinterpret_cast<uintptr_t>(mbi.BaseAddress) +
+                  i * esz);
+              ++kept;
+            }
+          }
+        }
+      }
+      addr = next > addr ? next : addr + 0x1000;
+    }
+    t["addrs"] = addrs;
+    t["count"] = static_cast<double>(count);
+    t["kept"] = static_cast<double>(kept);
+    t["capped"] = count > kept;
+    return t;
+  };
+  mem.set_function("scan_f32", [scan_pattern](double x, double y, double z,
+                                              sol::optional<double> tol) {
+    return scan_pattern(x, y, z, tol.value_or(0.5), "f32");
+  });
+  mem.set_function("scan_f64", [scan_pattern](double x, double y, double z,
+                                              sol::optional<double> tol) {
+    return scan_pattern(x, y, z, tol.value_or(0.5), "f64");
   });
 
   mem.set_function("write_u8", [](sol::object a, sol::object v) {

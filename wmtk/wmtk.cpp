@@ -365,8 +365,11 @@ void load_mods_directory(const std::wstring &mods_dir_w) {
   std::sort(files.begin(), files.end());
   for (const auto &f : files) {
     std::wstring full = join_path(mods_dir_w, f.c_str());
-    SPDLOG_INFO("wmtk: loading mod {}", wide_to_utf8(full.c_str()));
-    run_lua_file(wide_to_utf8(full.c_str()));
+    SPDLOG_DEBUG("wmtk: loading mod {}", wide_to_utf8(full.c_str()));
+    boolean status = run_lua_file(wide_to_utf8(full.c_str()));
+    if (status) {
+      SPDLOG_INFO("wmtk: mod {} loaded", wide_to_utf8(full.c_str()));
+    }
   }
 }
 
@@ -406,8 +409,8 @@ void ensure_scripts_loaded() {
   sol::object fn = lua["wmtk"]["hooks"]["on_init"];
   if (!fn.is<sol::function>())
     fn = lua["wmtk"]["on_init"];
-  SPDLOG_INFO("wmtk: on_init present={} type={}", fn.valid(),
-              fn.is<sol::function>() ? "function" : "other");
+  SPDLOG_DEBUG("wmtk: on_init present={} type={}", fn.valid(),
+               fn.is<sol::function>() ? "function" : "other");
   if (fn.is<sol::function>()) {
     sol::protected_function pf = fn;
     auto r = pf();
@@ -1486,6 +1489,7 @@ void lua_frame_tick(double dt) {
     return;
   call_lua("on_frame", dt);
   wmtk_bind::tick_deferred(theLua());
+  wmtk_bind::tick_teleport();
 
   // Drain TSC command lines observed by the sub_476580 hook. Cap per frame
   // so a command burst can't stall the frame; the rest drain on subsequent

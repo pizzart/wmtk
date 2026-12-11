@@ -15,6 +15,11 @@ function wmtk.addr(arg1) end
 ---@return number
 function wmtk.d3d_device() end
 
+--- Debug dump of the player object chain + candidate position fields.
+---@param slot number
+---@return any
+function wmtk.debug_player(slot) end
+
 ---@return boolean
 function wmtk.engine_ready() end
 
@@ -37,6 +42,11 @@ function wmtk.hwnd() end
 ---@return boolean
 function wmtk.overlay_open() end
 
+--- Number of active players in the current level (engine sub_6b2240).
+--- NOTE: split_mgr+0x18>>14 is the *world* count, not the player count.
+---@return any
+function wmtk.player_count() end
+
 ---@param arg1 string
 ---@return number
 function wmtk.ptr(arg1) end
@@ -54,14 +64,31 @@ function wmtk.remove_all_dialogs() end
 function wmtk.resolve_handle(h) end
 
 --- Teleport players to x,y,z (engine MovePlayerTo semantics).
---- slot: optional 0-based index into the split_mgr player array;
---- omitted = all active players. Returns count teleported, -1 on failure.
+--- slot: optional 0-based player index; omitted = all active players.
+--- Returns count teleported, -1 on failure.
 ---@param x number
 ---@param y number
 ---@param z number
 ---@param slot number|nil
 ---@return any
 function wmtk.teleport(x, y, z, slot) end
+
+--- Teleport through the game's own request path (does not rubber-band).
+--- Enables the engine's ActiveTeleport branch (dat_8d07ac) and queues the
+--- pending move on the move agent (agent+0xd70/0xd74/d78/d7c); the engine's
+--- PlayerMove_G::vfunc_13 performs sub_5eb330 (hard SetTransform) next tick.
+--- x, y, z   destination
+--- slot      0-based player index, nil = every active player
+--- set_spawn true = the destination also becomes the respawn point
+--- (engine default behaviour), false/nil = keep the old spawn
+--- Returns count queued, -1 on failure.
+---@param x number
+---@param y number
+---@param z number
+---@param slot number|nil
+---@param set_spawn boolean|nil
+---@return any
+function wmtk.teleport_engine(x, y, z, slot, set_spawn) end
 
 ---@param arg1 string
 ---@return boolean
@@ -162,6 +189,20 @@ function wmtk.mem.read_u32(a) end
 ---@param a any
 ---@return number
 function wmtk.mem.read_u8(a) end
+
+---@param x number
+---@param y number
+---@param z number
+---@param tol number|nil
+---@return any
+function wmtk.mem.scan_f32(x, y, z, tol) end
+
+---@param x number
+---@param y number
+---@param z number
+---@param tol number|nil
+---@return any
+function wmtk.mem.scan_f64(x, y, z, tol) end
 
 ---@param a any
 ---@param arg2 string
