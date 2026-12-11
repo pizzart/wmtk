@@ -3,14 +3,10 @@
 // Exposed to Lua (see mods/coop.lua and mods/patches.lua for usage):
 //   wmtk.exec(cmd)                     run a TSC/console command line
 //   wmtk.remove_all_dialogs()          destroy in-game HUD dialog lists
-//   wmtk.current_world()               active level name (nil if unknown)
-//   wmtk.set_world(name|nil)           override the detected world name
-//   wmtk.world_active()                is the cached world object live?
-//   wmtk.invalidate_world()            drop the cached world object
+//   wmtk.world.get_current()           active level name (nil if unknown)
+//   wmtk.world.is_active()             is a world currently loaded?
 //   wmtk.engine_ready()                true once script/level globals are live
-//   wmtk.teleport(x,y,z[,slot])        move player(s) to a position; returns
-//                                      count teleported (-1 on failure)
-//   wmtk.teleport_engine(x,y,z[,slot[,set_spawn]])
+//   wmtk.teleport(x,y,z[,slot[,set_spawn]])
 //                                      teleport via the engine's own request
 //                                      (no rubber-band); set_spawn = make the
 //                                      destination the respawn point
@@ -18,7 +14,9 @@
 //   wmtk.ptr(name)                     dereferenced pointer of a named global
 //   (0 if null) wmtk.mem.read_u8/u16/u32/i32/f32/f64/ptr/str/bytes(addr, ...)
 //   wmtk.mem.write_u8/u16/u32/i32/f32/f64/ptr(addr, value)
-//   wmtk.patch.jmp/jz/nop/u32/hex(...) x86 patch encoders
+//   wmtk.patch.jmp/jz/jb/nop/u32/hex(...) x86 patch encoders
+//   wmtk.patch.test/mov/mov_mem/mov_imm/lea/push/cmp/add/ret(...)
+//                                      register/memory instruction encoders
 //   wmtk.patch.code_cave(n)            executable scratch space for patches
 //   wmtk.hwnd() / wmtk.d3d_device()    render-window / device pointers
 //
@@ -237,34 +235,15 @@ bool starts_with_ci(const std::string &s, const char *prefix) {
 }
 
 // ---------------------------------------------------------------------------
-// World detection.
+// World detection — the engine's own way, no scanning, no caching.
 //
-// The loaded world object stores its name inline at +0x2A (and +0x21) and is
-// the only world object in the level manager flagged at +0x14. The fast path
-// is the handle at game_data+0x4D4 resolved through the level manager (the
-// same path SetSPLIT uses). When that misses (menu/loading), fall back to
-// scanning committed memory for the known level names and validating the
-// enclosing object layout. The scan is rate-limited to one pass per 10s.
+// Every engine function that needs the current world does the same thing
+// (sub_6a9520 "SetSPLIT", sub_6b4a40, PlayerMove_G::vfunc_13):
+//   handle = *(game_data + 0x4D4)                 // dat_92e74c + 0x4d4
+//   world  = resolve_handle(level(), &handle)     // sub_586a70
+//   name   = inline string at world + 0x2A
+// The menu is a world too: its name reads "MENU".
 // ---------------------------------------------------------------------------
-
-constexpr const char *kWorldNames[] = {
-    "CH_EXAMP", "CH_MEMO",  "CH_SHOOT", "CH_SIMON", "CO_JUNK",  "CO_PLAHI",
-    "CO_PLANT", "HB_AXIOM", "HB_EARTH", "MG_BUTT",  "MG_FROG",  "MG_MO1",
-    "MG_MO2",   "MG_POD",   "MG_SHIP",  "MP_FROG",  "MP_RACE",  "MP_SHOOT",
-    "PG_ERASE", "PG_HUB",   "PG_TANK",  "PU_CAPT",  "PZ_BOSS",  "PZ_CHARM",
-    "PZ_ERASE", "SL_JUNK",  "SL_SHIP",  "SL_TRUCK", "TU_AXIOM", "TU_EARTH",
-    "WO_AXIOM", "WO_EARTH", "WO_EXTIN", "WO_FINAL", "WO_SPACE",
-};
-
-struct WorldObject {
-  std::string name;
-  uintptr_t obj = 0;
-};
-
-uintptr_t world_state_obj = 0;   // cached world object
-std::string world_state_name;    // cached world name
-bool world_state_manual = false; // set_world() override active
-ULONGLONG world_last_scan = 0;   // GetTickCount64 of the last memory scan
 
 bool read_cstr(uintptr_t addr, size_t maxlen, std::string &out) {
   if (addr == 0 || maxlen == 0)
@@ -279,190 +258,38 @@ bool read_cstr(uintptr_t addr, size_t maxlen, std::string &out) {
   return !out.empty();
 }
 
-// Walk committed memory for exact token matches against `want`.
-template <typename Fn>
-void scan_known_tokens(const std::unordered_set<std::string> &want,
-                       Fn &&on_hit) {
-  auto is_tok = [](uint8_t c) {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-           (c >= '0' && c <= '9') || c == '_';
-  };
-  int hits = 0;
-  uintptr_t addr = 0x10000;
-  MEMORY_BASIC_INFORMATION mbi{};
-  while (addr < 0x7ffe0000 && hits < 8192) {
-    if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0)
-      break;
-    uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-    uintptr_t end = base + mbi.RegionSize;
-    bool readable =
-        mbi.State == MEM_COMMIT &&
-        !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
-        (mbi.Protect &
-         (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE |
-          PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
-    if (readable) {
-      const uint8_t *p = reinterpret_cast<const uint8_t *>(base);
-      const size_t n = static_cast<size_t>(mbi.RegionSize);
-      size_t i = 0;
-      while (i < n && hits < 8192) {
-        if (!is_tok(p[i]) || (i > 0 && is_tok(p[i - 1]))) {
-          ++i;
-          continue;
-        }
-        char buf[40];
-        int bl = 0;
-        size_t j = i;
-        while (j < n && bl < 39 && is_tok(p[j])) {
-          buf[bl++] = static_cast<char>(p[j]);
-          ++j;
-        }
-        buf[bl] = '\0';
-        if (bl >= 4 && j < n && p[j] == '\0' && want.count(buf) != 0) {
-          on_hit(std::string(buf), base + i);
-          ++hits;
-        }
-        i = (j > i) ? j : i + 1;
-      }
-    }
-    if (end <= addr)
-      break;
-    addr = end;
-  }
-}
-
-std::vector<WorldObject> find_world_objects() {
-  we::resolve_exe_module();
-  std::unordered_set<std::string> want(std::begin(kWorldNames),
-                                       std::end(kWorldNames));
-  std::vector<WorldObject> out;
-  std::unordered_set<uintptr_t> seen;
-  const uintptr_t image = we::g_exe_module
-                              ? reinterpret_cast<uintptr_t>(we::g_exe_module)
-                              : we::g_exe_base;
-
-  scan_known_tokens(want, [&](const std::string &name, uintptr_t str_addr) {
-    for (uintptr_t off : {0x2a, 0x21}) {
-      const uintptr_t obj = str_addr - off;
-      if (obj == 0 || obj % 8 != 0 || seen.count(obj) != 0)
-        continue;
-      uint32_t vt = 0;
-      uint32_t f10 = 0;
-      std::string nm;
-      if (!mem_read<uint32_t>(obj, vt) || !mem_read<uint32_t>(obj + 0x10, f10))
-        continue;
-      if (vt < image || vt >= image + 0x8000000 || f10 >= 0x1000)
-        continue;
-      if (!read_cstr(obj + off, 32, nm) || nm != name)
-        continue;
-      seen.insert(obj);
-      out.push_back({name, obj});
-      break;
-    }
-  });
-
-  std::sort(out.begin(), out.end(),
-            [](const WorldObject &a, const WorldObject &b) {
-              return a.name < b.name;
-            });
-  return out;
-}
-
-bool world_obj_valid() {
-  if (world_state_obj == 0 || world_state_name.empty())
-    return false;
-  uint32_t active = 0;
-  std::string nm;
-  return mem_read<uint32_t>(world_state_obj + 0x14, active) && active != 0 &&
-         read_cstr(world_state_obj + 0x2a, 32, nm) && nm == world_state_name;
-}
-
-bool find_active_world(std::string &name) {
-  std::vector<std::string> flagged;
-  uintptr_t flagged_obj = 0;
-  for (const WorldObject &c : find_world_objects()) {
-    uint32_t active = 0;
-    if (!mem_read<uint32_t>(c.obj + 0x14, active) || active == 0)
-      continue;
-    flagged.push_back(c.name);
-    if (flagged_obj == 0)
-      flagged_obj = c.obj;
-  }
-  if (flagged.empty())
-    return false;
-  if (flagged.size() > 1) {
-    std::string list;
-    for (const auto &n : flagged) {
-      if (!list.empty())
-        list += ", ";
-      list += n;
-    }
-    SPDLOG_INFO("wmtk: multiple active worlds? {}", list);
-  }
-  world_state_obj = flagged_obj;
-  world_state_name = flagged.front();
-  world_state_manual = false;
-  name = world_state_name;
-  return true;
+// The live world object (resolve of game_data+0x4d4), or 0 when no level is
+// loaded / the engine isn't up yet.
+uintptr_t current_world_obj() {
+  void *gd = we::game_data();
+  if (gd == nullptr || we::level() == nullptr || we::resolve_handle == nullptr)
+    return 0;
+  uint32_t handle = 0;
+  if (!mem_read<uint32_t>(reinterpret_cast<uintptr_t>(gd) + 0x4d4, handle) ||
+      handle == 0)
+    return 0;
+  return we::resolve_handle(we::level(), &handle);
 }
 
 std::string current_world_impl() {
-  if (world_state_manual && !world_state_name.empty())
-    return world_state_name;
-  if (world_obj_valid())
-    return world_state_name;
-  world_state_obj = 0;
-
-  void *gd = we::game_data();
-  if (gd != nullptr && we::level() != nullptr &&
-      we::resolve_handle != nullptr) {
-    uint32_t handle = 0;
-    if (mem_read<uint32_t>(reinterpret_cast<uintptr_t>(gd) + 0x4d4, handle) &&
-        handle != 0) {
-      const uint32_t obj = we::resolve_handle(we::level(), &handle);
-      if (obj != 0) {
-        std::string nm;
-        if (read_cstr(obj + 0x2a, 64, nm) && !nm.empty()) {
-          world_state_obj = obj;
-          world_state_name = nm;
-          return nm;
-        }
-        SPDLOG_DEBUG("wmtk: world obj=0x{:X} but name empty",
-                     static_cast<unsigned>(obj));
-      } else {
-        SPDLOG_DEBUG("wmtk: world resolve failed handle=0x{:X}",
-                     static_cast<unsigned>(handle));
-      }
-    }
-  }
-
-  const ULONGLONG now = GetTickCount64();
-  if (now - world_last_scan >= 10000) {
-    world_last_scan = now;
-    std::string w;
-    if (find_active_world(w))
-      return w;
-  }
-  return world_state_name;
+  const uintptr_t obj = current_world_obj();
+  std::string nm;
+  if (obj != 0 && read_cstr(obj + 0x2a, 64, nm))
+    return nm;
+  return "";
 }
 
-void set_world_impl(sol::optional<std::string> name) {
-  world_state_manual = name.has_value();
-  world_state_name = name.value_or("");
-  world_state_obj = 0;
-  SPDLOG_INFO("wmtk: world override = {}",
-              world_state_manual ? world_state_name : std::string("nil"));
-}
+bool world_is_active() { return current_world_obj() != 0; }
 
 // ---------------------------------------------------------------------------
 // Per-slot player access — the same walk the engine does in sub_6b3740
 // (the generic "give me player N" helper, 313 callers) and sub_6b2240
 // ("how many players are active").
 //
-//   split_mgr+0x18 >> 14   number of loaded WORLDS (packed count)  <-- NOT players
-//   split_mgr+0x1c         array of world handles
-//   world        = resolve_handle(level, &worldHandles[i])
-//   world+0x164  = number of PLAYERS in that world (sub_6b2240 reads exactly
+//   split_mgr+0x18 >> 14   number of loaded WORLDS (packed count)  <-- NOT
+//   players split_mgr+0x1c         array of world handles world        =
+//   resolve_handle(level, &worldHandles[i]) world+0x164  = number of PLAYERS in
+//   that world (sub_6b2240 reads exactly
 //                  this from world[0])
 //   world+0x128  = pointer to the per-slot handle array (one dword per player)
 //   mid          = resolve_handle(level, world+0x128 + slot*4)  <-- slot index!
@@ -526,8 +353,7 @@ int player_count_impl() {
     const uintptr_t sm = reinterpret_cast<uintptr_t>(we::split_mgr());
     uint32_t packed = 0, arr = 0;
     if (mem_read<uint32_t>(sm + 0x18, packed) &&
-        mem_read<uint32_t>(sm + 0x1c, arr) && arr != 0 &&
-        (packed >> 14) != 0) {
+        mem_read<uint32_t>(sm + 0x1c, arr) && arr != 0 && (packed >> 14) != 0) {
       const uint32_t world = we::resolve_handle(
           we::level(), reinterpret_cast<const uint32_t *>(arr));
       uint32_t n = 0;
@@ -543,8 +369,8 @@ int player_count_impl() {
   return n;
 }
 
-// Resolve the per-slot object chain shared by teleport_impl,
-// teleport_engine_impl and debug_player_impl. `slot0` is 0-based.
+// Resolve the per-slot object chain shared by teleport_impl and
+// debug_player_impl. `slot0` is 0-based.
 // Returns false when any link fails. Out-params are runtime addresses (0 on
 // failure for that link).
 bool player_chain(int slot0, uintptr_t &player, uintptr_t &mid,
@@ -569,42 +395,6 @@ bool player_chain(int slot0, uintptr_t &player, uintptr_t &mid,
         we::level(), reinterpret_cast<const uint32_t *>(p4a4 + 0x58));
   }
   return true;
-}
-
-// Returns the number of player slots teleported, or -1 on bad args/state.
-int teleport_impl(double x, double y, double z, sol::optional<int> slot) {
-  const int count = player_count_impl();
-  if (count <= 0)
-    return -1;
-
-  const int first = slot.value_or(0);
-  const int last = slot.has_value() ? first : count - 1;
-  if (first < 0 || last >= count)
-    return -1;
-
-  int done = 0;
-  for (int i = first; i <= last; ++i) {
-    uintptr_t player = 0, mid = 0, agent = 0, entity = 0;
-    if (!player_chain(i, player, mid, agent, entity) || agent == 0)
-      continue;
-
-    // Authoritative position node (CreaturesMove_G::vfunc_13 @ 0x5efb10):
-    //   node = *(*(agent + 0x4a8) + 0x78); pos at node + 0x30/0x34/0x38.
-    uint32_t p4a8 = 0, node = 0;
-    if (!mem_read<uint32_t>(agent + 0x4a8, p4a8) || p4a8 == 0 ||
-        !mem_read<uint32_t>(p4a8 + 0x78, node) || node == 0)
-      continue;
-
-    const float fx = static_cast<float>(x);
-    const float fy = static_cast<float>(y);
-    const float fz = static_cast<float>(z);
-    if (!mem_write<float>(node + 0x30, fx) ||
-        !mem_write<float>(node + 0x34, fy) ||
-        !mem_write<float>(node + 0x38, fz))
-      continue;
-    ++done;
-  }
-  return done;
 }
 
 // ---------------------------------------------------------------------------
@@ -709,7 +499,7 @@ void restore_spawn(const spawn_restore &r) {
 }
 
 // Returns the number of player slots requested, or -1 on bad args/state.
-int teleport_engine_impl(double x, double y, double z, sol::optional<int> slot,
+int teleport_impl(double x, double y, double z, sol::optional<int> slot,
                          sol::optional<bool> set_spawn) {
   const int count = player_count_impl();
   if (count <= 0)
@@ -905,8 +695,6 @@ void tsc_observe_cmd(const char *cmd) {
 
 } // namespace
 
-
-
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -929,6 +717,108 @@ std::string encode_jmp(uintptr_t site, uintptr_t target) {
 std::string encode_jz(uintptr_t site, uintptr_t target) {
   return std::string("\x0F\x84", 2) + pack_u32(static_cast<int64_t>(target) -
                                                static_cast<int64_t>(site + 6));
+}
+
+std::string encode_jb(uintptr_t site, uintptr_t target) {
+  return std::string("\x0F\x82", 2) + pack_u32(static_cast<int64_t>(target) -
+                                                static_cast<int64_t>(site + 6));
+}
+
+// Register name -> encoding (eax=0, ecx=1, edx=2, ebx=3, esp=4, ebp=5,
+// esi=6, edi=7). Throws on an unknown name (surfaces as a Lua error).
+int reg_code(const std::string &name) {
+  static const char *kRegs[] = {"eax", "ecx", "edx", "ebx",
+                                "esp", "ebp", "esi", "edi"};
+  for (int i = 0; i < 8; ++i)
+    if (name == kRegs[i])
+      return i;
+  throw std::invalid_argument("wmtk.patch: unknown register '" + name + "'");
+}
+
+// ModRM (+ SIB/displacement) for [base+disp] with `reg` in the reg field.
+// esp base needs a SIB byte; ebp with disp 0 needs a disp8 of 0.
+std::string encode_modrm_mem(int reg, int base, int64_t disp) {
+  const bool needs_sib = (base == 4); // esp
+  int mod = 0;
+  std::string disp_bytes;
+  if (disp != 0 || base == 5) { // ebp cannot use mod=0
+    if (disp >= -128 && disp <= 127) {
+      mod = 1;
+      disp_bytes = std::string(1, static_cast<char>(disp));
+    } else {
+      mod = 2;
+      disp_bytes = pack_u32(disp);
+    }
+  }
+  std::string out(1, static_cast<char>((mod << 6) | (reg << 3) |
+                                       (needs_sib ? 4 : base)));
+  if (needs_sib)
+    out.push_back(char(0x24)); // scale=0, index=none, base=esp
+  out += disp_bytes;
+  return out;
+}
+
+// TEST r/m32, r32: reg field holds the source, r/m the destination.
+std::string encode_test_rr(int dst, int src) {
+  return std::string(1, '\x85') +
+         std::string(1, static_cast<char>(0xC0 | (src << 3) | dst));
+}
+
+// MOV r32, r/m32: reg field holds the destination, r/m the source.
+std::string encode_mov_rr(int dst, int src) {
+  return std::string(1, '\x8B') +
+         std::string(1, static_cast<char>(0xC0 | (dst << 3) | src));
+}
+
+std::string encode_mov_rm(int dst, int base, int64_t disp) {
+  return std::string(1, '\x8B') + encode_modrm_mem(dst, base, disp);
+}
+
+std::string encode_mov_mi(int base, int64_t disp, uint32_t imm) {
+  return std::string(1, '\xC7') + encode_modrm_mem(0, base, disp) +
+         pack_u32(static_cast<int64_t>(imm));
+}
+
+std::string encode_mov_imm(int reg, uint32_t imm) {
+  return std::string(1, static_cast<char>(0xB8 + reg)) +
+         pack_u32(static_cast<int64_t>(imm));
+}
+
+std::string encode_lea(int dst, int base, int64_t disp) {
+  return std::string(1, '\x8D') + encode_modrm_mem(dst, base, disp);
+}
+
+std::string encode_push(int reg) {
+  return std::string(1, static_cast<char>(0x50 + reg));
+}
+
+// add reg,imm — imm8 (83 /0) when it fits, imm32 (81 /0) otherwise.
+std::string encode_add_imm(int reg, int64_t imm) {
+  const std::string modrm(
+      1, static_cast<char>(0xC0 | reg)); // /0: reg field stays 0
+  if (imm >= -128 && imm <= 127)
+    return std::string(1, '\x83') + modrm +
+           std::string(1, static_cast<char>(imm));
+  return std::string(1, '\x81') + modrm + pack_u32(imm);
+}
+
+// cmp reg,imm32 — eax has a dedicated opcode (3D), others use 81 /7.
+std::string encode_cmp_imm(int reg, int64_t imm) {
+  if (reg == 0) // eax
+    return std::string(1, '=') + pack_u32(imm);
+  return std::string(1, '\x81') +
+         std::string(1, static_cast<char>(0xC0 | (7 << 3) | reg)) +
+         pack_u32(imm);
+}
+
+std::string encode_ret(sol::optional<int> imm16) {
+  if (!imm16.has_value())
+    return std::string(1, '\xC3');
+  const uint16_t v = static_cast<uint16_t>(imm16.value());
+  std::string out(1, '\xC2');
+  out.push_back(static_cast<char>(v & 0xFF));
+  out.push_back(static_cast<char>((v >> 8) & 0xFF));
+  return out;
 }
 
 std::string hex_bytes(const std::string &s) {
@@ -1195,20 +1085,19 @@ void install_tsc_command_hook() {
   //   8B C7             mov eax,edi         ; replay relocated insns
   //   8D 50 01          lea edx,[eax+1]
   //   E9 <rel32>        jmp site+5
-  const uintptr_t observe =
-      reinterpret_cast<uintptr_t>(&tsc_observe_cmd);
+  const uintptr_t observe = reinterpret_cast<uintptr_t>(&tsc_observe_cmd);
   std::string code;
-  code += "\x55";                                   // push ebp
-  code += "\x8B\xEC";                               // mov ebp,esp
-  code += "\x83\xE4\xF0";                           // and esp,-16
-  code += "\x83\xEC\x0C";                           // sub esp,0xC
-  code += "\x57";                                   // push edi (arg)
-  code += "\xB8" + pack_u32(static_cast<int64_t>(observe)); // mov eax,imm32
-  code += "\xFF\xD0";                               // call eax
-  code += "\xC9";                                   // leave
-  code += "\x8B\xC7";                               // mov eax,edi
-  code += "\x8D\x50\x01";                           // lea edx,[eax+1]
-  code += encode_jmp(cave + code.size(), site + 5); // jmp back
+  code += "\x55";                                           // push ebp
+  code += "\x8B\xEC";                                       // mov ebp,esp
+  code += "\x83\xE4\xF0";                                   // and esp,-16
+  code += "\x83\xEC\x0C";                                   // sub esp,0xC
+  code += "\x57";                                           // push edi (arg)
+  code += encode_mov_imm(0, static_cast<uint32_t>(observe)); // mov eax,imm32
+  code += "\xFF\xD0";                                       // call eax
+  code += "\xC9";                                           // leave
+  code += "\x8B\xC7";                                       // mov eax,edi
+  code += "\x8D\x50\x01";                                   // lea edx,[eax+1]
+  code += encode_jmp(cave + code.size(), site + 5);         // jmp back
 
   if (!protect_write(cave, code.data(), code.size())) {
     SPDLOG_WARN("wmtk: tsc hook: cave write failed");
@@ -1238,8 +1127,7 @@ void install_tsc_command_hook() {
     CloseHandle(snap);
   }
 
-  const bool ok =
-      protect_write(site, encode_jmp(site, cave).data(), 5);
+  const bool ok = protect_write(site, encode_jmp(site, cave).data(), 5);
 
   for (HANDLE h : held) {
     ResumeThread(h);
@@ -1252,8 +1140,8 @@ void install_tsc_command_hook() {
   }
 
   g_tsc_cmd_hook_installed = true;
-  SPDLOG_INFO("wmtk: tsc command hook installed site=0x{:08X} cave=0x{:08X}",
-              site, cave);
+  SPDLOG_DEBUG("wmtk: tsc command hook installed site=0x{:08X} cave=0x{:08X}",
+               site, cave);
 }
 
 // Pop the next command observed by the cave stub (main thread only).
@@ -1267,14 +1155,12 @@ bool pop_tsc_command(std::string &out) {
   return true;
 }
 
-
-
 } // namespace wmtk_bind
 
 namespace wmtk_bind {
 
 // Per-frame upkeep for the engine teleport binding: restores the spawn
-// transform saved by wmtk.teleport_engine(..., set_spawn=false) once the
+// transform saved by wmtk.teleport(..., set_spawn=false) once the
 // engine has consumed the queued request. Main thread only.
 void tick_teleport() { tick_teleports(); }
 
@@ -1374,13 +1260,6 @@ void register_all(sol::state &lua) {
   // Number of active players in the current level (engine sub_6b2240).
   // NOTE: split_mgr+0x18>>14 is the *world* count, not the player count.
   wmtk.set_function("player_count", []() { return player_count_impl(); });
-  // Teleport players to x,y,z (engine MovePlayerTo semantics).
-  // slot: optional 0-based player index; omitted = all active players.
-  // Returns count teleported, -1 on failure.
-  wmtk.set_function("teleport", [](double x, double y, double z,
-                                   sol::optional<int> slot) {
-    return teleport_impl(x, y, z, slot);
-  });
   // Teleport through the game's own request path (does not rubber-band).
   // Enables the engine's ActiveTeleport branch (dat_8d07ac) and queues the
   // pending move on the move agent (agent+0xd70/0xd74/d78/d7c); the engine's
@@ -1390,10 +1269,10 @@ void register_all(sol::state &lua) {
   //   set_spawn true = the destination also becomes the respawn point
   //             (engine default behaviour), false/nil = keep the old spawn
   // Returns count queued, -1 on failure.
-  wmtk.set_function("teleport_engine",
+  wmtk.set_function("teleport",
                     [](double x, double y, double z, sol::optional<int> slot,
                        sol::optional<bool> set_spawn) {
-                      return teleport_engine_impl(x, y, z, slot, set_spawn);
+                      return teleport_impl(x, y, z, slot, set_spawn);
                     });
   // Debug dump of the player object chain + candidate position fields.
   wmtk.set_function("debug_player", [](sol::this_state ts, int slot) {
@@ -1566,11 +1445,10 @@ void register_all(sol::state &lua) {
 
     uintptr_t addr = 0x10000;
     MEMORY_BASIC_INFORMATION mbi{};
-    while (addr < 0x7FFE0000 &&
-           VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi,
-                        sizeof(mbi)) != 0) {
-      uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) +
-                       mbi.RegionSize;
+    while (addr < 0x7FFE0000 && VirtualQuery(reinterpret_cast<LPCVOID>(addr),
+                                             &mbi, sizeof(mbi)) != 0) {
+      uintptr_t next =
+          reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
       const bool readable =
           mbi.State == MEM_COMMIT &&
           (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY |
@@ -1584,18 +1462,21 @@ void register_all(sol::state &lua) {
           double a, b, c;
           if (is_f64) {
             const double *d = reinterpret_cast<const double *>(p);
-            a = d[i]; b = d[i + 1]; c = d[i + 2];
+            a = d[i];
+            b = d[i + 1];
+            c = d[i + 2];
           } else {
             const float *f = reinterpret_cast<const float *>(p);
-            a = f[i]; b = f[i + 1]; c = f[i + 2];
+            a = f[i];
+            b = f[i + 1];
+            c = f[i + 2];
           }
-          if (a >= lo_x && a <= hi_x && b >= lo_y && b <= hi_y &&
-              c >= lo_z && c <= hi_z) {
+          if (a >= lo_x && a <= hi_x && b >= lo_y && b <= hi_y && c >= lo_z &&
+              c <= hi_z) {
             ++count;
             if (kept < kMaxKeep) {
               addrs[kept + 1] = static_cast<double>(
-                  reinterpret_cast<uintptr_t>(mbi.BaseAddress) +
-                  i * esz);
+                  reinterpret_cast<uintptr_t>(mbi.BaseAddress) + i * esz);
               ++kept;
             }
           }
@@ -1657,13 +1538,8 @@ void register_all(sol::state &lua) {
       return sol::nullopt;
     return w;
   });
-  // overrides set world
-  world.set_function(
-      "set", [](sol::optional<std::string> name) { set_world_impl(name); });
-  // returns if world is valid
-  world.set_function("is_active", []() { return world_obj_valid(); });
-  // invalidates world
-  world.set_function("invalidate", []() { world_state_obj = 0; });
+  // returns if a world is currently loaded
+  world.set_function("is_active", []() { return world_is_active(); });
   wmtk["world"] = world;
 
   // -- patch encoders -----------------------------------------------------
@@ -1674,6 +1550,54 @@ void register_all(sol::state &lua) {
   });
   patch.set_function("jz", [](sol::object site, sol::object target) {
     return encode_jz(as_addr(site), as_addr(target));
+  });
+  // jb rel32 to target (mirror of jz)
+  patch.set_function("jb", [](sol::object site, sol::object target) {
+    return encode_jb(as_addr(site), as_addr(target));
+  });
+  // test dst,src (register-register)
+  patch.set_function("test", [](const std::string &dst, const std::string &src) {
+    return encode_test_rr(reg_code(dst), reg_code(src));
+  });
+  // mov dst,[base+disp] (disp omitted = mov dst,src register-register)
+  patch.set_function(
+      "mov", [](const std::string &dst, const std::string &src,
+                sol::optional<int64_t> disp) {
+        if (disp.has_value())
+          return encode_mov_rm(reg_code(dst), reg_code(src), disp.value());
+        return encode_mov_rr(reg_code(dst), reg_code(src));
+      });
+  // mov dword [base+disp],imm32
+  patch.set_function(
+      "mov_mem", [](const std::string &base, int64_t disp, sol::object imm) {
+        return encode_mov_mi(reg_code(base), disp,
+                             static_cast<uint32_t>(as_addr(imm)));
+      });
+  // mov reg,imm32
+  patch.set_function("mov_imm", [](const std::string &dst, sol::object imm) {
+    return encode_mov_imm(reg_code(dst),
+                          static_cast<uint32_t>(as_addr(imm)));
+  });
+  // lea dst,[base+disp]
+  patch.set_function(
+      "lea", [](const std::string &dst, const std::string &base, int64_t disp) {
+        return encode_lea(reg_code(dst), reg_code(base), disp);
+      });
+  // push reg
+  patch.set_function("push", [](const std::string &reg) {
+    return encode_push(reg_code(reg));
+  });
+  // cmp reg,imm32
+  patch.set_function("cmp", [](const std::string &reg, int64_t imm) {
+    return encode_cmp_imm(reg_code(reg), imm);
+  });
+  // add reg,imm (imm8 form when it fits, imm32 otherwise)
+  patch.set_function("add", [](const std::string &reg, int64_t imm) {
+    return encode_add_imm(reg_code(reg), imm);
+  });
+  // ret [imm16]
+  patch.set_function("ret", [](sol::optional<int> imm16) {
+    return encode_ret(imm16);
   });
   patch.set_function("nop", [](int n) {
     if (n <= 0)

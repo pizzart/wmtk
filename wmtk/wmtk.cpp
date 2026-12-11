@@ -22,7 +22,9 @@
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
+#include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <d3d9.h>
@@ -334,6 +336,103 @@ bool run_lua_file(const std::string &path) {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Mod dependency pre-pass.
+//
+// Each mod may declare, at load time, a global `_META` table (absent = empty):
+//   _META = { deps = { "othermod" } }   -- "othermod" is a file stem, no .lua
+// To read it we run the chunk once in a sandboxed environment (falling back
+// to the real globals for reads, so ordinary top-level code works), then load
+// for real in dependency order. Mods should therefore keep load-time code
+// idempotent: it runs twice (sandbox, then real). Unfulfilled dependencies
+// and cycles only warn — the mod still loads.
+// ---------------------------------------------------------------------------
+
+std::string mod_stem_of(const std::string &filename) {
+  // strip a trailing ".lua" (any case) if present
+  if (filename.size() > 4) {
+    std::string tail = filename.substr(filename.size() - 4);
+    for (auto &c : tail)
+      c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (tail == ".lua")
+      return filename.substr(0, filename.size() - 4);
+  }
+  return filename;
+}
+
+// Run `path` in a sandbox env (__index = real globals) purely to read the
+// global _META.deps list. Returns dep names (normalized, deduped).
+std::vector<std::string> read_mod_deps(const std::string &path,
+                                       const std::string &name) {
+  std::vector<std::string> deps;
+  lua_State *L = theLua().lua_state();
+
+  if (luaL_loadfile(L, path.c_str()) != LUA_OK) {
+    const char *err = lua_tostring(L, -1);
+    SPDLOG_WARN("wmtk: mod '{}' _META scan failed to load ({}); "
+                "treating as no dependencies",
+                name, err ? err : "?");
+    lua_pop(L, 1);
+    return deps;
+  }
+  // stack: chunk. Build env = { __index = globals } and set it as chunk env.
+  lua_newtable(L); // env
+  lua_newtable(L); // metatable
+  lua_pushvalue(L, LUA_GLOBALSINDEX);
+  lua_setfield(L, -2, "__index");
+  lua_setmetatable(L, -2);   // env's metatable (pops metatable)
+  lua_pushvalue(L, -1);      // copy of env
+  lua_setfenv(L, -3);        // chunk env = env (pops the copy), stack: chunk, env
+  lua_insert(L, -2);         // chunk back on top for pcall, stack: env, chunk
+  if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
+    const char *err = lua_tostring(L, -1);
+    SPDLOG_WARN("wmtk: mod '{}' _META pre-pass error ({}); "
+                "treating as no dependencies",
+                name, err ? err : "?");
+    lua_pop(L, 2); // error, env
+    return deps;
+  }
+  // stack: env
+  lua_getfield(L, -1, "_META"); // -> env, meta
+  if (lua_isnil(L, -1)) {
+    // no _META: counts as empty
+  } else if (!lua_istable(L, -1)) {
+    SPDLOG_WARN("wmtk: mod '{}' _META is not a table; ignoring it", name);
+  } else {
+    lua_getfield(L, -1, "deps"); // -> env, meta, deps
+    if (lua_isnil(L, -1)) {
+      // no deps key
+    } else if (!lua_istable(L, -1)) {
+      SPDLOG_WARN("wmtk: mod '{}' _META.deps is not a table; ignoring it",
+                  name);
+    } else {
+      const lua_Integer n = static_cast<lua_Integer>(lua_objlen(L, -1));
+      for (lua_Integer i = 1; i <= n; ++i) {
+        lua_rawgeti(L, -1, static_cast<int>(i));
+        if (lua_isstring(L, -1)) {
+          std::string dep = mod_stem_of(lua_tostring(L, -1));
+          if (std::find(deps.begin(), deps.end(), dep) == deps.end())
+            deps.push_back(dep);
+        } else {
+          SPDLOG_WARN("wmtk: mod '{}' _META.deps[{}] is not a string; "
+                      "ignoring it",
+                      name, static_cast<long long>(i));
+        }
+        lua_pop(L, 1);
+      }
+    }
+    lua_pop(L, 1); // deps
+  }
+  lua_pop(L, 2); // _META, env
+  return deps;
+}
+
+struct mod_node {
+  std::string name; // file stem
+  std::string path; // full utf8 path
+  std::vector<int> deps; // indices into the nodes vector (resolved deps only)
+};
+
 void load_mods_directory(const std::wstring &mods_dir_w) {
   std::string mods_dir = wide_to_utf8(mods_dir_w.c_str());
 
@@ -363,13 +462,74 @@ void load_mods_directory(const std::wstring &mods_dir_w) {
   FindClose(h);
 
   std::sort(files.begin(), files.end());
+
+  // Build the mod list (alphabetical base order) and resolve _META deps.
+  std::vector<mod_node> nodes;
+  std::unordered_map<std::string, int> by_name;
   for (const auto &f : files) {
-    std::wstring full = join_path(mods_dir_w, f.c_str());
-    SPDLOG_DEBUG("wmtk: loading mod {}", wide_to_utf8(full.c_str()));
-    boolean status = run_lua_file(wide_to_utf8(full.c_str()));
-    if (status) {
-      SPDLOG_INFO("wmtk: mod {} loaded", wide_to_utf8(full.c_str()));
+    const std::string full = wide_to_utf8(join_path(mods_dir_w, f.c_str()).c_str());
+    const std::string name = mod_stem_of(wide_to_utf8(f.c_str()));
+    by_name[name] = static_cast<int>(nodes.size());
+    nodes.push_back({name, full, {}});
+  }
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    for (const std::string &dep : read_mod_deps(nodes[i].path, nodes[i].name)) {
+      auto it = by_name.find(dep);
+      if (it == by_name.end()) {
+        SPDLOG_WARN("wmtk: mod '{}' depends on '{}', which is not installed; "
+                    "loading anyway",
+                    nodes[i].name, dep);
+        continue;
+      }
+      nodes[i].deps.push_back(it->second);
     }
+  }
+
+  // Topological sort (deps first). A dependency cycle warns and the
+  // back-edge is ignored so every mod still loads.
+  std::vector<int> order;
+  std::vector<int> state(nodes.size(), 0); // 0 unvisited, 1 on stack, 2 done
+  std::vector<int> stack;
+  std::function<void(int)> visit = [&](int i) {
+    state[i] = 1;
+    stack.push_back(i);
+    for (int d : nodes[i].deps) {
+      if (state[d] == 1) {
+        std::string cycle;
+        for (auto it = std::find(stack.begin(), stack.end(), d);
+             it != stack.end(); ++it) {
+          if (!cycle.empty())
+            cycle += " -> ";
+          cycle += nodes[*it].name;
+        }
+        SPDLOG_WARN("wmtk: cyclic mod dependency: {} -> {}; "
+                    "breaking the cycle and loading anyway",
+                    cycle, nodes[d].name);
+      } else if (state[d] == 0) {
+        visit(d);
+      }
+    }
+    stack.pop_back();
+    state[i] = 2;
+    order.push_back(i);
+  };
+  for (size_t i = 0; i < nodes.size(); ++i)
+    if (state[i] == 0)
+      visit(static_cast<int>(i));
+
+  {
+    std::string names;
+    for (int i : order) {
+      if (!names.empty())
+        names += ", ";
+      names += nodes[i].name;
+    }
+    SPDLOG_INFO("wmtk: mod load order: {}", names);
+  }
+  for (int i : order) {
+    SPDLOG_DEBUG("wmtk: loading mod {}", nodes[i].path);
+    if (run_lua_file(nodes[i].path))
+      SPDLOG_INFO("wmtk: mod {} loaded", nodes[i].path);
   }
 }
 
@@ -826,6 +986,9 @@ struct Console {
   ImVec2 CompletionPos = ImVec2(0, 0);
   bool CompletionHasPos = false;
   bool CompletionRefocus = false;
+  int CompletionCursorPos = -1; // desired LuaInputBuf cursor after function
+                                // completion (-1 = none)
+  ImGuiID LuaInputID = 0;       // item id of the Lua input (for cursor state)
 
   Console() {
     ClearLog();
@@ -890,22 +1053,33 @@ struct Console {
     }
   }
 
-  // Does `name` resolve to a Lua table? (decides "." vs " " suffix)
-  bool LuaNameIsTable(const std::string &name) {
+  // Resolve a dotted Lua name against the globals (invalid object on miss).
+  sol::object LuaResolveName(const std::string &name) {
     sol::object scope = theLua().globals();
     size_t pos = 0;
     while (true) {
       size_t d = name.find('.', pos);
       std::string seg = name.substr(pos, d == std::string::npos ? d : d - pos);
       if (!scope.is<sol::table>())
-        return false;
+        return sol::object();
       scope = scope.as<sol::table>()[seg.c_str()];
       if (!scope.valid() || scope.get_type() == sol::type::nil)
-        return false;
+        return sol::object();
       if (d == std::string::npos)
-        return scope.is<sol::table>();
+        return scope;
       pos = d + 1;
     }
+  }
+
+  // Completion suffix decides: table -> ".", function -> "()", else " ".
+  bool LuaNameIsTable(const std::string &name) {
+    sol::object o = LuaResolveName(name);
+    return o.valid() && o.is<sol::table>();
+  }
+
+  bool LuaNameIsFunction(const std::string &name) {
+    sol::object o = LuaResolveName(name);
+    return o.valid() && o.is<sol::function>();
   }
 
   void ApplyCompletionCandidate(int idx) {
@@ -913,8 +1087,16 @@ struct Console {
       return;
     const std::string &cand = CandidateStore[idx];
     const char *sep = " ";
-    if (CompletionTarget == 2 && LuaNameIsTable(cand))
+    CompletionCursorPos = -1;
+    if (CompletionTarget == 2 && LuaNameIsFunction(cand)) {
+      // Function: append "()" and park the cursor between the parens
+      // (applied in Draw() via the InputText reload-selection machinery).
+      sep = "()";
+      CompletionCursorPos =
+          static_cast<int>(CompletionPrefix.size() + cand.size()) + 1;
+    } else if (CompletionTarget == 2 && LuaNameIsTable(cand)) {
       sep = ".";
+    }
     const std::string text = CompletionPrefix + cand + sep + CompletionSuffix;
     char *buf = (CompletionTarget == 1) ? TSCInputBuf : LuaInputBuf;
     const size_t cap =
@@ -1186,6 +1368,18 @@ struct Console {
         LuaInputBuf[0] = '\0';
       }
     }
+    LuaInputID = ImGui::GetItemID();
+    if (CompletionCursorPos >= 0) {
+      // A function completion was applied to the buffer directly: place the
+      // cursor between its parentheses on the next InputText reload.
+      if (ImGuiInputTextState *st = ImGui::GetInputTextState(LuaInputID)) {
+        const int pos = (std::min)(
+            CompletionCursorPos, static_cast<int>(strlen(LuaInputBuf)));
+        st->WantReloadUserBuf = true;
+        st->ReloadSelectionStart = st->ReloadSelectionEnd = pos;
+      }
+      CompletionCursorPos = -1;
+    }
     if (CompletionPopupOpen && CompletionTarget == 2) {
       CompletionPos =
           ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y);
@@ -1302,8 +1496,15 @@ struct Console {
         data->DeleteChars((int)(word_start - data->Buf),
                           (int)(word_end - word_start));
         data->InsertChars(data->CursorPos, cand.c_str());
-        const bool is_table = CompletionKind == 2 && LuaNameIsTable(cand);
-        data->InsertChars(data->CursorPos, is_table ? "." : " ");
+        const bool is_fn = CompletionKind == 2 && LuaNameIsFunction(cand);
+        const bool is_table =
+            !is_fn && CompletionKind == 2 && LuaNameIsTable(cand);
+        data->InsertChars(data->CursorPos, is_fn ? "()" : (is_table ? "." : " "));
+        if (is_fn) {
+          // Cursor sits after ')': step back between the parens.
+          data->CursorPos -= 1;
+          data->SelectionStart = data->SelectionEnd = data->CursorPos;
+        }
         CompletionPopupOpen = false;
         CompletionClicked = -1;
         CompletionActiveIdx = -1;
@@ -1330,10 +1531,18 @@ struct Console {
         data->DeleteChars((int)(word_start - data->Buf),
                           (int)(word_end - word_start));
         data->InsertChars(data->CursorPos, candidates[0]);
-        // Lua tables get "." so completion can descend; everything else gets "
-        // "
-        bool is_table = CompletionKind == 2 && LuaNameIsTable(candidates[0]);
-        data->InsertChars(data->CursorPos, is_table ? "." : " ");
+        // Lua: functions get "()" (cursor between parens), tables get "." so
+        // completion can descend, everything else gets " ".
+        bool is_fn =
+            CompletionKind == 2 && LuaNameIsFunction(candidates[0]);
+        bool is_table =
+            !is_fn && CompletionKind == 2 && LuaNameIsTable(candidates[0]);
+        data->InsertChars(data->CursorPos,
+                          is_fn ? "()" : (is_table ? "." : " "));
+        if (is_fn) {
+          data->CursorPos -= 1;
+          data->SelectionStart = data->SelectionEnd = data->CursorPos;
+        }
       } else {
         CompletionPrefix.assign(data->Buf,
                                 static_cast<size_t>(word_start - data->Buf));

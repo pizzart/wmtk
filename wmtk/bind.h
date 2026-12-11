@@ -27,7 +27,7 @@ bool wmtk_overlay_visible();
 // wmtk_frame once per frame, on the main thread.
 void tick_deferred(sol::state& lua);
 
-// Per-frame upkeep for wmtk.teleport_engine's spawn snapshot/restore. Called
+// Per-frame upkeep for wmtk.teleport's spawn snapshot/restore. Called
 // from wmtk_frame once per frame, on the main thread.
 void tick_teleport();
 

@@ -63,16 +63,6 @@ function wmtk.remove_all_dialogs() end
 ---@return number
 function wmtk.resolve_handle(h) end
 
---- Teleport players to x,y,z (engine MovePlayerTo semantics).
---- slot: optional 0-based player index; omitted = all active players.
---- Returns count teleported, -1 on failure.
----@param x number
----@param y number
----@param z number
----@param slot number|nil
----@return any
-function wmtk.teleport(x, y, z, slot) end
-
 --- Teleport through the game's own request path (does not rubber-band).
 --- Enables the engine's ActiveTeleport branch (dat_8d07ac) and queues the
 --- pending move on the move agent (agent+0xd70/0xd74/d78/d7c); the engine's
@@ -88,7 +78,7 @@ function wmtk.teleport(x, y, z, slot) end
 ---@param slot number|nil
 ---@param set_spawn boolean|nil
 ---@return any
-function wmtk.teleport_engine(x, y, z, slot, set_spawn) end
+function wmtk.teleport(x, y, z, slot, set_spawn) end
 
 ---@param arg1 string
 ---@return boolean
@@ -246,6 +236,18 @@ function wmtk.mem.write_u8(a, v) end
 
 --- Code patching helpers: jmp/jz/nop/u32 encode bytes, hex formats, code_cave finds space.
 wmtk.patch = {}
+--- add reg,imm (imm8 form when it fits, imm32 otherwise)
+---@param arg1 string
+---@param imm number
+---@return string
+function wmtk.patch.add(arg1, imm) end
+
+--- cmp reg,imm32
+---@param arg1 string
+---@param imm number
+---@return string
+function wmtk.patch.cmp(arg1, imm) end
+
 ---@param n number
 ---@return number
 function wmtk.patch.code_cave(n) end
@@ -253,6 +255,12 @@ function wmtk.patch.code_cave(n) end
 ---@param arg1 string
 ---@return string
 function wmtk.patch.hex(arg1) end
+
+--- jb rel32 to target (mirror of jz)
+---@param site any
+---@param target any
+---@return string
+function wmtk.patch.jb(site, target) end
 
 ---@param site any
 ---@param target any
@@ -264,9 +272,52 @@ function wmtk.patch.jmp(site, target) end
 ---@return string
 function wmtk.patch.jz(site, target) end
 
+--- lea dst,[base+disp]
+---@param arg1 string
+---@param arg2 string
+---@param disp number
+---@return string
+function wmtk.patch.lea(arg1, arg2, disp) end
+
+--- mov dst,[base+disp] (disp omitted = mov dst,src register-register)
+---@param arg1 string
+---@param arg2 string
+---@param disp number|nil
+---@return string
+function wmtk.patch.mov(arg1, arg2, disp) end
+
+--- mov reg,imm32
+---@param arg1 string
+---@param imm any
+---@return string
+function wmtk.patch.mov_imm(arg1, imm) end
+
+--- mov dword [base+disp],imm32
+---@param arg1 string
+---@param disp number
+---@param imm any
+---@return string
+function wmtk.patch.mov_mem(arg1, disp, imm) end
+
 ---@param n number
 ---@return string
 function wmtk.patch.nop(n) end
+
+--- push reg
+---@param arg1 string
+---@return string
+function wmtk.patch.push(arg1) end
+
+--- ret [imm16]
+---@param imm16 number|nil
+---@return string
+function wmtk.patch.ret(imm16) end
+
+--- test dst,src (register-register)
+---@param arg1 string
+---@param arg2 string
+---@return string
+function wmtk.patch.test(arg1, arg2) end
 
 ---@param n any
 ---@return string
@@ -1427,14 +1478,7 @@ wmtk.world = {}
 ---@return string|nil
 function wmtk.world.get_current() end
 
---- invalidates world
-function wmtk.world.invalidate() end
-
---- returns if world is valid
----@return boolean
+--- returns if a world is currently loaded
+---@return any
 function wmtk.world.is_active() end
-
---- overrides set world
----@param name string|nil
-function wmtk.world.set(name) end
 

@@ -3,7 +3,7 @@
 -- Loaded from mods/ by the toolkit. Everything here runs on the thin wmtk.*
 -- primitives exposed by the DLL:
 --   wmtk.exec(cmd) / wmtk.exec_console(cmd)   run a TSC command
---   wmtk.world.get_current() / wmtk.set_world(n)  active level name
+--   wmtk.world.get_current()          active level name (MENU in the menu)
 --   wmtk.mem.read_*/write_*                   raw memory access
 --   wmtk.g.*()                                current global object pointers
 --   wmtk.hooks.on_init/on_frame(dt)/on_imgui  lifecycle callbacks
@@ -13,6 +13,10 @@
 -- wmtk.ui in wmtk.hooks.on_imgui) calls coop.enable(n)/coop.disable().
 -- Co-op API lives in the global `coop` table: coop.enable/disable/status/
 -- play_level_multi.
+
+_META = {
+	deps = { "patches" },
+}
 
 local log = wmtk.log.info
 local warn = wmtk.log.warn
@@ -157,7 +161,7 @@ function coop.enable(n, chars)
 	-- world must be known BEFORE relaunch (PlayLevelMulti needs the name)
 	local w = current_world()
 	if not w or w == "MENU" or w == "GLOBAL" then
-		warn("wmtk: world unknown — get into a level first " .. "(or wmtk.set_world('NAME'))")
+		warn("wmtk: world unknown — get into a level first")
 		return
 	end
 	S.players = n
@@ -185,6 +189,9 @@ end
 -- we're in-level, go BackToMenu first, then fire the command.
 -- Usage from the Lua console: coop.play_level_multi("TU_EARTH", "P_WALLE", "P_EVE")
 function coop.play_level_multi(world, ...)
+	if not world then
+		world = current_world()
+	end
 	local chars = { ... }
 	if #chars == 0 then
 		chars = { "P_WALLE", "P_EVE" }
@@ -195,9 +202,7 @@ function coop.play_level_multi(world, ...)
 	end
 	local cmd = table.concat(parts, " ")
 
-	local w = current_world()
-	if w and w ~= "MENU" and w ~= "GLOBAL" then
-		log("wmtk: in-level PlayLevelMulti unsupported — returning to menu first")
+	if world and world ~= "MENU" and world ~= "GLOBAL" then
 		exec("BackToMenu")
 		wmtk.thread.defer(function()
 			wmtk.thread.wait(1)
@@ -210,45 +215,31 @@ function coop.play_level_multi(world, ...)
 	end
 end
 
-function coop.play_test()
-	coop.play_level_multi("TU_EARTH")
-end
-
--- Teleport player(s) to a world position (x, y, z).
---   coop.teleport(x, y, z)          -> all active players
---   coop.teleport(x, y, z, slot)    -> one player (1-based; index = slot-1,
---                                    matching the AddGamePlayer id ordering)
--- Returns the number of players teleported (-1 on failure).
-function coop.teleport(x, y, z, slot)
-	return wmtk.teleport(tonumber(x), tonumber(y), tonumber(z), slot and tonumber(slot) - 1 or nil)
-end
-
 -- Teleport through the game's own teleport request (does not rubber-band).
 -- Enables dat_8d07ac ("ActiveTeleport"), queues agent+0xd70 = 1 and the
 -- destination at agent+0xd74/d78/d7c; the engine's PlayerMove_G::vfunc_13
 -- applies it on the next move update via sub_5eb330 (hard SetTransform).
---   coop.teleport_engine(x, y, z)                     -> all active players
---   coop.teleport_engine(x, y, z, slot)               -> one player (1-based)
---   coop.teleport_engine(x, y, z, slot, true)         -> ... and set the
---                                                        respawn point there
+--   coop.teleport(x, y, z)                     -> all active players
+--   coop.teleport(x, y, z, slot)               -> one player (1-based)
+--   coop.teleport(x, y, z, slot, true)         -> ... and set the
+--                                                  respawn point there
 -- set_spawn defaults to false: the pawn's spawn/checkpoint transform
 -- (pawn+0xfc/+0x108) is snapshotted by the C++ binding and restored once the
 -- engine consumed the request, so respawning stays where it was.
 -- Returns the number of players queued (-1 on failure).
-function coop.teleport_engine(x, y, z, slot, set_spawn)
+function coop.teleport(x, y, z, slot, set_spawn)
 	local s = slot and tonumber(slot) or nil
-	local done = wmtk.teleport_engine(tonumber(x), tonumber(y), tonumber(z),
-		s and (s - 1) or nil, set_spawn and true or false)
+	local done = wmtk.teleport(tonumber(x), tonumber(y), tonumber(z), s and (s - 1) or nil, set_spawn and true or false)
 	return done
 end
 
 -- Per-player helper for the coop mod: teleport player number `slot` (1-based).
 function coop.teleport_player(slot, x, y, z, set_spawn)
-	return coop.teleport_engine(x, y, z, slot, set_spawn)
+	return coop.teleport(x, y, z, slot, set_spawn)
 end
 
 -- Debug/inspection helpers (tp_status, players, debug_player, scans, dumps,
--- hexdump, poke_*) live in mods/debug.lua as dbg.*.
+-- hexdump, poke_*) live in mods/dbg.lua as dbg.*.
 
 function coop.status()
 	local w = current_world() or "?"
@@ -339,23 +330,5 @@ function wmtk.hooks.on_imgui()
 end
 
 function wmtk.hooks.on_init()
-	-- Engine crash patches are defined by mods/patches.lua and applied here,
-	-- once the engine globals exist. Each patch verifies the site bytes first.
-	local P = wmtk.patches
-	if P then
-		for _, name in ipairs({ "sound", "camera", "gameclip", "mission", "copyblock", "handle130" }) do
-			local fn = P[name]
-			if type(fn) == "function" then
-				local ok, res = pcall(fn)
-				if ok and res then
-					log(string.format("wmtk: %s crash-fix applied", name))
-				else
-					warn(string.format("wmtk: %sfix failed: %s", name, tostring(res)))
-				end
-			end
-		end
-	else
-		warn("wmtk: patches.lua not loaded; engine crash fixes missing")
-	end
 	log("coop.lua loaded — press ~ for the console, use the Co-op panel or coop.enable(2)")
 end
