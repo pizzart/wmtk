@@ -222,7 +222,7 @@ function wmtk.on_init()
     -- once the engine globals exist. Each patch verifies the site bytes first.
     local P = wmtk.patches
     if P then
-        for _, name in ipairs({ "sound", "camera", "gameclip", "mission" }) do
+        for _, name in ipairs({ "sound", "camera", "gameclip", "mission", "copyblock", "handle130" }) do
             local fn = P[name]
             if type(fn) == "function" then
                 local ok, res = pcall(fn)

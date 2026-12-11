@@ -16,7 +16,7 @@
 //   wmtk.patch.code_cave(n)            executable scratch space for patches
 //   wmtk.hwnd() / wmtk.d3d_device()    render-window / device pointers
 //
-// Callbacks invoked by wmtk.cpp each frame (set them in a mod):
+// Callbacks invoked by wmtk.cpp (set them in a mod):
 //   wmtk.on_init()                     once, when engine globals are live
 //   wmtk.on_frame(dt_seconds)          every rendered frame
 

@@ -281,4 +281,123 @@ function M.mission()
     return true
 end
 
+-- ---------------------------------------------------------------------------
+-- copyblock: sub_704e30 is a shared "copy 10 dwords from this+4 to dst" helper
+-- used by ~20 GUI/mission widget functions (Dialog_G, CMovie_G, CBox_G,
+-- CGauge_G, CCounter_G, mission targets). During level teardown a stale widget
+-- calls it with this==NULL (handle lookup miss), so the SOURCE becomes 4:
+--   0x704e30  mov eax,[esp+4]
+--   0x704e34  push esi
+--   0x704e35  push edi
+--   0x704e36  lea esi,[ecx+4]      <- ESI==4 when ECX==0
+--   0x704e39  mov ecx,0xa
+--   0x704e3e  mov edi,eax
+--   0x704e40  movsd.rep            <- faults reading ES:[ESI]==4
+-- Fix: JMP to a cave that skips the copy when this(ECX) or dst < 0x10000 (no
+-- real pointer is ever that low); the skipped copy only loses GUI state for a
+-- dead widget.
+-- ---------------------------------------------------------------------------
+
+function M.copyblock()
+    if already("copyblock") then return true end
+
+    local site = va(0x304e30)  -- VA 0x704e30
+    local back = va(0x304e39)  -- VA 0x704e39 (mov ecx,0xa)
+    if site == 0 then warn("wmtk.copyblockfix: exe base unresolved"); return false end
+
+    -- sanity: expect 8B 44 24 04 56 57 8D 71 04 (9 bytes)
+    if not site_matches(site, "\x8B\x44\x24\x04\x56\x57\x8D\x71\x04") then
+        warn("wmtk.copyblockfix: bad site"); return false
+    end
+
+    local cave = P.code_cave(48)
+    if cave == 0 then warn("wmtk.copyblockfix: no code cave found"); return false end
+
+    -- site patch: JMP cave ; NOP x4  (9 bytes)
+    if not wmtk.mem.write_bytes(site, P.jmp(site, cave) .. P.nop(4)) then
+        warn("wmtk.copyblockfix: site write failed"); return false
+    end
+
+    -- cave code (32 bytes):
+    --   mov  eax,[esp+4]        ; dst
+    --   cmp  ecx,0x10000        ; this
+    --   jb   ret                ; null/stale this -> skip
+    --   cmp  eax,0x10000        ; dst
+    --   jb   ret                ; bad dst -> skip
+    --   push esi / push edi / lea esi,[ecx+4]
+    --   jmp  back               ; resume at mov ecx,0xa (edi set there)
+    -- ret:
+    --   ret  4
+    local code = "\x8B\x44\x24\x04"                    -- mov eax,[esp+4]
+        .. "\x81\xF9\x00\x00\x01\x00"                  -- cmp ecx,0x10000
+        .. "\x72\x11"                                  -- jb +17 -> ret at cave+29
+        .. "\x3D\x00\x00\x01\x00"                      -- cmp eax,0x10000
+        .. "\x72\x0A"                                  -- jb +10 -> ret at cave+29
+        .. "\x56"                                      -- push esi
+        .. "\x57"                                      -- push edi
+        .. "\x8D\x71\x04"                              -- lea esi,[ecx+4]
+        .. P.jmp(cave + 24, back)                      -- ends at cave+29
+        .. "\xC2\x04\x00"                              -- ret 4
+
+    if not wmtk.mem.write_bytes(cave, code) then
+        warn("wmtk.copyblockfix: cave write failed"); return false
+    end
+
+    mark("copyblock")
+    log(string.format("wmtk.copyblockfix: patched site=0x%X cave=0x%X", site, cave))
+    return true
+end
+
+-- ---------------------------------------------------------------------------
+-- handle130: sub_6cbed0 resolves a handle stored at this+0x54 through the
+-- level handle table, then dereferences the result unconditionally:
+--   0x6cbeda  call 0x586a70           ; resolve_handle -> EAX (0 on miss)
+--   0x6cbedf  mov eax,[eax+0x130]     <- faults when EAX==0
+--   0x6cbee5  test [eax+0xf0],0xffffc000
+--   0x6cbeef  jz  0x6cbf02            ; "not found" -> *out=0, ret 4
+-- Seen when reloading an already-loaded level (stale handle in the object
+-- being torn down). Fix: JMP to a cave that sends EAX==0 to the function's
+-- own not-found path at 0x6cbf02.
+-- ---------------------------------------------------------------------------
+
+function M.handle130()
+    if already("handle130") then return true end
+
+    local site = va(0x2cbedf)  -- VA 0x6cbedf
+    local back = va(0x2cbee5)  -- VA 0x6cbee5 (test [eax+0xf0],...)
+    local notfound = va(0x2cbf02) -- VA 0x6cbf02 (*out=0, ret 4)
+    if site == 0 then warn("wmtk.handle130fix: exe base unresolved"); return false end
+
+    -- sanity: expect 8B 80 30 01 00 00 (6 bytes)
+    if not site_matches(site, "\x8B\x80\x30\x01\x00\x00") then
+        warn("wmtk.handle130fix: bad site"); return false
+    end
+
+    local cave = P.code_cave(32)
+    if cave == 0 then warn("wmtk.handle130fix: no code cave found"); return false end
+
+    -- site patch: JMP cave ; NOP   (6 bytes, covers the whole MOV)
+    if not wmtk.mem.write_bytes(site, P.jmp(site, cave) .. P.nop(1)) then
+        warn("wmtk.handle130fix: site write failed"); return false
+    end
+
+    -- cave code (19 bytes):
+    --   test eax,eax
+    --   jz   notfound           ; null handle -> engine's own not-found path
+    --   mov  eax,[eax+0x130]
+    --   jmp  back
+    local code = "\x85\xC0"
+        .. P.jz(cave + 2, notfound)              -- ends at cave+8
+        .. "\x8B\x80\x30\x01\x00\x00"              -- mov eax,[eax+0x130]
+        .. P.jmp(cave + 14, back)                -- ends at cave+19
+
+    if not wmtk.mem.write_bytes(cave, code) then
+        warn("wmtk.handle130fix: cave write failed"); return false
+    end
+
+    mark("handle130")
+    log(string.format("wmtk.handle130fix: patched site=0x%X cave=0x%X", site, cave))
+    return true
+end
+
 return M

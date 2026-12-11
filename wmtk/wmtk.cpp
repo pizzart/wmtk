@@ -30,6 +30,7 @@
 #include <tlhelp32.h>
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <imgui_impl_win32.h>
 #include <imgui_impl_dx9.h>
 
@@ -340,8 +341,12 @@ void load_mods_directory(const std::wstring& mods_dir_w)
     std::string mods_dir = wide_to_utf8(mods_dir_w.c_str());
 
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(mods_dir_w.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
+    std::wstring pattern = join_path(mods_dir_w, L"*");
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        SPDLOG_WARN("wmtk: cannot enumerate mods dir {}", mods_dir);
+        return;
+    }
 
     std::vector<std::wstring> files;
     do {
@@ -658,6 +663,16 @@ struct Console
     bool                  ScrollToBottom;
     int                   CompletionKind;        // 0 none, 1 TSC, 2 Lua
     std::vector<std::string> CandidateStore;
+    bool                  CompletionPopupOpen = false;
+    int                   CompletionTarget = 0;  // 1 TSC, 2 Lua
+    int                   CompletionClicked = -1;
+    int                   CompletionActiveIdx = -1;
+    bool                  CompletionSelectionChanged = false;
+    std::string           CompletionPrefix;
+    std::string           CompletionSuffix;
+    ImVec2                CompletionPos = ImVec2(0, 0);
+    bool                  CompletionHasPos = false;
+    bool                  CompletionRefocus = false;
 
     Console()
     {
@@ -732,6 +747,89 @@ struct Console
             if (d == std::string::npos) return scope.is<sol::table>();
             pos = d + 1;
         }
+    }
+
+    void    ApplyCompletionCandidate(int idx)
+    {
+        if (idx < 0 || idx >= static_cast<int>(CandidateStore.size()))
+            return;
+        const std::string& cand = CandidateStore[idx];
+        const char* sep = " ";
+        if (CompletionTarget == 2 && LuaNameIsTable(cand))
+            sep = ".";
+        const std::string text = CompletionPrefix + cand + sep + CompletionSuffix;
+        char* buf = (CompletionTarget == 1) ? TSCInputBuf : LuaInputBuf;
+        const size_t cap = (CompletionTarget == 1) ? sizeof(TSCInputBuf) : sizeof(LuaInputBuf);
+        strncpy(buf, text.c_str(), cap - 1);
+        buf[cap - 1] = '\0';
+        CompletionPopupOpen = false;
+        CompletionClicked = -1;
+        CompletionActiveIdx = -1;
+        CompletionSelectionChanged = false;
+        CompletionHasPos = false;
+        CompletionRefocus = true;
+    }
+
+    std::string GatherCompletionCandidates(const char* buf_begin, const char* word_start, const char* word_end)
+    {
+        CandidateStore.clear();
+        std::string word(word_start, word_end);
+        if (CompletionKind == 1)
+        {
+            // TSC: only complete the first word (command name)
+            if (word_start == buf_begin)
+                for (const char* c : kTscCommands)
+                    if (prefix_match_ci(c, word))
+                        CandidateStore.push_back(c);
+        }
+        else if (CompletionKind == 2)
+        {
+            try { CollectLuaCandidates(word); }
+            catch (const sol::error&) {}
+        }
+        return word;
+    }
+
+    void    RefreshCompletionPopup(ImGuiInputTextCallbackData* data)
+    {
+        const char* word_end = data->Buf + data->CursorPos;
+        const char* word_start = word_end;
+        while (word_start > data->Buf)
+        {
+            const char c = word_start[-1];
+            if (c == ' ' || c == '\t' || c == ',' || c == ';')
+                break;
+            word_start--;
+        }
+        if (word_start == word_end && word_start > data->Buf)
+        {
+            CompletionPopupOpen = false;
+            CompletionClicked = -1;
+            CompletionActiveIdx = -1;
+            CompletionSelectionChanged = false;
+            CompletionHasPos = false;
+            CompletionRefocus = false;
+            return;
+        }
+        GatherCompletionCandidates(data->Buf, word_start, word_end);
+        if (CandidateStore.empty())
+        {
+            CompletionPopupOpen = false;
+            CompletionClicked = -1;
+            CompletionActiveIdx = -1;
+            CompletionSelectionChanged = false;
+            CompletionHasPos = false;
+            CompletionRefocus = false;
+            return;
+        }
+        CompletionPrefix.assign(data->Buf, static_cast<size_t>(word_start - data->Buf));
+        CompletionSuffix.assign(word_end, static_cast<size_t>(data->BufTextLen - (word_end - data->Buf)));
+        CompletionTarget = CompletionKind;
+        CompletionClicked = -1;
+        CompletionActiveIdx = 0;
+        CompletionSelectionChanged = false;
+        CompletionPopupOpen = true;
+        CompletionHasPos = false;
     }
 
     void    ClearLog()
@@ -831,16 +929,40 @@ struct Console
 
         // Command-line
         bool reclaim_focus = false;
-        ImGuiInputTextFlags input_text_flags = ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_EscapeClearsAll | ImGuiInputTextFlags_CallbackCompletion | ImGuiInputTextFlags_CallbackHistory;
+        ImGuiInputTextFlags input_text_flags = ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_EscapeClearsAll | ImGuiInputTextFlags_CallbackCompletion | ImGuiInputTextFlags_CallbackHistory | ImGuiInputTextFlags_CallbackEdit;
         CompletionKind = 1;
         if (ImGui::InputText("TSC", TSCInputBuf, IM_ARRAYSIZE(TSCInputBuf), input_text_flags, &TextEditCallbackStub, (void*)this))
         {
-            char* s = TSCInputBuf;
-            Strtrim(s);
-            if (s[0])
-                ExecCommand(s);
-            TSCInputBuf[0] = '\0';
+            if (!ImGui::IsKeyPressed(ImGuiKey_Escape) &&
+                CompletionPopupOpen && CompletionTarget == 1 && CompletionActiveIdx >= 0)
+            {
+                ApplyCompletionCandidate(CompletionActiveIdx);
+            }
+            else
+            {
+                CompletionPopupOpen = false;
+                CompletionClicked = -1;
+                CompletionActiveIdx = -1;
+                CompletionSelectionChanged = false;
+                CompletionHasPos = false;
+                CompletionRefocus = false;
+                char* s = TSCInputBuf;
+                Strtrim(s);
+                if (s[0])
+                    ExecCommand(s);
+                TSCInputBuf[0] = '\0';
+            }
             reclaim_focus = true;
+        }
+        if (CompletionPopupOpen && CompletionTarget == 1)
+        {
+            CompletionPos = ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y);
+            CompletionHasPos = true;
+        }
+        if (CompletionRefocus && CompletionTarget == 1)
+        {
+            reclaim_focus = true;
+            CompletionRefocus = false;
         }
 
         // Auto-focus on window apparition
@@ -850,29 +972,103 @@ struct Console
 
         CompletionKind = 2;
         if (ImGui::InputText("Lua", LuaInputBuf, IM_ARRAYSIZE(LuaInputBuf),
-                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackCompletion,
+                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackCompletion |
+                ImGuiInputTextFlags_CallbackHistory | ImGuiInputTextFlags_CallbackEdit,
                 &TextEditCallbackStub, (void*)this))
         {
-            SPDLOG_INFO("# {}", LuaInputBuf);
-            sol::state &lua = theLua();
-            auto result = lua.safe_script(LuaInputBuf);
-            if (!result.valid())
+            if (!ImGui::IsKeyPressed(ImGuiKey_Escape) &&
+                CompletionPopupOpen && CompletionTarget == 2 && CompletionActiveIdx >= 0)
             {
-                sol::error err = result;
-                SPDLOG_ERROR(err.what());
+                ApplyCompletionCandidate(CompletionActiveIdx);
             }
             else
             {
-                lua["wmtk"]["log"]["info"](result);
+                CompletionPopupOpen = false;
+                CompletionClicked = -1;
+                CompletionActiveIdx = -1;
+                CompletionSelectionChanged = false;
+                CompletionHasPos = false;
+                CompletionRefocus = false;
+                SPDLOG_INFO("# {}", LuaInputBuf);
+                sol::state &lua = theLua();
+                auto result = lua.safe_script(LuaInputBuf);
+                if (!result.valid())
+                {
+                    sol::error err = result;
+                    SPDLOG_ERROR(err.what());
+                }
+                else
+                {
+                    lua["wmtk"]["log"]["info"](result);
+                }
+                LuaInputBuf[0] = '\0';
             }
-            LuaInputBuf[0] = '\0';
+        }
+        if (CompletionPopupOpen && CompletionTarget == 2)
+        {
+            CompletionPos = ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y);
+            CompletionHasPos = true;
+        }
+        if (CompletionRefocus && CompletionTarget == 2)
+        {
+            ImGui::SetKeyboardFocusHere(-1);
+            CompletionRefocus = false;
         }
 
         ImGui::End();
+
+        if (CompletionPopupOpen &&
+            (ImGui::IsKeyPressed(ImGuiKey_Backspace) || ImGui::IsKeyPressed(ImGuiKey_Delete) ||
+             ImGui::IsKeyPressed(ImGuiKey_Escape)))
+        {
+            CompletionPopupOpen = false;
+            CompletionClicked = -1;
+            CompletionActiveIdx = -1;
+            CompletionSelectionChanged = false;
+            CompletionHasPos = false;
+            CompletionRefocus = false;
+        }
+
+        if (CompletionPopupOpen && CompletionHasPos && !CandidateStore.empty())
+        {
+            ImGuiWindowFlags popup_flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                           ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                                           ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoFocusOnAppearing |
+                                           ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoDocking;
+            ImGui::SetNextWindowPos(CompletionPos);
+            const float line_h = ImGui::GetTextLineHeightWithSpacing();
+            const int shown = CandidateStore.size() > 8 ? 8 : static_cast<int>(CandidateStore.size());
+            ImGui::SetNextWindowSize(ImVec2(320.0f, line_h * shown + ImGui::GetStyle().WindowPadding.y * 2.0f));
+            if (ImGui::Begin("##wmtk_completion", nullptr, popup_flags))
+            {
+                if (ImGuiWindow* popup_window = ImGui::GetCurrentWindow())
+                    ImGui::BringWindowToDisplayFront(popup_window);
+                if (CompletionActiveIdx >= static_cast<int>(CandidateStore.size()))
+                    CompletionActiveIdx = static_cast<int>(CandidateStore.size()) - 1;
+                for (int i = 0; i < static_cast<int>(CandidateStore.size()); i++)
+                {
+                    const bool active = (i == CompletionActiveIdx);
+                    if (ImGui::Selectable(CandidateStore[i].c_str(), active))
+                        CompletionClicked = i;
+                    if (active && CompletionSelectionChanged)
+                    {
+                        ImGui::SetScrollHereY(0.5f);
+                        CompletionSelectionChanged = false;
+                    }
+                }
+            }
+            ImGui::End();
+            if (CompletionClicked >= 0)
+                ApplyCompletionCandidate(CompletionClicked);
+        }
     }
 
     void    ExecCommand(const char* command_line)
     {
+        CompletionPopupOpen = false;
+        CompletionClicked = -1;
+        CompletionHasPos = false;
+        CompletionRefocus = false;
         SPDLOG_INFO("# {}\n", command_line);
 
         // Insert into history. First find match and delete it so it can be pushed to the back.
@@ -903,6 +1099,10 @@ struct Console
     {
         switch (data->EventFlag)
         {
+        case ImGuiInputTextFlags_CallbackEdit:
+            if (CompletionPopupOpen && CompletionTarget == CompletionKind)
+                RefreshCompletionPopup(data);
+            break;
         case ImGuiInputTextFlags_CallbackCompletion:
             {
                 // Example of TEXT COMPLETION
@@ -916,22 +1116,29 @@ struct Console
                     word_start--;
                 }
 
-                ImVector<const char*> candidates;
+                if (CompletionPopupOpen && CompletionTarget == CompletionKind &&
+                    CompletionActiveIdx >= 0 && CompletionActiveIdx < static_cast<int>(CandidateStore.size()))
+                {
+                    const std::string& cand = CandidateStore[CompletionActiveIdx];
+                    data->DeleteChars((int)(word_start - data->Buf), (int)(word_end - word_start));
+                    data->InsertChars(data->CursorPos, cand.c_str());
+                    const bool is_table = CompletionKind == 2 && LuaNameIsTable(cand);
+                    data->InsertChars(data->CursorPos, is_table ? "." : " ");
+                    CompletionPopupOpen = false;
+                    CompletionClicked = -1;
+                    CompletionActiveIdx = -1;
+                    CompletionSelectionChanged = false;
+                    CompletionHasPos = false;
+                    CompletionRefocus = false;
+                    break;
+                }
 
-                std::string word_str(word_start, word_end);
-                if (CompletionKind == 1)
-                {
-                    // TSC: only complete the first word (command name)
-                    if (word_start == data->Buf)
-                        for (const char* c : kTscCommands)
-                            if (prefix_match_ci(c, word_str))
-                                CandidateStore.push_back(c);
-                }
-                else if (CompletionKind == 2)
-                {
-                    try { CollectLuaCandidates(word_str); }
-                    catch (const sol::error&) {}
-                }
+                CompletionPopupOpen = false;
+                CompletionHasPos = false;
+                CompletionRefocus = false;
+                std::string word_str = GatherCompletionCandidates(data->Buf, word_start, word_end);
+
+                ImVector<const char*> candidates;
                 for (const std::string& s : CandidateStore)
                     candidates.push_back(s.c_str());
 
@@ -949,6 +1156,14 @@ struct Console
                 }
                 else
                 {
+                    CompletionPrefix.assign(data->Buf, static_cast<size_t>(word_start - data->Buf));
+                    CompletionSuffix.assign(word_end, static_cast<size_t>(data->BufTextLen - (word_end - data->Buf)));
+                    CompletionTarget = CompletionKind;
+                    CompletionClicked = -1;
+                    CompletionActiveIdx = word_str.empty() ? -1 : 0;
+                    CompletionSelectionChanged = false;
+                    CompletionPopupOpen = true;
+
                     int match_len = (int)(word_end - word_start);
                     for (;;)
                     {
@@ -969,16 +1184,27 @@ struct Console
                         data->DeleteChars((int)(word_start - data->Buf), (int)(word_end - word_start));
                         data->InsertChars(data->CursorPos, candidates[0], candidates[0] + match_len);
                     }
-
-                    SPDLOG_INFO("Possible matches:\n");
-                    for (int i = 0; i < candidates.Size; i++)
-                        SPDLOG_INFO("- {}\n", candidates[i]);
                 }
 
                 break;
             }
         case ImGuiInputTextFlags_CallbackHistory:
             {
+                if (CompletionPopupOpen && CompletionTarget == CompletionKind)
+                {
+                    const int count = static_cast<int>(CandidateStore.size());
+                    if (count > 0)
+                    {
+                        if (CompletionActiveIdx < 0)
+                            CompletionActiveIdx = (data->EventKey == ImGuiKey_DownArrow) ? 0 : count - 1;
+                        else if (data->EventKey == ImGuiKey_UpArrow)
+                            CompletionActiveIdx = (CompletionActiveIdx - 1 + count) % count;
+                        else if (data->EventKey == ImGuiKey_DownArrow)
+                            CompletionActiveIdx = (CompletionActiveIdx + 1) % count;
+                        CompletionSelectionChanged = true;
+                    }
+                    break;
+                }
                 // Example of HISTORY
                 const int prev_history_pos = HistoryPos;
                 if (data->EventKey == ImGuiKey_UpArrow)
