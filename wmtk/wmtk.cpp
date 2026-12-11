@@ -11,18 +11,18 @@
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+
+// clang-format off
 #include <windows.h>
 #include <shellapi.h>
+// clang-format on
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
-#include <optional>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include <d3d9.h>
@@ -30,14 +30,14 @@
 #include <tlhelp32.h>
 
 #include <imgui.h>
-#include <imgui_internal.h>
-#include <imgui_impl_win32.h>
 #include <imgui_impl_dx9.h>
+#include <imgui_impl_win32.h>
+#include <imgui_internal.h>
 
-#include <spdlog/spdlog.h>
 #include <spdlog/sinks/ringbuffer_sink.h>
 #include <spdlog/sinks/rotating_file_sink.h>
 #include <spdlog/sinks/wincolor_sink.h>
+#include <spdlog/spdlog.h>
 
 #define SOL_ALL_SAFETIES_ON 1
 #define SOL_USING_CXX_LUA_JIT 1
@@ -45,12 +45,15 @@
 #define SOL_DEFAULT_PASS_ON_ERROR 1
 #include <sol/sol.hpp>
 
-#include "backward.hpp"
 #include "addr.h"
+#include "backward.hpp"
 #include "bind.h"
 
 // Forward declare message handler from imgui_impl_win32.cpp
-extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd,
+                                                             UINT msg,
+                                                             WPARAM wParam,
+                                                             LPARAM lParam);
 
 namespace {
 
@@ -67,111 +70,111 @@ bool g_scripts_loaded = false;
 // stack from the exception context, then terminates cleanly.
 // ---------------------------------------------------------------------------
 
-BOOL CALLBACK wmtk_read_mem(HANDLE, DWORD64 addr, PVOID buf, DWORD size, LPDWORD read)
-{
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0 ||
-        mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
-        *read = 0;
-        return FALSE;
-    }
-    memcpy(buf, reinterpret_cast<const void*>(addr), size);
-    *read = size;
-    return TRUE;
+BOOL CALLBACK wmtk_read_mem(HANDLE, DWORD64 addr, PVOID buf, DWORD size,
+                            LPDWORD read) {
+  MEMORY_BASIC_INFORMATION mbi{};
+  if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0 ||
+      mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+    *read = 0;
+    return FALSE;
+  }
+  memcpy(buf, reinterpret_cast<const void *>(addr), size);
+  *read = size;
+  return TRUE;
 }
 
 // Stack-walk core used by the crash filter.
 // ctx may be nullptr to use the thread's current context.
-void wmtk_dump_stack(HANDLE hThread, DWORD tid, CONTEXT* ctx, int max_frames)
-{
-    CONTEXT local{};
-    if (ctx == nullptr) {
-        local.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
-        if (!GetThreadContext(hThread, &local))
-            return;
-        ctx = &local;
-    }
-    STACKFRAME64 sf{};
-    sf.AddrPC.Offset = ctx->Eip;
-    sf.AddrPC.Mode = AddrModeFlat;
-    sf.AddrFrame.Offset = ctx->Ebp;
-    sf.AddrFrame.Mode = AddrModeFlat;
-    sf.AddrStack.Offset = ctx->Esp;
-    sf.AddrStack.Mode = AddrModeFlat;
+void wmtk_dump_stack(HANDLE hThread, DWORD tid, CONTEXT *ctx, int max_frames) {
+  CONTEXT local{};
+  if (ctx == nullptr) {
+    local.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
+    if (!GetThreadContext(hThread, &local))
+      return;
+    ctx = &local;
+  }
+  STACKFRAME64 sf{};
+  sf.AddrPC.Offset = ctx->Eip;
+  sf.AddrPC.Mode = AddrModeFlat;
+  sf.AddrFrame.Offset = ctx->Ebp;
+  sf.AddrFrame.Mode = AddrModeFlat;
+  sf.AddrStack.Offset = ctx->Esp;
+  sf.AddrStack.Mode = AddrModeFlat;
 
-    for (int i = 0; i < max_frames; ++i) {
-        if (!StackWalk64(IMAGE_FILE_MACHINE_I386, GetCurrentProcess(), hThread, &sf,
-                         ctx, wmtk_read_mem,
-                         SymFunctionTableAccess64, SymGetModuleBase64, nullptr))
-            break;
-        DWORD64 pc = sf.AddrPC.Offset;
-        if (pc == 0)
-            break;
-        char buf[sizeof(SYMBOL_INFO) + 256]{};
-        auto* sym = reinterpret_cast<SYMBOL_INFO*>(buf);
-        sym->SizeOfStruct = sizeof(SYMBOL_INFO);
-        sym->MaxNameLen = 255;
-        DWORD64 disp = 0;
-        std::string name;
-        if (SymFromAddr(GetCurrentProcess(), pc, &disp, sym))
-            name = sym->Name;
-        IMAGEHLP_MODULE64 mod{};
-        mod.SizeOfStruct = sizeof(mod);
-        std::string modname;
-        uintptr_t rva = 0;
-        if (SymGetModuleInfo64(GetCurrentProcess(), pc, &mod)) {
-            modname = mod.ModuleName;
-            rva = static_cast<uintptr_t>(pc) - static_cast<uintptr_t>(mod.BaseOfImage);
-        }
-        SPDLOG_WARN("wmtk:   stk tid={:5} #{:02} {:08X} {}+0x{:X} {}+0x{:X}",
-                    tid, i, static_cast<unsigned>(pc), modname,
-                    static_cast<unsigned>(rva), name,
-                    static_cast<unsigned>(disp));
-        if (name == "wmtk_read_mem")
-            break;
+  for (int i = 0; i < max_frames; ++i) {
+    if (!StackWalk64(IMAGE_FILE_MACHINE_I386, GetCurrentProcess(), hThread, &sf,
+                     ctx, wmtk_read_mem, SymFunctionTableAccess64,
+                     SymGetModuleBase64, nullptr))
+      break;
+    DWORD64 pc = sf.AddrPC.Offset;
+    if (pc == 0)
+      break;
+    char buf[sizeof(SYMBOL_INFO) + 256]{};
+    auto *sym = reinterpret_cast<SYMBOL_INFO *>(buf);
+    sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+    sym->MaxNameLen = 255;
+    DWORD64 disp = 0;
+    std::string name;
+    if (SymFromAddr(GetCurrentProcess(), pc, &disp, sym))
+      name = sym->Name;
+    IMAGEHLP_MODULE64 mod{};
+    mod.SizeOfStruct = sizeof(mod);
+    std::string modname;
+    uintptr_t rva = 0;
+    if (SymGetModuleInfo64(GetCurrentProcess(), pc, &mod)) {
+      modname = mod.ModuleName;
+      rva =
+          static_cast<uintptr_t>(pc) - static_cast<uintptr_t>(mod.BaseOfImage);
     }
+    SPDLOG_WARN("wmtk:   stk tid={:5} #{:02} {:08X} {}+0x{:X} {}+0x{:X}", tid,
+                i, static_cast<unsigned>(pc), modname,
+                static_cast<unsigned>(rva), name, static_cast<unsigned>(disp));
+    if (name == "wmtk_read_mem")
+      break;
+  }
 }
 
 // Our own unhandled-exception filter. backward::SignalHandling's handler
 // deadlocks under Wine/Wine-sync primitives, turning every crash into a hang.
 // This logs the fault address/registers and the REAL faulting stack (from the
 // exception context), then terminates cleanly.
-LONG WINAPI wmtk_unhandled_filter(EXCEPTION_POINTERS* ep)
-{
-    auto* er = ep->ExceptionRecord;
-    auto* c = ep->ContextRecord;
-    SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME);
-    SymInitialize(GetCurrentProcess(), nullptr, TRUE);
+LONG WINAPI wmtk_unhandled_filter(EXCEPTION_POINTERS *ep) {
+  auto *er = ep->ExceptionRecord;
+  auto *c = ep->ContextRecord;
+  SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME);
+  SymInitialize(GetCurrentProcess(), nullptr, TRUE);
 
-    IMAGEHLP_MODULE64 mod{};
-    mod.SizeOfStruct = sizeof(mod);
-    std::string where;
-    if (SymGetModuleInfo64(GetCurrentProcess(), (DWORD64)er->ExceptionAddress, &mod)) {
-        char buf[128];
-        snprintf(buf, sizeof(buf), "%s+0x%X", mod.ModuleName,
-                 static_cast<unsigned>((uintptr_t)er->ExceptionAddress -
-                                       (uintptr_t)mod.BaseOfImage));
-        where = buf;
-    }
-    SPDLOG_CRITICAL("wmtk: UNHANDLED exception code=0x{:08X} addr={} "
-                    "eip=0x{:08X} eax=0x{:08X} ebx=0x{:08X} ecx=0x{:08X} edx=0x{:08X} "
-                    "esi=0x{:08X} edi=0x{:08X} ebp=0x{:08X} esp=0x{:08X}",
-                    er->ExceptionCode, where, static_cast<unsigned>(reinterpret_cast<uintptr_t>(er->ExceptionAddress)),
-                    c->Eip, c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
-    SPDLOG_CRITICAL("wmtk: faulting stack:");
-    CONTEXT ctx = *c;
-    wmtk_dump_stack(GetCurrentThread(), GetCurrentThreadId(), &ctx, 48);
-    spdlog::default_logger()->flush();
-    TerminateProcess(GetCurrentProcess(), er->ExceptionCode);
-    return EXCEPTION_EXECUTE_HANDLER;
+  IMAGEHLP_MODULE64 mod{};
+  mod.SizeOfStruct = sizeof(mod);
+  std::string where;
+  if (SymGetModuleInfo64(GetCurrentProcess(), (DWORD64)er->ExceptionAddress,
+                         &mod)) {
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s+0x%X", mod.ModuleName,
+             static_cast<unsigned>((uintptr_t)er->ExceptionAddress -
+                                   (uintptr_t)mod.BaseOfImage));
+    where = buf;
+  }
+  SPDLOG_CRITICAL(
+      "wmtk: UNHANDLED exception code=0x{:08X} addr={} "
+      "eip=0x{:08X} eax=0x{:08X} ebx=0x{:08X} ecx=0x{:08X} edx=0x{:08X} "
+      "esi=0x{:08X} edi=0x{:08X} ebp=0x{:08X} esp=0x{:08X}",
+      er->ExceptionCode, where,
+      static_cast<unsigned>(reinterpret_cast<uintptr_t>(er->ExceptionAddress)),
+      c->Eip, c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
+  SPDLOG_CRITICAL("wmtk: faulting stack:");
+  CONTEXT ctx = *c;
+  wmtk_dump_stack(GetCurrentThread(), GetCurrentThreadId(), &ctx, 48);
+  spdlog::default_logger()->flush();
+  TerminateProcess(GetCurrentProcess(), er->ExceptionCode);
+  return EXCEPTION_EXECUTE_HANDLER;
 }
 
 } // namespace
 
 // Called by hooks.cpp with our DLL's directory (mods/ lives there).
-void wmtk_set_module_path(const wchar_t* dir)
-{
-    g_module_dir = dir ? dir : L"";
+void wmtk_set_module_path(const wchar_t *dir) {
+  g_module_dir = dir ? dir : L"";
 }
 
 // ---------------------------------------------------------------------------
@@ -179,389 +182,378 @@ void wmtk_set_module_path(const wchar_t* dir)
 // ---------------------------------------------------------------------------
 
 // Can't make this a global because of static initialization fiasco
-backward::SignalHandling &theSignalHandling()
-{
-    static backward::SignalHandling sh;
-    return sh;
+backward::SignalHandling &theSignalHandling() {
+  static backward::SignalHandling sh;
+  return sh;
 }
 
-sol::state &theLua()
-{
-    static sol::state lua;
-    return lua;
+sol::state &theLua() {
+  static sol::state lua;
+  return lua;
 }
 
-std::string lua_stack_args_to_string(lua_State* L, int first)
-{
-    std::string message;
-    int n = lua_gettop(L);
-    for (int i = first; i <= n; ++i) {
-        if (i > first) message += "\t";
-        size_t len = 0;
-        const char* s = lua_tolstring(L, i, &len);
-        if (s != nullptr)
-            message.append(s, len);
-        else
-            message += "(nil)";
-    }
-    return message;
+std::string lua_stack_args_to_string(lua_State *L, int first) {
+  std::string message;
+  int n = lua_gettop(L);
+  for (int i = first; i <= n; ++i) {
+    if (i > first)
+      message += "\t";
+    size_t len = 0;
+    const char *s = lua_tolstring(L, i, &len);
+    if (s != nullptr)
+      message.append(s, len);
+    else
+      message += "(nil)";
+  }
+  return message;
 }
 
-int lua_log_impl(lua_State* L, spdlog::level::level_enum level, int first)
-{
-    spdlog::log(level, "{}", lua_stack_args_to_string(L, first));
-    return 0;
+int lua_log_impl(lua_State *L, spdlog::level::level_enum level, int first) {
+  spdlog::log(level, "{}", lua_stack_args_to_string(L, first));
+  return 0;
 }
 
-int lua_log_trace(lua_State* L)   { return lua_log_impl(L, spdlog::level::trace, 1); }
-int lua_log_debug(lua_State* L)   { return lua_log_impl(L, spdlog::level::debug, 1); }
-int lua_log_info(lua_State* L)    { return lua_log_impl(L, spdlog::level::info, 1); }
-int lua_log_warn(lua_State* L)    { return lua_log_impl(L, spdlog::level::warn, 1); }
-int lua_log_error(lua_State* L)   { return lua_log_impl(L, spdlog::level::err, 1); }
-int lua_log_critical(lua_State* L){ return lua_log_impl(L, spdlog::level::critical, 1); }
-int lua_log_any(lua_State* L)
-{
-    int l = static_cast<int>(lua_tointeger(L, 1));
-    if (l < 0 || l > 5) l = 2;   // clamp to valid spdlog levels, default info
-    return lua_log_impl(L, static_cast<spdlog::level::level_enum>(l), 2);
+int lua_log_trace(lua_State *L) {
+  return lua_log_impl(L, spdlog::level::trace, 1);
+}
+int lua_log_debug(lua_State *L) {
+  return lua_log_impl(L, spdlog::level::debug, 1);
+}
+int lua_log_info(lua_State *L) {
+  return lua_log_impl(L, spdlog::level::info, 1);
+}
+int lua_log_warn(lua_State *L) {
+  return lua_log_impl(L, spdlog::level::warn, 1);
+}
+int lua_log_error(lua_State *L) {
+  return lua_log_impl(L, spdlog::level::err, 1);
+}
+int lua_log_critical(lua_State *L) {
+  return lua_log_impl(L, spdlog::level::critical, 1);
+}
+int lua_log_any(lua_State *L) {
+  int l = static_cast<int>(lua_tointeger(L, 1));
+  if (l < 0 || l > 5)
+    l = 2; // clamp to valid spdlog levels, default info
+  return lua_log_impl(L, static_cast<spdlog::level::level_enum>(l), 2);
 }
 
-void wmtk_init_logging_and_lua()
-{
-    static bool done = false;
-    if (done) return;
-    done = true;
+void wmtk_init_logging_and_lua() {
+  static bool done = false;
+  if (done)
+    return;
+  done = true;
 
-    auto console_sink = std::make_shared<spdlog::sinks::wincolor_stdout_sink_mt>();
-    auto rotating_file_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>("logs/wmtk.txt", 1024ull * 1024ull * 1024ull, 5, true);
-    auto ringbuffer_sink = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(256);
+  auto console_sink =
+      std::make_shared<spdlog::sinks::wincolor_stdout_sink_mt>();
+  auto rotating_file_sink =
+      std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+          "logs/wmtk.txt", 1024ull * 1024ull * 1024ull, 5, true);
+  auto ringbuffer_sink =
+      std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(8192);
 
-    auto logger = std::make_shared<spdlog::logger>(spdlog::logger("wmtk_logger", {console_sink, rotating_file_sink, ringbuffer_sink}));
-    logger->flush_on(spdlog::level::trace);   // real-time logs, even on hang
-    spdlog::set_default_logger(logger);
-    SPDLOG_INFO("wmtk: logging initialized");
+  auto logger = std::make_shared<spdlog::logger>(spdlog::logger(
+      "wmtk_logger", {console_sink, rotating_file_sink, ringbuffer_sink}));
+  logger->flush_on(spdlog::level::trace); // real-time logs, even on hang
+  spdlog::set_default_logger(logger);
+  SPDLOG_INFO("wmtk: logging initialized");
 
-    theSignalHandling();
-    // Replace backward's handler (it deadlocks under Wine) with ours, which
-    // logs the fault context + stack then terminates cleanly.
-    SetUnhandledExceptionFilter(wmtk_unhandled_filter);
+  theSignalHandling();
+  // Replace backward's handler (it deadlocks under Wine) with ours, which
+  // logs the fault context + stack then terminates cleanly.
+  SetUnhandledExceptionFilter(wmtk_unhandled_filter);
 
-    sol::state &lua = theLua();
-    lua.open_libraries(
-		sol::lib::base,
-		sol::lib::package,
-		sol::lib::coroutine,
-		sol::lib::string,
-		sol::lib::os,
-		sol::lib::math,
-		sol::lib::table,
-		sol::lib::debug,
-		sol::lib::bit32,
-		sol::lib::io,
-		sol::lib::ffi,
-		sol::lib::jit,
-		sol::lib::utf8
-    );
+  sol::state &lua = theLua();
+  lua.open_libraries(sol::lib::base, sol::lib::package, sol::lib::coroutine,
+                     sol::lib::string, sol::lib::os, sol::lib::math,
+                     sol::lib::table, sol::lib::debug, sol::lib::bit32,
+                     sol::lib::io, sol::lib::ffi, sol::lib::jit,
+                     sol::lib::utf8);
 
-    lua["wmtk"] = lua.create_table_with(
-        "log", lua.create_table_with(
-            "level", lua.create_table_with(
-                "trace", spdlog::level::trace,
-                "debug", spdlog::level::debug,
-                "info", spdlog::level::info,
-                "warn", spdlog::level::warn,
-                "err", spdlog::level::err,
-                "critical", spdlog::level::critical,
-                "off", spdlog::level::off
-            ),
-            "trace", lua_log_trace,
-            "debug", lua_log_debug,
-            "info", lua_log_info,
-            "warn", lua_log_warn,
-            "error", lua_log_error,
-            "critical", lua_log_critical,
-            "log", lua_log_any
-        )
-    );
+  lua["wmtk"] = lua.create_table_with(
+      "log", lua.create_table_with(
+                 "level",
+                 lua.create_table_with(
+                     "trace", spdlog::level::trace, "debug",
+                     spdlog::level::debug, "info", spdlog::level::info, "warn",
+                     spdlog::level::warn, "err", spdlog::level::err, "critical",
+                     spdlog::level::critical, "off", spdlog::level::off),
+                 "trace", lua_log_trace, "debug", lua_log_debug, "info",
+                 lua_log_info, "warn", lua_log_warn, "error", lua_log_error,
+                 "critical", lua_log_critical, "log", lua_log_any));
 
-    // Thin primitives (exec/mem/addr/...) — see bind.cpp.
-    wmtk_bind::register_all(lua);
+  // Thin primitives (exec/mem/addr/...) — see bind.cpp.
+  wmtk_bind::register_all(lua);
 
-    lua["print"] = lua["wmtk"]["log"]["info"];
+  lua["print"] = lua["wmtk"]["log"]["info"];
 }
 
 // ---------------------------------------------------------------------------
 // Script loading (mods/*.lua)
 // ---------------------------------------------------------------------------
 
-std::string wide_to_utf8(const wchar_t* w)
-{
-    if (w == nullptr) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1) return {};
-    std::string s(static_cast<size_t>(n - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
-    return s;
+std::string wide_to_utf8(const wchar_t *w) {
+  if (w == nullptr)
+    return {};
+  int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+  if (n <= 1)
+    return {};
+  std::string s(static_cast<size_t>(n - 1), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+  return s;
 }
 
-std::wstring join_path(const std::wstring& dir, const wchar_t* name)
-{
-    if (dir.empty()) return name;
-    if (dir.back() == L'\\' || dir.back() == L'/') return dir + name;
-    return dir + L"\\" + name;
+std::wstring join_path(const std::wstring &dir, const wchar_t *name) {
+  if (dir.empty())
+    return name;
+  if (dir.back() == L'\\' || dir.back() == L'/')
+    return dir + name;
+  return dir + L"\\" + name;
 }
 
-std::vector<std::string> command_line_args()
-{
-    std::vector<std::string> args;
-    int wargc = 0;
-    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
-    if (wargv != nullptr) {
-        for (int i = 0; i < wargc; ++i)
-            args.push_back(wide_to_utf8(wargv[i]));
-        LocalFree(wargv);
-    }
-    return args;
+std::vector<std::string> command_line_args() {
+  std::vector<std::string> args;
+  int wargc = 0;
+  LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+  if (wargv != nullptr) {
+    for (int i = 0; i < wargc; ++i)
+      args.push_back(wide_to_utf8(wargv[i]));
+    LocalFree(wargv);
+  }
+  return args;
 }
 
-bool run_lua_file(const std::string& path)
-{
-    sol::state &lua = theLua();
-    sol::protected_function_result result = lua.safe_script_file(path);
-    if (!result.valid()) {
-        sol::error err = result;
-        SPDLOG_ERROR("wmtk: {}: {}", path, err.what());
-        return false;
-    }
-    return true;
+bool run_lua_file(const std::string &path) {
+  sol::state &lua = theLua();
+  sol::protected_function_result result = lua.safe_script_file(path);
+  if (!result.valid()) {
+    sol::error err = result;
+    SPDLOG_ERROR("wmtk: {}: {}", path, err.what());
+    return false;
+  }
+  return true;
 }
 
-void load_mods_directory(const std::wstring& mods_dir_w)
-{
-    std::string mods_dir = wide_to_utf8(mods_dir_w.c_str());
+void load_mods_directory(const std::wstring &mods_dir_w) {
+  std::string mods_dir = wide_to_utf8(mods_dir_w.c_str());
 
-    WIN32_FIND_DATAW fd;
-    std::wstring pattern = join_path(mods_dir_w, L"*");
-    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) {
-        SPDLOG_WARN("wmtk: cannot enumerate mods dir {}", mods_dir);
-        return;
-    }
+  WIN32_FIND_DATAW fd;
+  std::wstring pattern = join_path(mods_dir_w, L"*");
+  HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) {
+    SPDLOG_WARN("wmtk: cannot enumerate mods dir {}", mods_dir);
+    return;
+  }
 
-    std::vector<std::wstring> files;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-            continue;
-        // Only Lua mods: the directory may contain docs or .gitkeep.
-        std::wstring name = fd.cFileName;
-        if (name.size() < 5)
-            continue;
-        std::wstring ext = name.substr(name.size() - 4);
-        for (auto& c : ext) c = static_cast<wchar_t>(towlower(c));
-        if (ext != L".lua")
-            continue;
-        files.push_back(fd.cFileName);
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
+  std::vector<std::wstring> files;
+  do {
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+      continue;
+    // Only Lua mods: the directory may contain docs or .gitkeep.
+    std::wstring name = fd.cFileName;
+    if (name.size() < 5)
+      continue;
+    std::wstring ext = name.substr(name.size() - 4);
+    for (auto &c : ext)
+      c = static_cast<wchar_t>(towlower(c));
+    if (ext != L".lua")
+      continue;
+    files.push_back(fd.cFileName);
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
 
-    std::sort(files.begin(), files.end());
-    for (const auto& f : files) {
-        std::wstring full = join_path(mods_dir_w, f.c_str());
-        SPDLOG_INFO("wmtk: loading mod {}", wide_to_utf8(full.c_str()));
-        run_lua_file(wide_to_utf8(full.c_str()));
-    }
+  std::sort(files.begin(), files.end());
+  for (const auto &f : files) {
+    std::wstring full = join_path(mods_dir_w, f.c_str());
+    SPDLOG_INFO("wmtk: loading mod {}", wide_to_utf8(full.c_str()));
+    run_lua_file(wide_to_utf8(full.c_str()));
+  }
 }
 
-void ensure_scripts_loaded()
-{
-    if (g_scripts_loaded) return;
-    if (!we::engine_ready()) return;
+void ensure_scripts_loaded() {
+  if (g_scripts_loaded)
+    return;
+  if (!we::engine_ready())
+    return;
 
-    wmtk_init_logging_and_lua();
+  wmtk_init_logging_and_lua();
 
-    sol::state &lua = theLua();
+  sol::state &lua = theLua();
 
-    // Pass command-line args to a Lua global (scripts may inspect it).
-    std::vector<std::string> args = command_line_args();
-    sol::table argt = lua.create_table();
-    for (size_t i = 0; i < args.size(); ++i)
-        argt[i + 1] = args[i];
-    lua["arg"] = argt;
+  // Pass command-line args to a Lua global (scripts may inspect it).
+  std::vector<std::string> args = command_line_args();
+  sol::table argt = lua.create_table();
+  for (size_t i = 0; i < args.size(); ++i)
+    argt[i + 1] = args[i];
+  lua["arg"] = argt;
 
-    // Load every mod from <dll_dir>\mods (fallback: .\mods).
-    std::wstring mods_dir;
-    if (!g_module_dir.empty())
-        mods_dir = join_path(g_module_dir, L"mods");
-    if (mods_dir.empty() || GetFileAttributesW(mods_dir.c_str()) == INVALID_FILE_ATTRIBUTES)
-        mods_dir = L"mods";
-    if (GetFileAttributesW(mods_dir.c_str()) != INVALID_FILE_ATTRIBUTES)
-        load_mods_directory(mods_dir);
-    else
-        SPDLOG_WARN("wmtk: no mods/ directory found; toolkit primitives still available");
+  // Load every mod from <dll_dir>\mods (fallback: .\mods).
+  std::wstring mods_dir;
+  if (!g_module_dir.empty())
+    mods_dir = join_path(g_module_dir, L"mods");
+  if (mods_dir.empty() ||
+      GetFileAttributesW(mods_dir.c_str()) == INVALID_FILE_ATTRIBUTES)
+    mods_dir = L"mods";
+  if (GetFileAttributesW(mods_dir.c_str()) != INVALID_FILE_ATTRIBUTES)
+    load_mods_directory(mods_dir);
+  else
+    SPDLOG_WARN(
+        "wmtk: no mods/ directory found; toolkit primitives still available");
 
-    g_scripts_loaded = true;
+  g_scripts_loaded = true;
 
-    // Fire wmtk.on_init() if the script defined it.
-    sol::object fn = lua["wmtk"]["on_init"];
-    SPDLOG_INFO("wmtk: on_init present={} type={}", fn.valid(),
-                fn.is<sol::function>() ? "function" : "other");
-    if (fn.is<sol::function>()) {
-        sol::protected_function pf = fn;
-        auto r = pf();
-        if (!r.valid()) {
-            sol::error err = r;
-            SPDLOG_ERROR("wmtk: on_init failed: {}", err.what());
-        }
+  // Fire wmtk.hooks.on_init() if the script defined it.
+  sol::object fn = lua["wmtk"]["hooks"]["on_init"];
+  if (!fn.is<sol::function>())
+    fn = lua["wmtk"]["on_init"];
+  SPDLOG_INFO("wmtk: on_init present={} type={}", fn.valid(),
+              fn.is<sol::function>() ? "function" : "other");
+  if (fn.is<sol::function>()) {
+    sol::protected_function pf = fn;
+    auto r = pf();
+    if (!r.valid()) {
+      sol::error err = r;
+      SPDLOG_ERROR("wmtk: on_init failed: {}", err.what());
     }
+  }
 }
 
 // ---------------------------------------------------------------------------
 // DX9 device-state tracking (kept from fmtk)
 // ---------------------------------------------------------------------------
 
-enum class WMTKDX9DeviceState
-{
-    Unknown,
-    Ready,
-    Lost,
-    Unavailable,
+enum class WMTKDX9DeviceState {
+  Unknown,
+  Ready,
+  Lost,
+  Unavailable,
 };
 
-struct WMTKDX9StateTracker
-{
-    WMTKDX9DeviceState last_state = WMTKDX9DeviceState::Unknown;
-    bool imgui_device_objects_valid = false;
+struct WMTKDX9StateTracker {
+  WMTKDX9DeviceState last_state = WMTKDX9DeviceState::Unknown;
+  bool imgui_device_objects_valid = false;
 };
 
 static WMTKDX9StateTracker g_dx9_state{};
 
-static void update_imgui_cursor_policy()
-{
-    if (ImGui::GetCurrentContext() == nullptr)
-        return;
+static void update_imgui_cursor_policy() {
+  if (ImGui::GetCurrentContext() == nullptr)
+    return;
 
-    ImGuiIO &io = ImGui::GetIO();
-    // Let the game own the OS cursor and draw an ImGui cursor only when overlay is open.
-    io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
-    io.MouseDrawCursor = show_overlay;
+  ImGuiIO &io = ImGui::GetIO();
+  // Let the game own the OS cursor and draw an ImGui cursor only when overlay
+  // is open.
+  io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+  io.MouseDrawCursor = show_overlay;
 }
 
-static const char *dx9_device_state_to_string(WMTKDX9DeviceState state)
-{
-    switch (state)
-    {
-    case WMTKDX9DeviceState::Ready:
-        return "ready";
-    case WMTKDX9DeviceState::Lost:
-        return "lost";
-    case WMTKDX9DeviceState::Unavailable:
-        return "unavailable";
-    case WMTKDX9DeviceState::Unknown:
-    default:
-        return "unknown";
-    }
+static const char *dx9_device_state_to_string(WMTKDX9DeviceState state) {
+  switch (state) {
+  case WMTKDX9DeviceState::Ready:
+    return "ready";
+  case WMTKDX9DeviceState::Lost:
+    return "lost";
+  case WMTKDX9DeviceState::Unavailable:
+    return "unavailable";
+  case WMTKDX9DeviceState::Unknown:
+  default:
+    return "unknown";
+  }
 }
 
-static WMTKDX9DeviceState get_dx9_device_state(HRESULT test_result, bool engine_device_lost)
-{
-    if (engine_device_lost || test_result == D3DERR_DEVICELOST || test_result == D3DERR_DEVICENOTRESET)
-        return WMTKDX9DeviceState::Lost;
-    if (test_result == D3D_OK)
-        return WMTKDX9DeviceState::Ready;
-    return WMTKDX9DeviceState::Unavailable;
+static WMTKDX9DeviceState get_dx9_device_state(HRESULT test_result,
+                                               bool engine_device_lost) {
+  if (engine_device_lost || test_result == D3DERR_DEVICELOST ||
+      test_result == D3DERR_DEVICENOTRESET)
+    return WMTKDX9DeviceState::Lost;
+  if (test_result == D3D_OK)
+    return WMTKDX9DeviceState::Ready;
+  return WMTKDX9DeviceState::Unavailable;
 }
 
-static void update_dx9_imgui_device_state()
-{
-    if (ImGui::GetCurrentContext() == nullptr)
-        return;
+static void update_dx9_imgui_device_state() {
+  if (ImGui::GetCurrentContext() == nullptr)
+    return;
 
-    IDirect3DDevice9* dev = static_cast<IDirect3DDevice9*>(we::g_d3d_device);
-    if (dev == nullptr)
-    {
-        if (g_dx9_state.last_state != WMTKDX9DeviceState::Unavailable)
-        {
-            SPDLOG_WARN("DX9 transition: {} -> {}", dx9_device_state_to_string(g_dx9_state.last_state), dx9_device_state_to_string(WMTKDX9DeviceState::Unavailable));
-            g_dx9_state.last_state = WMTKDX9DeviceState::Unavailable;
-        }
-        if (g_dx9_state.imgui_device_objects_valid)
-        {
-            ImGui_ImplDX9_InvalidateDeviceObjects();
-            g_dx9_state.imgui_device_objects_valid = false;
-            SPDLOG_INFO("DX9 ImGui: invalidated device objects (device unavailable)");
-        }
-        return;
+  IDirect3DDevice9 *dev = static_cast<IDirect3DDevice9 *>(we::g_d3d_device);
+  if (dev == nullptr) {
+    if (g_dx9_state.last_state != WMTKDX9DeviceState::Unavailable) {
+      SPDLOG_WARN("DX9 transition: {} -> {}",
+                  dx9_device_state_to_string(g_dx9_state.last_state),
+                  dx9_device_state_to_string(WMTKDX9DeviceState::Unavailable));
+      g_dx9_state.last_state = WMTKDX9DeviceState::Unavailable;
     }
+    if (g_dx9_state.imgui_device_objects_valid) {
+      ImGui_ImplDX9_InvalidateDeviceObjects();
+      g_dx9_state.imgui_device_objects_valid = false;
+      SPDLOG_INFO("DX9 ImGui: invalidated device objects (device unavailable)");
+    }
+    return;
+  }
 
-    HRESULT test_result = dev->TestCooperativeLevel();
-    if (we::g_device_lost && test_result == D3D_OK)
-    {
-        SPDLOG_WARN("DX9: device_lost was set while device is ready; clearing stale flag");
-        we::g_device_lost = false;
-    }
+  HRESULT test_result = dev->TestCooperativeLevel();
+  if (we::g_device_lost && test_result == D3D_OK) {
+    SPDLOG_WARN(
+        "DX9: device_lost was set while device is ready; clearing stale flag");
+    we::g_device_lost = false;
+  }
 
-    WMTKDX9DeviceState next_state = get_dx9_device_state(test_result, we::g_device_lost);
-    if (next_state != g_dx9_state.last_state)
-    {
-        SPDLOG_INFO(
-            "DX9 transition: {} -> {} (TestCooperativeLevel=0x{:08X}, device_lost={})",
-            dx9_device_state_to_string(g_dx9_state.last_state),
-            dx9_device_state_to_string(next_state),
-            static_cast<unsigned int>(test_result),
-            we::g_device_lost ? 1 : 0
-        );
-        g_dx9_state.last_state = next_state;
-    }
+  WMTKDX9DeviceState next_state =
+      get_dx9_device_state(test_result, we::g_device_lost);
+  if (next_state != g_dx9_state.last_state) {
+    SPDLOG_INFO("DX9 transition: {} -> {} (TestCooperativeLevel=0x{:08X}, "
+                "device_lost={})",
+                dx9_device_state_to_string(g_dx9_state.last_state),
+                dx9_device_state_to_string(next_state),
+                static_cast<unsigned int>(test_result),
+                we::g_device_lost ? 1 : 0);
+    g_dx9_state.last_state = next_state;
+  }
 
-    if (next_state == WMTKDX9DeviceState::Lost || next_state == WMTKDX9DeviceState::Unavailable)
-    {
-        if (g_dx9_state.imgui_device_objects_valid)
-        {
-            ImGui_ImplDX9_InvalidateDeviceObjects();
-            g_dx9_state.imgui_device_objects_valid = false;
-            SPDLOG_INFO("DX9 ImGui: invalidated device objects");
-        }
-        return;
+  if (next_state == WMTKDX9DeviceState::Lost ||
+      next_state == WMTKDX9DeviceState::Unavailable) {
+    if (g_dx9_state.imgui_device_objects_valid) {
+      ImGui_ImplDX9_InvalidateDeviceObjects();
+      g_dx9_state.imgui_device_objects_valid = false;
+      SPDLOG_INFO("DX9 ImGui: invalidated device objects");
     }
+    return;
+  }
 
-    if (next_state == WMTKDX9DeviceState::Ready && !g_dx9_state.imgui_device_objects_valid)
-    {
-        if (ImGui_ImplDX9_CreateDeviceObjects())
-        {
-            g_dx9_state.imgui_device_objects_valid = true;
-            SPDLOG_INFO("DX9 ImGui: recreated device objects");
-        }
-        else
-        {
-            SPDLOG_WARN("DX9 ImGui: failed to recreate device objects");
-        }
+  if (next_state == WMTKDX9DeviceState::Ready &&
+      !g_dx9_state.imgui_device_objects_valid) {
+    if (ImGui_ImplDX9_CreateDeviceObjects()) {
+      g_dx9_state.imgui_device_objects_valid = true;
+      SPDLOG_INFO("DX9 ImGui: recreated device objects");
+    } else {
+      SPDLOG_WARN("DX9 ImGui: failed to recreate device objects");
     }
+  }
 }
 
 // ---------------------------------------------------------------------------
 // ImGui init / frame (called from hooks.cpp)
 // ---------------------------------------------------------------------------
 
-void wmtk_imgui_init()
-{
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
-    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+void wmtk_imgui_init() {
+  IMGUI_CHECKVERSION();
+  ImGui::CreateContext();
+  ImGuiIO &io = ImGui::GetIO();
+  io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+  io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+  io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
 
-    ImGui::StyleColorsDark();
+  ImGui::StyleColorsDark();
 
-    ImGui_ImplWin32_Init(we::g_hwnd);
-    ImGui_ImplDX9_Init(static_cast<IDirect3DDevice9*>(we::g_d3d_device));
-    update_imgui_cursor_policy();
-    g_dx9_state.last_state = WMTKDX9DeviceState::Unknown;
-    g_dx9_state.imgui_device_objects_valid = true;
-    update_dx9_imgui_device_state();
-    g_imgui_ready = true;
+  ImGui_ImplWin32_Init(we::g_hwnd);
+  ImGui_ImplDX9_Init(static_cast<IDirect3DDevice9 *>(we::g_d3d_device));
+  update_imgui_cursor_policy();
+  g_dx9_state.last_state = WMTKDX9DeviceState::Unknown;
+  g_dx9_state.imgui_device_objects_valid = true;
+  update_dx9_imgui_device_state();
+  g_imgui_ready = true;
 
-    SPDLOG_INFO("wmtk: ImGui initialized");
+  SPDLOG_INFO("wmtk: ImGui initialized");
 }
 
 // ---------------------------------------------------------------------------
@@ -570,847 +562,1034 @@ void wmtk_imgui_init()
 
 // TSC command names registered with the game's script dispatcher
 // (sub_6ac8f0 game-side + sub_139db2c engine-side, both via sub_4763b0).
-static const char* const kTscCommands[] = {
-    "ACtivateGamePlayer", "ActivateCHEAT", "ActiveTeleport", "AddArtefact",
-    "AddCHAPter", "AddChampionShip", "AddCharacter", "AddChapterArtefactToFind",
-    "AddChapterImprovableMission", "AddChapterMissionAdvancement",
-    "AddChapterMissionOpen", "AddChapterMissionWon", "AddChapterMovieIntro",
-    "AddCharInPlayer", "AddComboChampionship", "AddExtraCHAMPIONSHIP",
-    "AddExtraCHEAT", "AddExtraMulti", "AddExtraMovieClip", "AddExtraMovieStill",
-    "AddExtraSolo", "AddGamePlayer", "AddGameMovie", "AddInGameTextInfos",
-    "AddIngameDiaLoG", "AddLangDefine", "AddLevel", "AddLevelDemoMenu",
-    "AddLevelMenu", "AddLevelMPEG", "AddLevelRTC", "AddLevelMenuRTC",
-    "AddMUSIC", "AddMISSION", "AddMpegMenu", "AddMISSIONPlayer",
-    "AddMultiGame", "AddRTC", "AddTextInfos", "ALLOCGlobalMission",
-    "AskFailureMenu", "AskMenuSave", "AskMenuType", "BackToMenu", "Be10000PtsRicher",
-    "Be5000PtsRicher", "Be50000PtsRicher", "BeRich", "BlindageFadeAfterRTC",
-    "BlocFader", "BuyAll", "CAMDebug", "CameraINFO", "CameraMouseControl",
-    "CHANGEChapter", "ChangeCurrentPerso", "ChangeStartBase", "CheckAutoStart",
-    "CheckUnlock", "CheatNoRtc", "CLONEClassDone", "CompleteObjectif",
-    "ContinueAfterMission", "ConvertToQuat", "DebugItemMgr", "DebugMC",
-    "DebugMenuBox", "DebugNmyMgr", "DebugWeaponCamera", "DebugWhiteFade",
-    "DisableABILITIESForChapter", "DisableDebugTools", "DisableMusic",
-    "DPlayRtc", "DumpMemoryFile", "EnableDebugTools", "EnableNightmareDifficulty",
-    "EndMENURessourceParsing", "EndOfMission", "EndSTRIP", "ForceUnLock",
-    "GotoDummyName", "GotoDummyTeleport", "HideInGameGUI", "I@SwitchGameToMUlti",
-    "InfoMissions", "InitGameMgr", "InitLanguageMC", "InputDefAdd",
-    "KillFade", "KillHelicopter", "KillPlayer", "KillRTC", "LAUNCHMission",
-    "LEVELLoaded", "Load", "LoadINPUT", "LoadMissionData", "LoadRTC",
-    "MENUDEBug", "MENUDialog", "MENUEndDialog", "MENUEndWindow",
-    "MENUParseTSC", "MENUPlatform", "MENUPropertyBackgroundImage",
-    "MENUPropertyBITMAP", "MENUPropertyBitmapColorAndStyle",
-    "MENUPropertyBitmapDim", "MENUPropertyBitmapStyle",
-    "MENUPropertyCOLOR", "MENUPropertyChecked", "MENUPropertyConstantYSize",
-    "MENUPropertyDisplayedItemCount", "MENUPropertyForceDisplayScrollBar",
-    "MENUPropertyFrameAlignment", "MENUPropertyGoToCriticalColor",
-    "MENUPropertyHorizontalScroll", "MENUPropertyHorizontalScrollTime",
-    "MENUPropertyIgnoreScreenRatio", "MENUPropertyImage",
-    "MENUPropertyListItem", "MENUPropertyLowerCaseForced",
-    "MENUPropertyMAXValue", "MENUPropertyMINValue", "MENUPropertyMoviePath",
-    "MENUPropertyOverPossibleWithMouse", "MENUPropertyOverPossibleWithPAD",
-    "MENUPropertySHADOW", "MENUPropertySrollable",
-    "MENUPropertyStateVisibility", "MENUPropertySTEPValue",
-    "MENUPropertySmallFont", "MENUPropertyText",
-    "MENUPropertyTextAlign", "MENUPropertyTextScale", "MENUPropertyTextSTYLE",
-    "MENUPropertyUpperCaseForced", "MENUPropertyUFlipped",
-    "MENUPropertyVFlipped", "MENUPropertyVerticalAligned",
-    "MENUPropertyVisible", "MENUPropertyWaitingStyle",
-    "MENUPropertyWindowed", "MENUSTyleTextStruct", "MENUStyleBITMAP",
-    "MENUStyleBitMapColor", "MENUStyleBox", "MENUStyleTextScroll",
-    "MENUUpdate", "MENUWindow", "MissionExtrasInfo",
-    "MissionManagerEnemyAttackPlayer", "MuteSounds", "NoBackOmniInRtc",
-    "NoFadeAndStrip", "PackUnPackSaveBuffer", "PauseConsole",
-    "PersoSPEED", "PlayLevel", "PlayLevelMulti", "PLAYChapter",
-    "PlayLevelMUSIC", "PlayerPP", "REMOVEOldLevel", "REsetGame",
-    "RESETTextAdd", "RemapTextAdd", "ReMoveGamePlayer", "RemoveAllDialogs",
-    "SAVEGame", "SayStartingDiaLoG", "SEEStartedMission", "SEERunningMission",
-    "SeeEnemies", "SeeRTC", "SetAIDifficulty", "SetAutoCompletion",
-    "SetBOrderMargin", "SetBlackScreen", "SetChapterAsBonus",
-    "SetDefaultMissionValues", "SetDefaultRatio", "SetGame",
-    "SetGameLogicAgent", "SetGameTSCFolder", "SetInitLASERForChapter",
-    "SetInitLIFEForChapter", "SetLanguageAuto", "SetLightLevel",
-    "SetLoadingDraw", "SetRtcFatherDummy", "SetSPLIT", "Show3DArrow",
-    "SoundINFO", "StackPlayRtc", "STARTMission", "StartDrawLoadingBitmap",
-    "StartFadeFromBlack", "StartFadeToBlack", "StartMENUDefinition",
-    "StartSTRIP", "StopPreventMusic", "SwitchCameraUser", "SWitchEnemies",
-    "SwitchGameToMUlti", "TeleportToMission", "TestBackUp", "TestFreeCollect",
-    "UnFragmentGame", "UnlockAll", "UnlockAllAbilities", "UnlockAllChapters",
-    "UnlockNeed", "UnlockPlayMission", "UnlockRTC", "UnlockShop", "UnlockTT",
-    "UnMuteSounds", "UpdateINPUTS", "VOID", "WinCurrentMission"
-};
+static const char *const kTscCommands[] = {"ACtivateGamePlayer",
+                                           "ActivateCHEAT",
+                                           "ActiveTeleport",
+                                           "AddArtefact",
+                                           "AddCHAPter",
+                                           "AddChampionShip",
+                                           "AddCharacter",
+                                           "AddChapterArtefactToFind",
+                                           "AddChapterImprovableMission",
+                                           "AddChapterMissionAdvancement",
+                                           "AddChapterMissionOpen",
+                                           "AddChapterMissionWon",
+                                           "AddChapterMovieIntro",
+                                           "AddCharInPlayer",
+                                           "AddComboChampionship",
+                                           "AddExtraCHAMPIONSHIP",
+                                           "AddExtraCHEAT",
+                                           "AddExtraMulti",
+                                           "AddExtraMovieClip",
+                                           "AddExtraMovieStill",
+                                           "AddExtraSolo",
+                                           "AddGamePlayer",
+                                           "AddGameMovie",
+                                           "AddInGameTextInfos",
+                                           "AddIngameDiaLoG",
+                                           "AddLangDefine",
+                                           "AddLevel",
+                                           "AddLevelDemoMenu",
+                                           "AddLevelMenu",
+                                           "AddLevelMPEG",
+                                           "AddLevelRTC",
+                                           "AddLevelMenuRTC",
+                                           "AddMUSIC",
+                                           "AddMISSION",
+                                           "AddMpegMenu",
+                                           "AddMISSIONPlayer",
+                                           "AddMultiGame",
+                                           "AddRTC",
+                                           "AddTextInfos",
+                                           "ALLOCGlobalMission",
+                                           "AskFailureMenu",
+                                           "AskMenuSave",
+                                           "AskMenuType",
+                                           "BackToMenu",
+                                           "Be10000PtsRicher",
+                                           "Be5000PtsRicher",
+                                           "Be50000PtsRicher",
+                                           "BeRich",
+                                           "BlindageFadeAfterRTC",
+                                           "BlocFader",
+                                           "BuyAll",
+                                           "CAMDebug",
+                                           "CameraINFO",
+                                           "CameraMouseControl",
+                                           "CHANGEChapter",
+                                           "ChangeCurrentPerso",
+                                           "ChangeStartBase",
+                                           "CheckAutoStart",
+                                           "CheckUnlock",
+                                           "CheatNoRtc",
+                                           "CLONEClassDone",
+                                           "CompleteObjectif",
+                                           "ContinueAfterMission",
+                                           "ConvertToQuat",
+                                           "DebugItemMgr",
+                                           "DebugMC",
+                                           "DebugMenuBox",
+                                           "DebugNmyMgr",
+                                           "DebugWeaponCamera",
+                                           "DebugWhiteFade",
+                                           "DisableABILITIESForChapter",
+                                           "DisableDebugTools",
+                                           "DisableMusic",
+                                           "DPlayRtc",
+                                           "DumpMemoryFile",
+                                           "EnableDebugTools",
+                                           "EnableNightmareDifficulty",
+                                           "EndMENURessourceParsing",
+                                           "EndOfMission",
+                                           "EndSTRIP",
+                                           "ForceUnLock",
+                                           "GotoDummyName",
+                                           "GotoDummyTeleport",
+                                           "HideInGameGUI",
+                                           "I@SwitchGameToMUlti",
+                                           "InfoMissions",
+                                           "InitGameMgr",
+                                           "InitLanguageMC",
+                                           "InputDefAdd",
+                                           "KillFade",
+                                           "KillHelicopter",
+                                           "KillPlayer",
+                                           "KillRTC",
+                                           "LAUNCHMission",
+                                           "LEVELLoaded",
+                                           "Load",
+                                           "LoadINPUT",
+                                           "LoadMissionData",
+                                           "LoadRTC",
+                                           "MENUDEBug",
+                                           "MENUDialog",
+                                           "MENUEndDialog",
+                                           "MENUEndWindow",
+                                           "MENUParseTSC",
+                                           "MENUPlatform",
+                                           "MENUPropertyBackgroundImage",
+                                           "MENUPropertyBITMAP",
+                                           "MENUPropertyBitmapColorAndStyle",
+                                           "MENUPropertyBitmapDim",
+                                           "MENUPropertyBitmapStyle",
+                                           "MENUPropertyCOLOR",
+                                           "MENUPropertyChecked",
+                                           "MENUPropertyConstantYSize",
+                                           "MENUPropertyDisplayedItemCount",
+                                           "MENUPropertyForceDisplayScrollBar",
+                                           "MENUPropertyFrameAlignment",
+                                           "MENUPropertyGoToCriticalColor",
+                                           "MENUPropertyHorizontalScroll",
+                                           "MENUPropertyHorizontalScrollTime",
+                                           "MENUPropertyIgnoreScreenRatio",
+                                           "MENUPropertyImage",
+                                           "MENUPropertyListItem",
+                                           "MENUPropertyLowerCaseForced",
+                                           "MENUPropertyMAXValue",
+                                           "MENUPropertyMINValue",
+                                           "MENUPropertyMoviePath",
+                                           "MENUPropertyOverPossibleWithMouse",
+                                           "MENUPropertyOverPossibleWithPAD",
+                                           "MENUPropertySHADOW",
+                                           "MENUPropertySrollable",
+                                           "MENUPropertyStateVisibility",
+                                           "MENUPropertySTEPValue",
+                                           "MENUPropertySmallFont",
+                                           "MENUPropertyText",
+                                           "MENUPropertyTextAlign",
+                                           "MENUPropertyTextScale",
+                                           "MENUPropertyTextSTYLE",
+                                           "MENUPropertyUpperCaseForced",
+                                           "MENUPropertyUFlipped",
+                                           "MENUPropertyVFlipped",
+                                           "MENUPropertyVerticalAligned",
+                                           "MENUPropertyVisible",
+                                           "MENUPropertyWaitingStyle",
+                                           "MENUPropertyWindowed",
+                                           "MENUSTyleTextStruct",
+                                           "MENUStyleBITMAP",
+                                           "MENUStyleBitMapColor",
+                                           "MENUStyleBox",
+                                           "MENUStyleTextScroll",
+                                           "MENUUpdate",
+                                           "MENUWindow",
+                                           "MissionExtrasInfo",
+                                           "MissionManagerEnemyAttackPlayer",
+                                           "MuteSounds",
+                                           "NoBackOmniInRtc",
+                                           "NoFadeAndStrip",
+                                           "PackUnPackSaveBuffer",
+                                           "PauseConsole",
+                                           "PersoSPEED",
+                                           "PlayLevel",
+                                           "PlayLevelMulti",
+                                           "PLAYChapter",
+                                           "PlayLevelMUSIC",
+                                           "PlayerPP",
+                                           "REMOVEOldLevel",
+                                           "REsetGame",
+                                           "RESETTextAdd",
+                                           "RemapTextAdd",
+                                           "ReMoveGamePlayer",
+                                           "RemoveAllDialogs",
+                                           "SAVEGame",
+                                           "SayStartingDiaLoG",
+                                           "SEEStartedMission",
+                                           "SEERunningMission",
+                                           "SeeEnemies",
+                                           "SeeRTC",
+                                           "SetAIDifficulty",
+                                           "SetAutoCompletion",
+                                           "SetBOrderMargin",
+                                           "SetBlackScreen",
+                                           "SetChapterAsBonus",
+                                           "SetDefaultMissionValues",
+                                           "SetDefaultRatio",
+                                           "SetGame",
+                                           "SetGameLogicAgent",
+                                           "SetGameTSCFolder",
+                                           "SetInitLASERForChapter",
+                                           "SetInitLIFEForChapter",
+                                           "SetLanguageAuto",
+                                           "SetLightLevel",
+                                           "SetLoadingDraw",
+                                           "SetRtcFatherDummy",
+                                           "SetSPLIT",
+                                           "Show3DArrow",
+                                           "SoundINFO",
+                                           "StackPlayRtc",
+                                           "STARTMission",
+                                           "StartDrawLoadingBitmap",
+                                           "StartFadeFromBlack",
+                                           "StartFadeToBlack",
+                                           "StartMENUDefinition",
+                                           "StartSTRIP",
+                                           "StopPreventMusic",
+                                           "SwitchCameraUser",
+                                           "SWitchEnemies",
+                                           "SwitchGameToMUlti",
+                                           "TeleportToMission",
+                                           "TestBackUp",
+                                           "TestFreeCollect",
+                                           "UnFragmentGame",
+                                           "UnlockAll",
+                                           "UnlockAllAbilities",
+                                           "UnlockAllChapters",
+                                           "UnlockNeed",
+                                           "UnlockPlayMission",
+                                           "UnlockRTC",
+                                           "UnlockShop",
+                                           "UnlockTT",
+                                           "UnMuteSounds",
+                                           "UpdateINPUTS",
+                                           "VOID",
+                                           "WinCurrentMission"};
 
-static bool prefix_match_ci(const char* s, const std::string& prefix)
-{
-    size_t i = 0;
-    for (; i < prefix.size() && s[i]; ++i)
-    {
-        char a = s[i], b = prefix[i];
-        if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
-        if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
-        if (a != b) return false;
-    }
-    return i == prefix.size();
+static bool prefix_match_ci(const char *s, const std::string &prefix) {
+  size_t i = 0;
+  for (; i < prefix.size() && s[i]; ++i) {
+    char a = s[i], b = prefix[i];
+    if (a >= 'A' && a <= 'Z')
+      a += 'a' - 'A';
+    if (b >= 'A' && b <= 'Z')
+      b += 'a' - 'A';
+    if (a != b)
+      return false;
+  }
+  return i == prefix.size();
 }
 
-struct Console
-{
-    char                  TSCInputBuf[2048];
-    char                  LuaInputBuf[2048];
-    ImVector<char*>       History;
-    int                   HistoryPos;    // -1: new line, 0..History.Size-1 browsing history.
-    ImGuiTextFilter       Filter;
-    bool                  AutoScroll;
-    bool                  ScrollToBottom;
-    int                   CompletionKind;        // 0 none, 1 TSC, 2 Lua
-    std::vector<std::string> CandidateStore;
-    bool                  CompletionPopupOpen = false;
-    int                   CompletionTarget = 0;  // 1 TSC, 2 Lua
-    int                   CompletionClicked = -1;
-    int                   CompletionActiveIdx = -1;
-    bool                  CompletionSelectionChanged = false;
-    std::string           CompletionPrefix;
-    std::string           CompletionSuffix;
-    ImVec2                CompletionPos = ImVec2(0, 0);
-    bool                  CompletionHasPos = false;
-    bool                  CompletionRefocus = false;
+// Gates per-command TSC logging in lua_frame_tick (Options -> "Log TSC
+// Commands"). File scope so the frame tick can see it.
+bool g_log_tsc_commands = false;
 
-    Console()
-    {
-        ClearLog();
-        memset(TSCInputBuf, 0, sizeof(TSCInputBuf));
-        memset(LuaInputBuf, 0, sizeof(LuaInputBuf));
-        HistoryPos = -1;
-        CompletionKind = 0;
+struct Console {
+  char TSCInputBuf[2048];
+  char LuaInputBuf[2048];
+  ImVector<char *> History;
+  int HistoryPos; // -1: new line, 0..History.Size-1 browsing history.
+  ImGuiTextFilter Filter;
+  bool AutoScroll;
+  bool ScrollToBottom;
+  int CompletionKind; // 0 none, 1 TSC, 2 Lua
+  std::vector<std::string> CandidateStore;
+  bool CompletionPopupOpen = false;
+  int CompletionTarget = 0; // 1 TSC, 2 Lua
+  int CompletionClicked = -1;
+  int CompletionActiveIdx = -1;
+  bool CompletionSelectionChanged = false;
+  std::string CompletionPrefix;
+  std::string CompletionSuffix;
+  ImVec2 CompletionPos = ImVec2(0, 0);
+  bool CompletionHasPos = false;
+  bool CompletionRefocus = false;
 
-        AutoScroll = true;
-        ScrollToBottom = false;
-        SPDLOG_INFO("Welcome to wmtk!");
+  Console() {
+    ClearLog();
+    memset(TSCInputBuf, 0, sizeof(TSCInputBuf));
+    memset(LuaInputBuf, 0, sizeof(LuaInputBuf));
+    HistoryPos = -1;
+    CompletionKind = 0;
+
+    AutoScroll = true;
+    ScrollToBottom = false;
+    SPDLOG_INFO("Welcome to wmtk!");
+  }
+  ~Console() {
+    ClearLog();
+    for (int i = 0; i < History.Size; i++)
+      ImGui::MemFree(History[i]);
+  }
+
+  static void Strtrim(char *s) {
+    char *str_end = s + strlen(s);
+    while (str_end > s && str_end[-1] == ' ')
+      str_end--;
+    *str_end = 0;
+  }
+
+  // Collect Lua global/table member names matching `word` (dotted path).
+  void CollectLuaCandidates(const std::string &word) {
+    CandidateStore.clear();
+    std::string base, prefix = word;
+    size_t dot = word.rfind('.');
+    if (dot != std::string::npos) {
+      base = word.substr(0, dot);
+      prefix = word.substr(dot + 1);
     }
-    ~Console()
-    {
-        ClearLog();
-        for (int i = 0; i < History.Size; i++)
-            ImGui::MemFree(History[i]);
+    sol::object scope = theLua().globals();
+    if (!base.empty()) {
+      size_t pos = 0;
+      while (true) {
+        size_t d = base.find('.', pos);
+        std::string seg =
+            base.substr(pos, d == std::string::npos ? d : d - pos);
+        if (!scope.is<sol::table>())
+          return;
+        scope = scope.as<sol::table>()[seg.c_str()];
+        if (!scope.valid() || scope.get_type() == sol::type::nil)
+          return;
+        if (d == std::string::npos)
+          break;
+        pos = d + 1;
+      }
+    }
+    if (!scope.is<sol::table>())
+      return;
+    sol::table t = scope.as<sol::table>();
+    for (auto &kv : t) {
+      if (!kv.first.is<std::string>())
+        continue;
+      std::string key = kv.first.as<std::string>();
+      if (!prefix_match_ci(key.c_str(), prefix))
+        continue;
+      CandidateStore.push_back(base.empty() ? key : base + "." + key);
+    }
+  }
+
+  // Does `name` resolve to a Lua table? (decides "." vs " " suffix)
+  bool LuaNameIsTable(const std::string &name) {
+    sol::object scope = theLua().globals();
+    size_t pos = 0;
+    while (true) {
+      size_t d = name.find('.', pos);
+      std::string seg = name.substr(pos, d == std::string::npos ? d : d - pos);
+      if (!scope.is<sol::table>())
+        return false;
+      scope = scope.as<sol::table>()[seg.c_str()];
+      if (!scope.valid() || scope.get_type() == sol::type::nil)
+        return false;
+      if (d == std::string::npos)
+        return scope.is<sol::table>();
+      pos = d + 1;
+    }
+  }
+
+  void ApplyCompletionCandidate(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(CandidateStore.size()))
+      return;
+    const std::string &cand = CandidateStore[idx];
+    const char *sep = " ";
+    if (CompletionTarget == 2 && LuaNameIsTable(cand))
+      sep = ".";
+    const std::string text = CompletionPrefix + cand + sep + CompletionSuffix;
+    char *buf = (CompletionTarget == 1) ? TSCInputBuf : LuaInputBuf;
+    const size_t cap =
+        (CompletionTarget == 1) ? sizeof(TSCInputBuf) : sizeof(LuaInputBuf);
+    strncpy(buf, text.c_str(), cap - 1);
+    buf[cap - 1] = '\0';
+    CompletionPopupOpen = false;
+    CompletionClicked = -1;
+    CompletionActiveIdx = -1;
+    CompletionSelectionChanged = false;
+    CompletionHasPos = false;
+    CompletionRefocus = true;
+  }
+
+  std::string GatherCompletionCandidates(const char *buf_begin,
+                                         const char *word_start,
+                                         const char *word_end) {
+    CandidateStore.clear();
+    std::string word(word_start, word_end);
+    if (CompletionKind == 1) {
+      // TSC: only complete the first word (command name)
+      if (word_start == buf_begin)
+        for (const char *c : kTscCommands)
+          if (prefix_match_ci(c, word))
+            CandidateStore.push_back(c);
+    } else if (CompletionKind == 2) {
+      try {
+        CollectLuaCandidates(word);
+      } catch (const sol::error &) {
+      }
+    }
+    return word;
+  }
+
+  void RefreshCompletionPopup(ImGuiInputTextCallbackData *data) {
+    const char *word_end = data->Buf + data->CursorPos;
+    const char *word_start = word_end;
+    while (word_start > data->Buf) {
+      const char c = word_start[-1];
+      if (c == ' ' || c == '\t' || c == ',' || c == ';')
+        break;
+      word_start--;
+    }
+    if (word_start == word_end && word_start > data->Buf) {
+      CompletionPopupOpen = false;
+      CompletionClicked = -1;
+      CompletionActiveIdx = -1;
+      CompletionSelectionChanged = false;
+      CompletionHasPos = false;
+      CompletionRefocus = false;
+      return;
+    }
+    GatherCompletionCandidates(data->Buf, word_start, word_end);
+    if (CandidateStore.empty()) {
+      CompletionPopupOpen = false;
+      CompletionClicked = -1;
+      CompletionActiveIdx = -1;
+      CompletionSelectionChanged = false;
+      CompletionHasPos = false;
+      CompletionRefocus = false;
+      return;
+    }
+    CompletionPrefix.assign(data->Buf,
+                            static_cast<size_t>(word_start - data->Buf));
+    CompletionSuffix.assign(
+        word_end,
+        static_cast<size_t>(data->BufTextLen - (word_end - data->Buf)));
+    CompletionTarget = CompletionKind;
+    CompletionClicked = -1;
+    CompletionActiveIdx = 0;
+    CompletionSelectionChanged = false;
+    CompletionPopupOpen = true;
+    CompletionHasPos = false;
+  }
+
+  void ClearLog() {}
+
+  void Draw() {
+    ImGui::SetNextWindowSize(ImVec2(540, 620), ImGuiCond_FirstUseEver);
+    ImGui::Begin("wmtk");
+
+    if (ImGui::Button("Clear")) {
+      ClearLog();
+    }
+    ImGui::SameLine();
+    bool copy_to_clipboard = ImGui::Button("Copy");
+
+    ImGui::SameLine();
+
+    // Options menu
+    if (ImGui::BeginPopup("Options")) {
+      ImGui::Checkbox("Auto-scroll", &AutoScroll);
+      ImGui::Checkbox("Log TSC Commands", &g_log_tsc_commands);
+      ImGui::EndPopup();
     }
 
-    static void  Strtrim(char* s)                                { char* str_end = s + strlen(s); while (str_end > s && str_end[-1] == ' ') str_end--; *str_end = 0; }
+    // Options, Filter
+    ImGui::SetNextItemShortcut(ImGuiMod_Ctrl | ImGuiKey_O,
+                               ImGuiInputFlags_Tooltip);
 
-    // Collect Lua global/table member names matching `word` (dotted path).
-    void    CollectLuaCandidates(const std::string& word)
-    {
-        CandidateStore.clear();
-        std::string base, prefix = word;
-        size_t dot = word.rfind('.');
-        if (dot != std::string::npos)
-        {
-            base = word.substr(0, dot);
-            prefix = word.substr(dot + 1);
+    ImGui::SameLine();
+
+    ImGui::Dummy(ImVec2(20.f, 0.f));
+    ImGui::SameLine();
+    if (ImGui::Button("Options"))
+      ImGui::OpenPopup("Options");
+
+    ImGui::Separator();
+
+    ImGui::SameLine();
+    Filter.Draw("Filter (\"incl,-excl\") (\"error\")", 180);
+    ImGui::Separator();
+
+    // Reserve enough left-over height for 1 separator + 1 input text
+    const float footer_height_to_reserve =
+        2 *
+        (ImGui::GetStyle().ItemSpacing.y + ImGui::GetFrameHeightWithSpacing());
+    if (ImGui::BeginChild("ScrollingRegion",
+                          ImVec2(0, -footer_height_to_reserve),
+                          ImGuiChildFlags_NavFlattened,
+                          ImGuiWindowFlags_HorizontalScrollbar)) {
+      if (ImGui::BeginPopupContextWindow()) {
+        if (ImGui::Selectable("Clear"))
+          ClearLog();
+        ImGui::EndPopup();
+      }
+
+      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
+                          ImVec2(4, 1)); // Tighten spacing
+      if (copy_to_clipboard)
+        ImGui::LogToClipboard();
+      auto ring = dynamic_cast<spdlog::sinks::ringbuffer_sink_mt *>(
+          spdlog::get("wmtk_logger")
+              ? spdlog::get("wmtk_logger")->sinks().at(2).get()
+              : nullptr);
+      std::vector<spdlog::details::log_msg_buffer> items;
+      if (ring != nullptr)
+        items = ring->last_raw();
+      for (auto item : items) {
+        if (!Filter.PassFilter(item.payload.begin(), item.payload.end()))
+          continue;
+
+        ImVec4 color;
+        switch (item.level) {
+        case spdlog::level::trace:
+          color = ImVec4(0.0f, 0.0f, 0.7f, 1.0f);
+          break;
+        case spdlog::level::debug:
+          color = ImVec4(0.0f, 0.0f, 1.0f, 1.0f);
+          break;
+        case spdlog::level::info:
+          color = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+          break;
+        case spdlog::level::warn:
+          color = ImVec4(1.0f, 0.85f, 0.0f, 1.0f);
+          break;
+        case spdlog::level::err:
+          color = ImVec4(8.0f, 0.4f, 0.4f, 1.0f);
+          break;
+        case spdlog::level::critical:
+          color = ImVec4(1.0f, 0.4f, 0.4f, 1.0f);
+          break;
+        case spdlog::level::off:
+        default:
+          continue;
         }
-        sol::object scope = theLua().globals();
-        if (!base.empty())
-        {
-            size_t pos = 0;
-            while (true)
-            {
-                size_t d = base.find('.', pos);
-                std::string seg = base.substr(pos, d == std::string::npos ? d : d - pos);
-                if (!scope.is<sol::table>()) return;
-                scope = scope.as<sol::table>()[seg.c_str()];
-                if (!scope.valid() || scope.get_type() == sol::type::nil) return;
-                if (d == std::string::npos) break;
-                pos = d + 1;
-            }
-        }
-        if (!scope.is<sol::table>()) return;
-        sol::table t = scope.as<sol::table>();
-        for (auto& kv : t)
-        {
-            if (!kv.first.is<std::string>()) continue;
-            std::string key = kv.first.as<std::string>();
-            if (!prefix_match_ci(key.c_str(), prefix)) continue;
-            CandidateStore.push_back(base.empty() ? key : base + "." + key);
-        }
+        ImGui::PushStyleColor(ImGuiCol_Text, color);
+        ImGui::TextUnformatted(item.payload.begin(), item.payload.end());
+        ImGui::PopStyleColor();
+      }
+      if (copy_to_clipboard)
+        ImGui::LogFinish();
+
+      // Keep up at the bottom of the scroll region if we were already at the
+      // bottom at the beginning of the frame.
+      if (ScrollToBottom ||
+          (AutoScroll && ImGui::GetScrollY() >= ImGui::GetScrollMaxY()))
+        ImGui::SetScrollHereY(1.0f);
+      ScrollToBottom = false;
+
+      ImGui::PopStyleVar();
     }
+    ImGui::EndChild();
+    ImGui::Separator();
 
-    // Does `name` resolve to a Lua table? (decides "." vs " " suffix)
-    bool    LuaNameIsTable(const std::string& name)
-    {
-        sol::object scope = theLua().globals();
-        size_t pos = 0;
-        while (true)
-        {
-            size_t d = name.find('.', pos);
-            std::string seg = name.substr(pos, d == std::string::npos ? d : d - pos);
-            if (!scope.is<sol::table>()) return false;
-            scope = scope.as<sol::table>()[seg.c_str()];
-            if (!scope.valid() || scope.get_type() == sol::type::nil) return false;
-            if (d == std::string::npos) return scope.is<sol::table>();
-            pos = d + 1;
-        }
-    }
-
-    void    ApplyCompletionCandidate(int idx)
-    {
-        if (idx < 0 || idx >= static_cast<int>(CandidateStore.size()))
-            return;
-        const std::string& cand = CandidateStore[idx];
-        const char* sep = " ";
-        if (CompletionTarget == 2 && LuaNameIsTable(cand))
-            sep = ".";
-        const std::string text = CompletionPrefix + cand + sep + CompletionSuffix;
-        char* buf = (CompletionTarget == 1) ? TSCInputBuf : LuaInputBuf;
-        const size_t cap = (CompletionTarget == 1) ? sizeof(TSCInputBuf) : sizeof(LuaInputBuf);
-        strncpy(buf, text.c_str(), cap - 1);
-        buf[cap - 1] = '\0';
+    // Command-line
+    bool reclaim_focus = false;
+    ImGuiInputTextFlags input_text_flags =
+        ImGuiInputTextFlags_EnterReturnsTrue |
+        ImGuiInputTextFlags_EscapeClearsAll |
+        ImGuiInputTextFlags_CallbackCompletion |
+        ImGuiInputTextFlags_CallbackHistory | ImGuiInputTextFlags_CallbackEdit;
+    CompletionKind = 1;
+    if (ImGui::InputText("TSC", TSCInputBuf, IM_ARRAYSIZE(TSCInputBuf),
+                         input_text_flags, &TextEditCallbackStub,
+                         (void *)this)) {
+      if (!ImGui::IsKeyPressed(ImGuiKey_Escape) && CompletionPopupOpen &&
+          CompletionTarget == 1 && CompletionActiveIdx >= 0) {
+        ApplyCompletionCandidate(CompletionActiveIdx);
+      } else {
         CompletionPopupOpen = false;
         CompletionClicked = -1;
         CompletionActiveIdx = -1;
         CompletionSelectionChanged = false;
         CompletionHasPos = false;
-        CompletionRefocus = true;
+        CompletionRefocus = false;
+        char *s = TSCInputBuf;
+        Strtrim(s);
+        if (s[0])
+          ExecCommand(s);
+        TSCInputBuf[0] = '\0';
+      }
+      reclaim_focus = true;
+    }
+    if (CompletionPopupOpen && CompletionTarget == 1) {
+      CompletionPos =
+          ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y);
+      CompletionHasPos = true;
+    }
+    if (CompletionRefocus && CompletionTarget == 1) {
+      reclaim_focus = true;
+      CompletionRefocus = false;
     }
 
-    std::string GatherCompletionCandidates(const char* buf_begin, const char* word_start, const char* word_end)
-    {
-        CandidateStore.clear();
-        std::string word(word_start, word_end);
-        if (CompletionKind == 1)
-        {
-            // TSC: only complete the first word (command name)
-            if (word_start == buf_begin)
-                for (const char* c : kTscCommands)
-                    if (prefix_match_ci(c, word))
-                        CandidateStore.push_back(c);
-        }
-        else if (CompletionKind == 2)
-        {
-            try { CollectLuaCandidates(word); }
-            catch (const sol::error&) {}
-        }
-        return word;
-    }
+    // Auto-focus on window apparition
+    ImGui::SetItemDefaultFocus();
+    if (reclaim_focus)
+      ImGui::SetKeyboardFocusHere(-1); // Auto focus previous widget
 
-    void    RefreshCompletionPopup(ImGuiInputTextCallbackData* data)
-    {
-        const char* word_end = data->Buf + data->CursorPos;
-        const char* word_start = word_end;
-        while (word_start > data->Buf)
-        {
-            const char c = word_start[-1];
-            if (c == ' ' || c == '\t' || c == ',' || c == ';')
-                break;
-            word_start--;
-        }
-        if (word_start == word_end && word_start > data->Buf)
-        {
-            CompletionPopupOpen = false;
-            CompletionClicked = -1;
-            CompletionActiveIdx = -1;
-            CompletionSelectionChanged = false;
-            CompletionHasPos = false;
-            CompletionRefocus = false;
-            return;
-        }
-        GatherCompletionCandidates(data->Buf, word_start, word_end);
-        if (CandidateStore.empty())
-        {
-            CompletionPopupOpen = false;
-            CompletionClicked = -1;
-            CompletionActiveIdx = -1;
-            CompletionSelectionChanged = false;
-            CompletionHasPos = false;
-            CompletionRefocus = false;
-            return;
-        }
-        CompletionPrefix.assign(data->Buf, static_cast<size_t>(word_start - data->Buf));
-        CompletionSuffix.assign(word_end, static_cast<size_t>(data->BufTextLen - (word_end - data->Buf)));
-        CompletionTarget = CompletionKind;
-        CompletionClicked = -1;
-        CompletionActiveIdx = 0;
-        CompletionSelectionChanged = false;
-        CompletionPopupOpen = true;
-        CompletionHasPos = false;
-    }
-
-    void    ClearLog()
-    {
-    }
-
-    void    Draw()
-    {
-        ImGui::SetNextWindowSize(ImVec2(540, 620), ImGuiCond_FirstUseEver);
-        ImGui::Begin("wmtk Console");
-
-        if (ImGui::SmallButton("Clear"))           { ClearLog(); }
-        ImGui::SameLine();
-        bool copy_to_clipboard = ImGui::SmallButton("Copy");
-
-        ImGui::Separator();
-
-        // Options menu
-        if (ImGui::BeginPopup("Options"))
-        {
-            ImGui::Checkbox("Auto-scroll", &AutoScroll);
-            ImGui::EndPopup();
-        }
-
-        // Options, Filter
-        ImGui::SetNextItemShortcut(ImGuiMod_Ctrl | ImGuiKey_O, ImGuiInputFlags_Tooltip);
-        if (ImGui::Button("Options"))
-            ImGui::OpenPopup("Options");
-        ImGui::SameLine();
-        Filter.Draw("Filter (\"incl,-excl\") (\"error\")", 180);
-        ImGui::Separator();
-
-        // Reserve enough left-over height for 1 separator + 1 input text
-        const float footer_height_to_reserve = 2 * (ImGui::GetStyle().ItemSpacing.y + ImGui::GetFrameHeightWithSpacing());
-        if (ImGui::BeginChild("ScrollingRegion", ImVec2(0, -footer_height_to_reserve), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_HorizontalScrollbar))
-        {
-            if (ImGui::BeginPopupContextWindow())
-            {
-                if (ImGui::Selectable("Clear")) ClearLog();
-                ImGui::EndPopup();
-            }
-
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4, 1)); // Tighten spacing
-            if (copy_to_clipboard)
-                ImGui::LogToClipboard();
-            auto ring = dynamic_cast<spdlog::sinks::ringbuffer_sink_mt*>(
-                spdlog::get("wmtk_logger") ? spdlog::get("wmtk_logger")->sinks().at(2).get() : nullptr);
-            std::vector<spdlog::details::log_msg_buffer> items;
-            if (ring != nullptr)
-                items = ring->last_raw();
-            for (auto item : items)
-            {
-                if (!Filter.PassFilter(item.payload.begin(), item.payload.end()))
-                    continue;
-
-                ImVec4 color;
-                switch (item.level)
-                {
-                case spdlog::level::trace:
-                    color = ImVec4(0.0f, 0.0f, 0.7f, 1.0f);
-                    break;
-                case spdlog::level::debug:
-                    color = ImVec4(0.0f, 0.0f, 1.0f, 1.0f);
-                    break;
-                case spdlog::level::info:
-                    color = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
-                    break;
-                case spdlog::level::warn:
-                    color = ImVec4(1.0f, 0.85f, 0.0f, 1.0f);
-                    break;
-                case spdlog::level::err:
-                    color = ImVec4(8.0f, 0.4f, 0.4f, 1.0f);
-                    break;
-                case spdlog::level::critical:
-                    color = ImVec4(1.0f, 0.4f, 0.4f, 1.0f);
-                    break;
-                case spdlog::level::off:
-                default:
-                    continue;
-                }
-                ImGui::PushStyleColor(ImGuiCol_Text, color);
-                ImGui::TextUnformatted(item.payload.begin(), item.payload.end());
-                ImGui::PopStyleColor();
-            }
-            if (copy_to_clipboard)
-                ImGui::LogFinish();
-
-            // Keep up at the bottom of the scroll region if we were already at the bottom at the beginning of the frame.
-            if (ScrollToBottom || (AutoScroll && ImGui::GetScrollY() >= ImGui::GetScrollMaxY()))
-                ImGui::SetScrollHereY(1.0f);
-            ScrollToBottom = false;
-
-            ImGui::PopStyleVar();
-        }
-        ImGui::EndChild();
-        ImGui::Separator();
-
-        // Command-line
-        bool reclaim_focus = false;
-        ImGuiInputTextFlags input_text_flags = ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_EscapeClearsAll | ImGuiInputTextFlags_CallbackCompletion | ImGuiInputTextFlags_CallbackHistory | ImGuiInputTextFlags_CallbackEdit;
-        CompletionKind = 1;
-        if (ImGui::InputText("TSC", TSCInputBuf, IM_ARRAYSIZE(TSCInputBuf), input_text_flags, &TextEditCallbackStub, (void*)this))
-        {
-            if (!ImGui::IsKeyPressed(ImGuiKey_Escape) &&
-                CompletionPopupOpen && CompletionTarget == 1 && CompletionActiveIdx >= 0)
-            {
-                ApplyCompletionCandidate(CompletionActiveIdx);
-            }
-            else
-            {
-                CompletionPopupOpen = false;
-                CompletionClicked = -1;
-                CompletionActiveIdx = -1;
-                CompletionSelectionChanged = false;
-                CompletionHasPos = false;
-                CompletionRefocus = false;
-                char* s = TSCInputBuf;
-                Strtrim(s);
-                if (s[0])
-                    ExecCommand(s);
-                TSCInputBuf[0] = '\0';
-            }
-            reclaim_focus = true;
-        }
-        if (CompletionPopupOpen && CompletionTarget == 1)
-        {
-            CompletionPos = ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y);
-            CompletionHasPos = true;
-        }
-        if (CompletionRefocus && CompletionTarget == 1)
-        {
-            reclaim_focus = true;
-            CompletionRefocus = false;
-        }
-
-        // Auto-focus on window apparition
-        ImGui::SetItemDefaultFocus();
-        if (reclaim_focus)
-            ImGui::SetKeyboardFocusHere(-1); // Auto focus previous widget
-
-        CompletionKind = 2;
-        if (ImGui::InputText("Lua", LuaInputBuf, IM_ARRAYSIZE(LuaInputBuf),
-                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackCompletion |
-                ImGuiInputTextFlags_CallbackHistory | ImGuiInputTextFlags_CallbackEdit,
-                &TextEditCallbackStub, (void*)this))
-        {
-            if (!ImGui::IsKeyPressed(ImGuiKey_Escape) &&
-                CompletionPopupOpen && CompletionTarget == 2 && CompletionActiveIdx >= 0)
-            {
-                ApplyCompletionCandidate(CompletionActiveIdx);
-            }
-            else
-            {
-                CompletionPopupOpen = false;
-                CompletionClicked = -1;
-                CompletionActiveIdx = -1;
-                CompletionSelectionChanged = false;
-                CompletionHasPos = false;
-                CompletionRefocus = false;
-                SPDLOG_INFO("# {}", LuaInputBuf);
-                sol::state &lua = theLua();
-                auto result = lua.safe_script(LuaInputBuf);
-                if (!result.valid())
-                {
-                    sol::error err = result;
-                    SPDLOG_ERROR(err.what());
-                }
-                else
-                {
-                    lua["wmtk"]["log"]["info"](result);
-                }
-                LuaInputBuf[0] = '\0';
-            }
-        }
-        if (CompletionPopupOpen && CompletionTarget == 2)
-        {
-            CompletionPos = ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y);
-            CompletionHasPos = true;
-        }
-        if (CompletionRefocus && CompletionTarget == 2)
-        {
-            ImGui::SetKeyboardFocusHere(-1);
-            CompletionRefocus = false;
-        }
-
-        ImGui::End();
-
-        if (CompletionPopupOpen &&
-            (ImGui::IsKeyPressed(ImGuiKey_Backspace) || ImGui::IsKeyPressed(ImGuiKey_Delete) ||
-             ImGui::IsKeyPressed(ImGuiKey_Escape)))
-        {
-            CompletionPopupOpen = false;
-            CompletionClicked = -1;
-            CompletionActiveIdx = -1;
-            CompletionSelectionChanged = false;
-            CompletionHasPos = false;
-            CompletionRefocus = false;
-        }
-
-        if (CompletionPopupOpen && CompletionHasPos && !CandidateStore.empty())
-        {
-            ImGuiWindowFlags popup_flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                                           ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                                           ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoFocusOnAppearing |
-                                           ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoDocking;
-            ImGui::SetNextWindowPos(CompletionPos);
-            const float line_h = ImGui::GetTextLineHeightWithSpacing();
-            const int shown = CandidateStore.size() > 8 ? 8 : static_cast<int>(CandidateStore.size());
-            ImGui::SetNextWindowSize(ImVec2(320.0f, line_h * shown + ImGui::GetStyle().WindowPadding.y * 2.0f));
-            if (ImGui::Begin("##wmtk_completion", nullptr, popup_flags))
-            {
-                if (ImGuiWindow* popup_window = ImGui::GetCurrentWindow())
-                    ImGui::BringWindowToDisplayFront(popup_window);
-                if (CompletionActiveIdx >= static_cast<int>(CandidateStore.size()))
-                    CompletionActiveIdx = static_cast<int>(CandidateStore.size()) - 1;
-                for (int i = 0; i < static_cast<int>(CandidateStore.size()); i++)
-                {
-                    const bool active = (i == CompletionActiveIdx);
-                    if (ImGui::Selectable(CandidateStore[i].c_str(), active))
-                        CompletionClicked = i;
-                    if (active && CompletionSelectionChanged)
-                    {
-                        ImGui::SetScrollHereY(0.5f);
-                        CompletionSelectionChanged = false;
-                    }
-                }
-            }
-            ImGui::End();
-            if (CompletionClicked >= 0)
-                ApplyCompletionCandidate(CompletionClicked);
-        }
-    }
-
-    void    ExecCommand(const char* command_line)
-    {
+    CompletionKind = 2;
+    if (ImGui::InputText("Lua", LuaInputBuf, IM_ARRAYSIZE(LuaInputBuf),
+                         ImGuiInputTextFlags_EnterReturnsTrue |
+                             ImGuiInputTextFlags_CallbackCompletion |
+                             ImGuiInputTextFlags_CallbackHistory |
+                             ImGuiInputTextFlags_CallbackEdit,
+                         &TextEditCallbackStub, (void *)this)) {
+      if (!ImGui::IsKeyPressed(ImGuiKey_Escape) && CompletionPopupOpen &&
+          CompletionTarget == 2 && CompletionActiveIdx >= 0) {
+        ApplyCompletionCandidate(CompletionActiveIdx);
+      } else {
         CompletionPopupOpen = false;
         CompletionClicked = -1;
+        CompletionActiveIdx = -1;
+        CompletionSelectionChanged = false;
         CompletionHasPos = false;
         CompletionRefocus = false;
-        SPDLOG_INFO("# {}\n", command_line);
-
-        // Insert into history. First find match and delete it so it can be pushed to the back.
-        HistoryPos = -1;
-        for (int i = History.Size - 1; i >= 0; i--)
-            if (_stricmp(History[i], command_line) == 0)
-            {
-                ImGui::MemFree(History[i]);
-                History.erase(History.begin() + i);
-                break;
+        char *s = LuaInputBuf;
+        Strtrim(s);
+        if (s[0]) {
+          SPDLOG_INFO("# {}", s);
+          AddToHistory(s);
+          sol::state &lua = theLua();
+          auto result = lua.safe_script(s);
+          if (!result.valid()) {
+            sol::error err = result;
+            SPDLOG_ERROR(err.what());
+          } else {
+            // Print each non-nil return value (function calls /
+            // expressions); statements simply yield nothing.
+            for (sol::object obj : result) {
+              if (obj.get_type() == sol::type::nil)
+                continue;
+              sol::object ts = lua["tostring"](obj);
+              SPDLOG_INFO("{}",
+                          ts.is<std::string>() ? ts.as<std::string>() : "?");
             }
-        History.push_back(_strdup(command_line));
-
-        wmtk_bind::exec_command(command_line);
-
-        // On command input, we scroll to bottom even if AutoScroll==false
-        ScrollToBottom = true;
-    }
-
-    // In C++11 you'd be better off using lambdas for this sort of forwarding callbacks
-    static int TextEditCallbackStub(ImGuiInputTextCallbackData* data)
-    {
-        Console* console = (Console*)data->UserData;
-        return console->TextEditCallback(data);
-    }
-
-    int     TextEditCallback(ImGuiInputTextCallbackData* data)
-    {
-        switch (data->EventFlag)
-        {
-        case ImGuiInputTextFlags_CallbackEdit:
-            if (CompletionPopupOpen && CompletionTarget == CompletionKind)
-                RefreshCompletionPopup(data);
-            break;
-        case ImGuiInputTextFlags_CallbackCompletion:
-            {
-                // Example of TEXT COMPLETION
-                const char* word_end = data->Buf + data->CursorPos;
-                const char* word_start = word_end;
-                while (word_start > data->Buf)
-                {
-                    const char c = word_start[-1];
-                    if (c == ' ' || c == '\t' || c == ',' || c == ';')
-                        break;
-                    word_start--;
-                }
-
-                if (CompletionPopupOpen && CompletionTarget == CompletionKind &&
-                    CompletionActiveIdx >= 0 && CompletionActiveIdx < static_cast<int>(CandidateStore.size()))
-                {
-                    const std::string& cand = CandidateStore[CompletionActiveIdx];
-                    data->DeleteChars((int)(word_start - data->Buf), (int)(word_end - word_start));
-                    data->InsertChars(data->CursorPos, cand.c_str());
-                    const bool is_table = CompletionKind == 2 && LuaNameIsTable(cand);
-                    data->InsertChars(data->CursorPos, is_table ? "." : " ");
-                    CompletionPopupOpen = false;
-                    CompletionClicked = -1;
-                    CompletionActiveIdx = -1;
-                    CompletionSelectionChanged = false;
-                    CompletionHasPos = false;
-                    CompletionRefocus = false;
-                    break;
-                }
-
-                CompletionPopupOpen = false;
-                CompletionHasPos = false;
-                CompletionRefocus = false;
-                std::string word_str = GatherCompletionCandidates(data->Buf, word_start, word_end);
-
-                ImVector<const char*> candidates;
-                for (const std::string& s : CandidateStore)
-                    candidates.push_back(s.c_str());
-
-                if (candidates.Size == 0)
-                {
-                    SPDLOG_INFO("No match for \"{}\"!\n", std::string_view(word_start, word_end - word_start));
-                }
-                else if (candidates.Size == 1)
-                {
-                    data->DeleteChars((int)(word_start - data->Buf), (int)(word_end - word_start));
-                    data->InsertChars(data->CursorPos, candidates[0]);
-                    // Lua tables get "." so completion can descend; everything else gets " "
-                    bool is_table = CompletionKind == 2 && LuaNameIsTable(candidates[0]);
-                    data->InsertChars(data->CursorPos, is_table ? "." : " ");
-                }
-                else
-                {
-                    CompletionPrefix.assign(data->Buf, static_cast<size_t>(word_start - data->Buf));
-                    CompletionSuffix.assign(word_end, static_cast<size_t>(data->BufTextLen - (word_end - data->Buf)));
-                    CompletionTarget = CompletionKind;
-                    CompletionClicked = -1;
-                    CompletionActiveIdx = word_str.empty() ? -1 : 0;
-                    CompletionSelectionChanged = false;
-                    CompletionPopupOpen = true;
-
-                    int match_len = (int)(word_end - word_start);
-                    for (;;)
-                    {
-                        int c = 0;
-                        bool all_candidates_matches = true;
-                        for (int i = 0; i < candidates.Size && all_candidates_matches; i++)
-                            if (i == 0)
-                                c = toupper(candidates[i][match_len]);
-                            else if (c == 0 || c != toupper(candidates[i][match_len]))
-                                all_candidates_matches = false;
-                        if (!all_candidates_matches)
-                            break;
-                        match_len++;
-                    }
-
-                    if (match_len > 0)
-                    {
-                        data->DeleteChars((int)(word_start - data->Buf), (int)(word_end - word_start));
-                        data->InsertChars(data->CursorPos, candidates[0], candidates[0] + match_len);
-                    }
-                }
-
-                break;
-            }
-        case ImGuiInputTextFlags_CallbackHistory:
-            {
-                if (CompletionPopupOpen && CompletionTarget == CompletionKind)
-                {
-                    const int count = static_cast<int>(CandidateStore.size());
-                    if (count > 0)
-                    {
-                        if (CompletionActiveIdx < 0)
-                            CompletionActiveIdx = (data->EventKey == ImGuiKey_DownArrow) ? 0 : count - 1;
-                        else if (data->EventKey == ImGuiKey_UpArrow)
-                            CompletionActiveIdx = (CompletionActiveIdx - 1 + count) % count;
-                        else if (data->EventKey == ImGuiKey_DownArrow)
-                            CompletionActiveIdx = (CompletionActiveIdx + 1) % count;
-                        CompletionSelectionChanged = true;
-                    }
-                    break;
-                }
-                // Example of HISTORY
-                const int prev_history_pos = HistoryPos;
-                if (data->EventKey == ImGuiKey_UpArrow)
-                {
-                    if (HistoryPos == -1)
-                        HistoryPos = History.Size - 1;
-                    else if (HistoryPos > 0)
-                        HistoryPos--;
-                }
-                else if (data->EventKey == ImGuiKey_DownArrow)
-                {
-                    if (HistoryPos != -1)
-                        if (++HistoryPos >= History.Size)
-                            HistoryPos = -1;
-                }
-
-                if (prev_history_pos != HistoryPos)
-                {
-                    const char* history_str = (HistoryPos >= 0) ? History[HistoryPos] : "";
-                    data->DeleteChars(0, data->BufTextLen);
-                    data->InsertChars(0, history_str);
-                }
-            }
+          }
         }
-        return 0;
+        LuaInputBuf[0] = '\0';
+      }
     }
+    if (CompletionPopupOpen && CompletionTarget == 2) {
+      CompletionPos =
+          ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y);
+      CompletionHasPos = true;
+    }
+    if (CompletionRefocus && CompletionTarget == 2) {
+      ImGui::SetKeyboardFocusHere(-1);
+      CompletionRefocus = false;
+    }
+
+    ImGui::End();
+
+    if (CompletionPopupOpen && (ImGui::IsKeyPressed(ImGuiKey_Backspace) ||
+                                ImGui::IsKeyPressed(ImGuiKey_Delete) ||
+                                ImGui::IsKeyPressed(ImGuiKey_Escape))) {
+      CompletionPopupOpen = false;
+      CompletionClicked = -1;
+      CompletionActiveIdx = -1;
+      CompletionSelectionChanged = false;
+      CompletionHasPos = false;
+      CompletionRefocus = false;
+    }
+
+    if (CompletionPopupOpen && CompletionHasPos && !CandidateStore.empty()) {
+      ImGuiWindowFlags popup_flags =
+          ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+          ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+          ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoFocusOnAppearing |
+          ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoDocking;
+      ImGui::SetNextWindowPos(CompletionPos);
+      const float line_h = ImGui::GetTextLineHeightWithSpacing();
+      const int shown = CandidateStore.size() > 8
+                            ? 8
+                            : static_cast<int>(CandidateStore.size());
+      ImGui::SetNextWindowSize(ImVec2(
+          320.0f, line_h * shown + ImGui::GetStyle().WindowPadding.y * 2.0f));
+      if (ImGui::Begin("##wmtk_completion", nullptr, popup_flags)) {
+        if (ImGuiWindow *popup_window = ImGui::GetCurrentWindow())
+          ImGui::BringWindowToDisplayFront(popup_window);
+        if (CompletionActiveIdx >= static_cast<int>(CandidateStore.size()))
+          CompletionActiveIdx = static_cast<int>(CandidateStore.size()) - 1;
+        for (int i = 0; i < static_cast<int>(CandidateStore.size()); i++) {
+          const bool active = (i == CompletionActiveIdx);
+          if (ImGui::Selectable(CandidateStore[i].c_str(), active))
+            CompletionClicked = i;
+          if (active && CompletionSelectionChanged) {
+            ImGui::SetScrollHereY(0.5f);
+            CompletionSelectionChanged = false;
+          }
+        }
+      }
+      ImGui::End();
+      if (CompletionClicked >= 0)
+        ApplyCompletionCandidate(CompletionClicked);
+    }
+  }
+
+  void AddToHistory(const char *command_line) {
+    // Insert into history. First find match and delete it so it can be pushed
+    // to the back.
+    HistoryPos = -1;
+    for (int i = History.Size - 1; i >= 0; i--)
+      if (_stricmp(History[i], command_line) == 0) {
+        ImGui::MemFree(History[i]);
+        History.erase(History.begin() + i);
+        break;
+      }
+    History.push_back(_strdup(command_line));
+  }
+
+  void ExecCommand(const char *command_line) {
+    CompletionPopupOpen = false;
+    CompletionClicked = -1;
+    CompletionHasPos = false;
+    CompletionRefocus = false;
+    SPDLOG_INFO("# {}\n", command_line);
+
+    AddToHistory(command_line);
+
+    wmtk_bind::exec_command(command_line);
+
+    // On command input, we scroll to bottom even if AutoScroll==false
+    ScrollToBottom = true;
+  }
+
+  // In C++11 you'd be better off using lambdas for this sort of forwarding
+  // callbacks
+  static int TextEditCallbackStub(ImGuiInputTextCallbackData *data) {
+    Console *console = (Console *)data->UserData;
+    return console->TextEditCallback(data);
+  }
+
+  int TextEditCallback(ImGuiInputTextCallbackData *data) {
+    switch (data->EventFlag) {
+    case ImGuiInputTextFlags_CallbackEdit:
+      if (CompletionPopupOpen && CompletionTarget == CompletionKind)
+        RefreshCompletionPopup(data);
+      break;
+    case ImGuiInputTextFlags_CallbackCompletion: {
+      // Example of TEXT COMPLETION
+      const char *word_end = data->Buf + data->CursorPos;
+      const char *word_start = word_end;
+      while (word_start > data->Buf) {
+        const char c = word_start[-1];
+        if (c == ' ' || c == '\t' || c == ',' || c == ';')
+          break;
+        word_start--;
+      }
+
+      if (CompletionPopupOpen && CompletionTarget == CompletionKind &&
+          CompletionActiveIdx >= 0 &&
+          CompletionActiveIdx < static_cast<int>(CandidateStore.size())) {
+        const std::string &cand = CandidateStore[CompletionActiveIdx];
+        data->DeleteChars((int)(word_start - data->Buf),
+                          (int)(word_end - word_start));
+        data->InsertChars(data->CursorPos, cand.c_str());
+        const bool is_table = CompletionKind == 2 && LuaNameIsTable(cand);
+        data->InsertChars(data->CursorPos, is_table ? "." : " ");
+        CompletionPopupOpen = false;
+        CompletionClicked = -1;
+        CompletionActiveIdx = -1;
+        CompletionSelectionChanged = false;
+        CompletionHasPos = false;
+        CompletionRefocus = false;
+        break;
+      }
+
+      CompletionPopupOpen = false;
+      CompletionHasPos = false;
+      CompletionRefocus = false;
+      std::string word_str =
+          GatherCompletionCandidates(data->Buf, word_start, word_end);
+
+      ImVector<const char *> candidates;
+      for (const std::string &s : CandidateStore)
+        candidates.push_back(s.c_str());
+
+      if (candidates.Size == 0) {
+        SPDLOG_INFO("No match for \"{}\"!\n",
+                    std::string_view(word_start, word_end - word_start));
+      } else if (candidates.Size == 1) {
+        data->DeleteChars((int)(word_start - data->Buf),
+                          (int)(word_end - word_start));
+        data->InsertChars(data->CursorPos, candidates[0]);
+        // Lua tables get "." so completion can descend; everything else gets "
+        // "
+        bool is_table = CompletionKind == 2 && LuaNameIsTable(candidates[0]);
+        data->InsertChars(data->CursorPos, is_table ? "." : " ");
+      } else {
+        CompletionPrefix.assign(data->Buf,
+                                static_cast<size_t>(word_start - data->Buf));
+        CompletionSuffix.assign(
+            word_end,
+            static_cast<size_t>(data->BufTextLen - (word_end - data->Buf)));
+        CompletionTarget = CompletionKind;
+        CompletionClicked = -1;
+        CompletionActiveIdx = word_str.empty() ? -1 : 0;
+        CompletionSelectionChanged = false;
+        CompletionPopupOpen = true;
+
+        int match_len = (int)(word_end - word_start);
+        for (;;) {
+          int c = 0;
+          bool all_candidates_matches = true;
+          for (int i = 0; i < candidates.Size && all_candidates_matches; i++)
+            if (i == 0)
+              c = toupper(candidates[i][match_len]);
+            else if (c == 0 || c != toupper(candidates[i][match_len]))
+              all_candidates_matches = false;
+          if (!all_candidates_matches)
+            break;
+          match_len++;
+        }
+
+        if (match_len > 0) {
+          data->DeleteChars((int)(word_start - data->Buf),
+                            (int)(word_end - word_start));
+          data->InsertChars(data->CursorPos, candidates[0],
+                            candidates[0] + match_len);
+        }
+      }
+
+      break;
+    }
+    case ImGuiInputTextFlags_CallbackHistory: {
+      if (CompletionPopupOpen && CompletionTarget == CompletionKind) {
+        const int count = static_cast<int>(CandidateStore.size());
+        if (count > 0) {
+          if (CompletionActiveIdx < 0)
+            CompletionActiveIdx =
+                (data->EventKey == ImGuiKey_DownArrow) ? 0 : count - 1;
+          else if (data->EventKey == ImGuiKey_UpArrow)
+            CompletionActiveIdx = (CompletionActiveIdx - 1 + count) % count;
+          else if (data->EventKey == ImGuiKey_DownArrow)
+            CompletionActiveIdx = (CompletionActiveIdx + 1) % count;
+          CompletionSelectionChanged = true;
+        }
+        break;
+      }
+      // Example of HISTORY
+      const int prev_history_pos = HistoryPos;
+      if (data->EventKey == ImGuiKey_UpArrow) {
+        if (HistoryPos == -1)
+          HistoryPos = History.Size - 1;
+        else if (HistoryPos > 0)
+          HistoryPos--;
+      } else if (data->EventKey == ImGuiKey_DownArrow) {
+        if (HistoryPos != -1)
+          if (++HistoryPos >= History.Size)
+            HistoryPos = -1;
+      }
+
+      if (prev_history_pos != HistoryPos) {
+        const char *history_str = (HistoryPos >= 0) ? History[HistoryPos] : "";
+        data->DeleteChars(0, data->BufTextLen);
+        data->InsertChars(0, history_str);
+      }
+    }
+    }
+    return 0;
+  }
 };
 
-// Call a Lua function on the wmtk table if it exists.
-template <typename... Args>
-void call_lua(const char* name, Args&&... args)
-{
-    sol::state &lua = theLua();
-    sol::object fn = lua["wmtk"][name];
-    if (!fn.is<sol::function>()) return;
-    sol::protected_function pf = fn;
-    auto r = pf(std::forward<Args>(args)...);
-    if (!r.valid()) {
-        sol::error err = r;
-        SPDLOG_ERROR("wmtk: {} failed: {}", name, err.what());
-    }
+// Call a Lua hook on the wmtk.hooks table if it exists. Falls back to the
+// top-level wmtk.* name for mods written before the hooks table existed.
+template <typename... Args> void call_lua(const char *name, Args &&...args) {
+  sol::state &lua = theLua();
+  sol::object fn = lua["wmtk"]["hooks"][name];
+  if (!fn.is<sol::function>())
+    fn = lua["wmtk"][name];
+  if (!fn.is<sol::function>())
+    return;
+  sol::protected_function pf = fn;
+  auto r = pf(std::forward<Args>(args)...);
+  if (!r.valid()) {
+    sol::error err = r;
+    SPDLOG_ERROR("wmtk: {} failed: {}", name, err.what());
+  }
 }
 
-// Minimal co-op control panel. All logic stays in Lua (mods/coop.lua);
-// these buttons just invoke optional Lua entry points.
-void draw_coop_panel()
-{
-    ImGui::Begin("wmtk Co-op");
+// Poll the mouse each frame so ImGui keeps working while the engine's modal
+// TrackPopupMenu debug menu (right-click) captures the mouse — during tracking
+// our hwnd receives no WM_MOUSE* messages, starving the WndProc-fed backend.
+// Keyboard input is left to the WndProc path (the menu owns key nav while
+// open).
+static void poll_imgui_mouse() {
+  if (we::g_hwnd == nullptr || GetForegroundWindow() != we::g_hwnd)
+    return;
 
-    if (ImGui::Button("Enable 2P")) call_lua("enable_coop", 2);
-    ImGui::SameLine();
-    if (ImGui::Button("Enable 3P")) call_lua("enable_coop", 3);
-    ImGui::SameLine();
-    if (ImGui::Button("Enable 4P")) call_lua("enable_coop", 4);
-    ImGui::SameLine();
-    if (ImGui::Button("Disable"))  call_lua("disable_coop");
+  ImGuiIO &io = ImGui::GetIO();
 
-    sol::state &lua = theLua();
-    sol::object status_fn = lua["wmtk"]["status"];
-    if (status_fn.is<sol::function>()) {
-        sol::protected_function pf = status_fn;
-        auto r = pf();
-        if (r.valid() && r.get_type() == sol::type::string)
-            ImGui::TextUnformatted(r.get<std::string>().c_str());
-    }
+  POINT pt{};
+  if (GetCursorPos(&pt) && ScreenToClient(we::g_hwnd, &pt))
+    io.AddMousePosEvent(static_cast<float>(pt.x), static_cast<float>(pt.y));
 
-    ImGui::Text("engine_ready=%d tsc=0x%08X level=0x%08X",
-                we::engine_ready() ? 1 : 0,
-                static_cast<unsigned>(reinterpret_cast<uintptr_t>(we::tsc_state())),
-                static_cast<unsigned>(reinterpret_cast<uintptr_t>(we::level())));
-    ImGui::End();
+  static const int vk_buttons[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON,
+                                   VK_XBUTTON1, VK_XBUTTON2};
+  for (int i = 0; i < 5; ++i)
+    io.AddMouseButtonEvent(i, (GetAsyncKeyState(vk_buttons[i]) & 0x8000) != 0);
 }
 
-void wmtk_imgui_frame()
-{
-    update_imgui_cursor_policy();
+void wmtk_imgui_frame() {
+  update_imgui_cursor_policy();
 
-    // Start the Dear ImGui frame
-    ImGui_ImplDX9_NewFrame();
-    ImGui_ImplWin32_NewFrame();
-    ImGui::NewFrame();
+  // Start the Dear ImGui frame
+  ImGui_ImplDX9_NewFrame();
+  ImGui_ImplWin32_NewFrame();
+  poll_imgui_mouse();
+  ImGui::NewFrame();
 
-    ImGui::DockSpaceOverViewport(0, nullptr, ImGuiDockNodeFlags_PassthruCentralNode);
+  ImGui::DockSpaceOverViewport(0, nullptr,
+                               ImGuiDockNodeFlags_PassthruCentralNode);
 
-    if (show_overlay)
-    {
-        static Console console;
-        console.Draw();
-        draw_coop_panel();
-    }
+  if (show_overlay) {
+    static Console console;
+    console.Draw();
+  }
 
-    // Rendering
-    ImGui::EndFrame();
-    ImGui::Render();
-    ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
+  // Lua UI hook: mods draw ImGui widgets here (wmtk.ui bindings). Runs
+  // every rendered frame so mods can do always-on HUDs too.
+  if (g_scripts_loaded)
+    call_lua("on_imgui");
+
+  // Rendering
+  ImGui::EndFrame();
+  ImGui::Render();
+  ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
 }
 
 // ---------------------------------------------------------------------------
 // Entry points called from hooks.cpp
 // ---------------------------------------------------------------------------
 
+namespace wmtk_bind {
+bool wmtk_overlay_visible() { return show_overlay; }
+} // namespace wmtk_bind
+
+// Per-frame Lua tick: hooks.on_frame(dt) then any due wmtk.defer coroutines.
+void lua_frame_tick(double dt) {
+  if (!g_scripts_loaded)
+    return;
+  call_lua("on_frame", dt);
+  wmtk_bind::tick_deferred(theLua());
+
+  // Drain TSC command lines observed by the sub_476580 hook. Cap per frame
+  // so a command burst can't stall the frame; the rest drain on subsequent
+  // frames. Each command is logged to the console when "Log TSC Commands"
+  // is enabled and also delivered to wmtk.hooks.on_command(cmd) for mods.
+  std::string cmd;
+  for (int i = 0; i < 256 && wmtk_bind::pop_tsc_command(cmd); ++i) {
+    if (g_log_tsc_commands)
+      SPDLOG_INFO("tsc> {}", cmd);
+    call_lua("on_command", cmd.c_str());
+  }
+}
+
 // Called every IDirect3DDevice9::Present, before the real Present.
-void wmtk_frame()
-{
-    wmtk_init_logging_and_lua();
+void wmtk_frame() {
+  wmtk_init_logging_and_lua();
 
-    // Engine-init poll: once globals are live, load wmtk.lua + mods and fire
-    // wmtk.on_init(). Runs even before ImGui is up so Lua logic isn't gated
-    // on the overlay.
-    ensure_scripts_loaded();
+  // Engine-init poll: once globals are live, load wmtk.lua + mods and fire
+  // wmtk.hooks.on_init(). Runs even before ImGui is up so Lua logic isn't gated
+  // on the overlay.
+  ensure_scripts_loaded();
 
-    if (!g_imgui_ready)
-    {
-        if (we::g_d3d_device != nullptr && we::g_hwnd != nullptr)
-            wmtk_imgui_init();
-        else
-        {
-            if (g_scripts_loaded)
-                call_lua("on_frame", 0.0);
-            return;
-        }
+  if (!g_imgui_ready) {
+    if (we::g_d3d_device != nullptr && we::g_hwnd != nullptr)
+      wmtk_imgui_init();
+    else {
+      lua_frame_tick(0.0);
+      return;
     }
+  }
 
-    update_dx9_imgui_device_state();
-    if (g_dx9_state.last_state != WMTKDX9DeviceState::Ready || !g_dx9_state.imgui_device_objects_valid)
-    {
-        // Still give Lua a chance to run its frame logic even if the overlay
-        // can't draw this frame.
-        if (g_scripts_loaded)
-            call_lua("on_frame", 0.0);
-        return;
-    }
+  update_dx9_imgui_device_state();
+  if (g_dx9_state.last_state != WMTKDX9DeviceState::Ready ||
+      !g_dx9_state.imgui_device_objects_valid) {
+    // Still give Lua a chance to run its frame logic even if the overlay
+    // can't draw this frame.
+    lua_frame_tick(0.0);
+    return;
+  }
 
-    // Per-frame Lua tick.
-    static auto last = std::chrono::steady_clock::now();
-    auto now = std::chrono::steady_clock::now();
-    double dt = std::chrono::duration<double>(now - last).count();
-    last = now;
-    if (g_scripts_loaded)
-        call_lua("on_frame", dt);
+  // Per-frame Lua tick.
+  static auto last = std::chrono::steady_clock::now();
+  auto now = std::chrono::steady_clock::now();
+  double dt = std::chrono::duration<double>(now - last).count();
+  last = now;
+  lua_frame_tick(dt);
 
-    wmtk_imgui_frame();
+  wmtk_imgui_frame();
 }
 
 // Called before/after IDirect3DDevice9::Reset.
-void wmtk_reset_pre()
-{
-    if (g_imgui_ready && g_dx9_state.imgui_device_objects_valid)
-        ImGui_ImplDX9_InvalidateDeviceObjects();
+void wmtk_reset_pre() {
+  if (g_imgui_ready && g_dx9_state.imgui_device_objects_valid)
+    ImGui_ImplDX9_InvalidateDeviceObjects();
 }
 
-void wmtk_reset_post()
-{
-    if (g_imgui_ready && g_dx9_state.last_state == WMTKDX9DeviceState::Ready)
-        g_dx9_state.imgui_device_objects_valid = ImGui_ImplDX9_CreateDeviceObjects();
+void wmtk_reset_post() {
+  if (g_imgui_ready && g_dx9_state.last_state == WMTKDX9DeviceState::Ready)
+    g_dx9_state.imgui_device_objects_valid =
+        ImGui_ImplDX9_CreateDeviceObjects();
 }
 
 // Called from our WndProc subclass. Returns true when the message was consumed.
-bool wmtk_handle_wndproc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
-{
-    if (!g_imgui_ready)
-        return false;
-
-    update_imgui_cursor_policy();
-
-    if (show_overlay && msg == WM_SETCURSOR)
-    {
-        SetCursor(LoadCursor(nullptr, IDC_ARROW));
-        return true;
-    }
-
-    if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam))
-        return true;
-
-    ImGuiIO& io = ImGui::GetIO();
-    if (!io.WantTextInput)
-    {
-        switch (msg)
-        {
-        case WM_KEYDOWN:
-            if (wParam == VK_OEM_3 && (lParam & 0x40000000) == 0)
-            {
-                show_overlay = !show_overlay;
-                update_imgui_cursor_policy();
-                return true;
-            }
-            break;
-        default:
-            break;
-        }
-    }
-
+bool wmtk_handle_wndproc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  if (!g_imgui_ready)
     return false;
+
+  update_imgui_cursor_policy();
+
+  if (show_overlay && msg == WM_SETCURSOR) {
+    SetCursor(LoadCursor(nullptr, IDC_ARROW));
+    return true;
+  }
+
+  if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam))
+    return true;
+
+  ImGuiIO &io = ImGui::GetIO();
+  if (!io.WantTextInput) {
+    switch (msg) {
+    case WM_KEYDOWN:
+      if (wParam == VK_OEM_3 && (lParam & 0x40000000) == 0) {
+        show_overlay = !show_overlay;
+        update_imgui_cursor_policy();
+        return true;
+      }
+      break;
+    default:
+      break;
+    }
+  }
+
+  return false;
 }
 
 // Best-effort shutdown on DLL_PROCESS_DETACH.
-void wmtk_shutdown()
-{
-    if (g_imgui_ready)
-    {
-        update_dx9_imgui_device_state();
-        g_dx9_state.last_state = WMTKDX9DeviceState::Unknown;
-        g_dx9_state.imgui_device_objects_valid = false;
-        ImGui_ImplDX9_Shutdown();
-        ImGui_ImplWin32_Shutdown();
-        ImGui::DestroyContext();
-        g_imgui_ready = false;
-    }
+void wmtk_shutdown() {
+  if (g_imgui_ready) {
+    update_dx9_imgui_device_state();
+    g_dx9_state.last_state = WMTKDX9DeviceState::Unknown;
+    g_dx9_state.imgui_device_objects_valid = false;
+    ImGui_ImplDX9_Shutdown();
+    ImGui_ImplWin32_Shutdown();
+    ImGui::DestroyContext();
+    g_imgui_ready = false;
+  }
 }

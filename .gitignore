@@ -54,3 +54,5 @@
 /build-*/
 
 /deploy.sh
+
+/tools/__pycache__/
