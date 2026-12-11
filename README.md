@@ -1,91 +1,135 @@
-# FMTK
+# wmtk — WALL-E Modding ToolKit
 
-[![FMTK Logo](https://github.com/widberg/fmtk/blob/master/docs/source/img/icon.png?raw=true)](#)
+Forked from [widberg/fmtk](https://github.com/widberg/fmtk) (FUEL Modding
+Toolkit, same Zouna engine family). wmtk injects into **WALL-E** (2008,
+Asobo/Zouna) as a `dinput8.dll` proxy and provides:
 
-FUEL Modding Toolkit
+- ImGui/DX9 overlay console (toggle with `` ` `` / tilde)
+- Lua scripting (LuaJIT + sol2) with thin memory/command primitives
+- `mods/coop.lua`: local split-screen co-op built entirely in Lua on top
+  of the engine's own `SwitchGameToMUlti` / `AddGamePlayer` /
+  `PlayLevelMulti` script commands
+- `mods/patches.lua`: in-memory engine crash fixes
+- Any other `mods/*.lua` files are loaded as extra mods
 
-[![Build Status](https://github.com/widberg/fmtk/actions/workflows/build.yml/badge.svg?branch=master)](https://github.com/widberg/fmtk/actions/workflows/build.yml)
-[![Documentation Status](https://readthedocs.org/projects/fmtk/badge/?version=latest)](https://fmtk.readthedocs.io/en/latest/?badge=latest)
-[![GitHub release (latest SemVer)](https://img.shields.io/github/v/release/widberg/fmtk)](https://github.com/widberg/fmtk/releases)
-[![Join the chat at https://discord.gg/CQgMNbYeUR](https://img.shields.io/badge/chat-on_discord-7389D8.svg?logo=discord&logoColor=ffffff&labelColor=6A7EC2)](https://discord.gg/CQgMNbYeUR)
+## Repository layout
 
-## Features
-
-* Fully compatible with [FUEL: REFUELED](https://www.moddb.com/mods/fuel-refueled), [FUEL: RESHADED](https://www.moddb.com/mods/fuel-reshaded), and other legacy mods by default
-* Lua scripting
-* Callback hooks to game events
-* Interface functions to peek and poke game data
-* Works with [Games for Windows Live](https://www.pcgamingwiki.com/wiki/Games_for_Windows_-_LIVE), [XLiveLess](https://steamcommunity.com/sharedfiles/filedetails/?id=268031297), and [XLiveLessNess](https://gitlab.com/GlitchyScripts/xlivelessness)
-* Discord Rich Presence
-* Bug fixes and performance improvements
-* Better error messages for shaders and crashes
-* Cool "Blue FUEL" logo [:)](https://github.com/widberg/fmtk/wiki/Logo-Lore)
-
-## Compatibility
-
-FMTK is fully compatible with legally obtained retail and Steam release copies of FUEL. Pirated versions of the game are not explicitly compatible with FMTK although they may work.
-
-## Installing (For Users and Mod Developers)
-
-1. Download the latest release from the [releases page](https://github.com/widberg/fmtk/releases). This will be the asset with a name matching the pattern `fmtk-*.zip`.
-2. Unzip the release into the root FUEL directory (the directory containing `FUEL.exe`)
-3. Verify that `FMTK.exe` and `FUEL.exe` are in the same directory.
-4. Run `FMTK.exe`.
-
-In the event of a crash or other game state locking event, i.e. "Error: Shaders processing has failed."  or "The Game Disc could not be read.", please check the `fmtk.log` file in the `mods/fmtk` directory. If you cannot resolve the reported error yourself then please open an issue or contact an FMTK developer directly.
-
-**FMTK mods are only loaded when the fmtk.exe "Blue FUEL" launcher is used to run the game. To run the game without mods enabled, simply launch it how you normally would without FMTK; uninstalling FMTK is unnecessary. You can uninstall FMTK and all FMTK mods at any time by deleting the `mods` directory.**
-
-## Discord
-
-Join the [Zouna Underground Discord](https://discord.gg/CQgMNbYeUR) for general Asobo Studio modding, beyond and including FUEL. If you plan on joining to ask a specific question, please read the [FMTK FAQ](https://github.com/widberg/fmtk/wiki/FAQ) first to see if it has already been answered.
-
-## Documentation
-
-Documentation for users and mod developers is available on [Read the Docs](https://fmtk.rtfd.io). Documentation for FMTK developers is available on the [FMTK Wiki](https://github.com/widberg/fmtk/wiki). Bad documentation is a bug! If a piece of documentation is incomplete/incorrect open an issue so it can be improved.
-
-## Contributing
-
-For an inexhaustive list of things you can help with check out the [How To Help](https://github.com/widberg/fmtk/wiki/How-To-Help) wiki entry.
-
-## Related Projects
-
-These are projects that are related to researching FUEL but not directly part of the modding process.
-
-* [bff](https://github.com/widberg/bff) - A GUI/CLI utility to work with Zouna BigFiles
-* [fuel-map](https://github.com/widberg/fuel-map) - Information about the map and a website
-* [fuel-save-editor](https://github.com/widberg/fuel-save-editor) - Save editor for Asobo's FUEL
-* [blender_fuel](https://github.com/widberg/blender_fuel) - Blender scripts for object formats
-* [fuel-brute](https://github.com/widberg/fuel-brute) - CRC32 Brute Force Solver For FUEL
-* [atk](https://github.com/widberg/atk) - Frida agent for asobo games
-* [ImZouna](https://github.com/widberg/ImZouna) - ImHex patterns for Zouna data structures
-* ~~[dpc](https://github.com/widberg/dpc) - Tar analogous utility to work with the DPC file format~~
-* ~~[fmt_fuel](https://github.com/widberg/fmt_fuel) - Noesis scripts for object formats~~
-
-## Getting Started (For FMTK Developers)
-
-### Prerequisites
-
-* Git
-* CMake
-* [llvm-project-widberg-extensions](https://github.com/widberg/llvm-project-widberg-extensions)
-* Any Win32 toolchain
-* A PC copy of FUEL (Optional)
-
-### Checkout
-
-```sh
-git clone https://github.com/widberg/fmtk.git --recurse-submodules --shallow-submodules
+```
+wmtk/           C++ sources (wmtk.cpp UI core, hooks.cpp injection,
+                bind.cpp Lua primitives, addr.h versioned addresses)
+mods/           Lua mods loaded at startup: coop.lua (co-op logic),
+                patches.lua (engine crash fixes), plus any user mods
+dependencies/   imgui, LuaJIT, sol2, spdlog, d3d9_headers
 ```
 
-### Building On Windows
+## Building
 
-Use the `x86 Native Tools Command Prompt for VS 2022` environment while generating and building the
-project.
+The primary build is **GitHub Actions on `windows-latest`** (same approach as
+upstream fmtk: widberg LLVM clang-cl + Ninja). See
+[Building on Linux](#building-on-linux).
 
-#### Ninja
+### CI build (recommended)
+
+1. Push this repo to GitHub.
+2. The `Build` workflow produces `dinput8.dll` as a build artifact.
+3. Download the artifact.
+
+### Building on Linux
+
+You cannot build the Windows DLL natively on Linux; cross-compile instead.
+Two options:
+
+#### Option A — mingw-w64 cross-compile (simplest)
 
 ```sh
-cmake -B build -G Ninja -DLLVM_WIDBERG="C:\Program Files\LLVM Widberg"
-cmake --build build
+# Arch: sudo pacman -S mingw-w64-gcc cmake ninja git
+# Debian/Ubuntu: sudo apt install mingw-w64 cmake ninja-build git
+
+git clone --recurse-submodules <your-wmtk-repo> wmtk
+cd wmtk
+
+cmake -B build-mingw -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-toolchain.cmake \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DLUAJIT_DISABLE_SSE2=ON   # required: LuaJIT x86 wants SSE2 or 387 FPMATH
+cmake --build build-mingw
+# produces build-mingw/dinput8.dll
 ```
+
+Notes:
+
+- `cmake/mingw-toolchain.cmake` selects `i686-w64-mingw32-gcc/g++`, sets
+  `CMAKE_SYSTEM_VERSION` (required by LuaJIT's cmake) and links the CRT
+  statically.
+- `-DLUAJIT_DISABLE_SSE2=ON` is **required** on this CMake/LuaJIT combo —
+  without it configure fails with `FUCK!` (LuaJIT x86 requires either SSE2
+  or the 387 FPU path; this build takes the 387 path).
+- mingw-w64 ships `libd3d9.a`, `libdinput8.a`, `libxinput.a`, `libdbghelp.a`
+  and `libdwmapi.a` import libs — all linked automatically.
+
+#### Option B — clang-cl cross-compile (closest to upstream)
+
+Upstream uses widberg's LLVM nightly (`clang-cl`/`lld-link`, target
+`i386-pc-win32-msvc`). On Linux you can use stock LLVM/Clang with
+`--target=i386-pc-windows-msvc` plus MSVC/Windows SDK headers and libs
+(e.g. via `xwin` or a mounted Windows SDK), then:
+
+```sh
+cmake -B build-clang -G Ninja \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_EXE_LINKER_FLAGS="--target=i386-pc-windows-msvc" \
+  -DCMAKE_SHARED_LINKER_FLAGS="--target=i386-pc-windows-msvc"
+cmake --build build-clang
+```
+
+This is more setup; prefer Option A or CI unless mingw hits a LuaJIT issue.
+
+### Installing
+
+Copy the built `dinput8.dll` next to `WALL-E.exe` (in the Bottles/Wine prefix)
+and copy the `mods/` folder next to it. The DLL loads every `*.lua` in
+`<dll_dir>\mods\` (falling back to `./mods`) — `coop.lua` and `patches.lua`
+are the bundled mods; add your own there too.
+
+The DLL exports `DirectInput8Create` and forwards it to the real
+`System32\dinput8.dll`, so the game runs normally with the toolkit loaded.
+No bytes of `WALL-E.exe` are patched (SecuROM-safe): hooks are an IAT entry
+swap for `d3d9!Direct3DCreate9` plus COM vtable swaps on the D3D9 objects.
+
+## Using
+
+- `` ` `` (tilde): toggle the ImGui overlay.
+- **wmtk Console** window: `TSC` input executes engine script commands,
+  `Lua` input evaluates Lua.
+- **wmtk Co-op** window: `Enable 2P/3P/4P` buttons (or
+  `wmtk.enable_coop(n)` in the Lua console) drive the co-op state machine in
+  `mods/coop.lua`.
+
+### Lua API (thin primitives)
+
+```lua
+wmtk.exec("SwitchGameToMUlti TU_EARTH 2")   -- run a TSC command
+wmtk.engine_ready()                        -- engine globals live?
+wmtk.current_world()                       -- active level name (nil if unknown)
+wmtk.set_world("TU_EARTH")                 -- override / wmtk.set_world(nil) to reset
+wmtk.addr("tsc_state")                     -- VA of a named global/function
+wmtk.ptr("tsc_state")                      -- dereferenced pointer
+wmtk.g.level()                             -- current level record object
+wmtk.mem.read_u32(addr) / write_u32(addr, v) / read_str / read_bytes ...
+wmtk.patch.jmp/jz/nop/u32/hex(...)         -- x86 patch encoders
+wmtk.patch.code_cave(n)                    -- executable scratch space
+wmtk.hwnd() / wmtk.d3d_device()
+
+function wmtk.on_init() end        -- once, engine globals live
+function wmtk.on_frame(dt) end     -- every rendered frame
+```
+
+All multiplayer logic (state machine, per-level RTC/mission-end fixes) lives
+in `mods/*.lua` — not in C++. World detection and patch encoding are C++
+primitives (`wmtk.current_world()`, `wmtk.patch.*`).
+
+## Status
+
+Early development. Known-good target so far: getting the DLL to load and the
+overlay to appear (M1–M2). Co-op on `MP_RACE`-style missions and story-level
+fixes are milestones M4–M5; see the plan for details.

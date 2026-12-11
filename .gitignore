@@ -49,3 +49,8 @@
 
 # clangd
 /.cache/
+
+# Local cross-compile output
+/build-*/
+
+/deploy.sh

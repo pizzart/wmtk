@@ -1,0 +1,5 @@
+; Export table for the dinput8.dll proxy.
+; The game imports "DirectInput8Create" by name; stdcall decoration must be
+; suppressed via this module-definition file.
+EXPORTS
+    DirectInput8Create

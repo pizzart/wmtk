@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 if(${CMAKE_SOURCE_DIR} STREQUAL ${CMAKE_BINARY_DIR})
-  message(FATAL_ERROR "Prevented in-tree built. Please create a build directory outside of the fmtk source code and call cmake from there")
+  message(FATAL_ERROR "Prevented in-tree built. Please create a build directory outside of the wmtk source code and call cmake from there")
 endif()
 
 if (POLICY CMP0048)
@@ -16,33 +16,52 @@ if (POLICY CMP0091)
 	cmake_policy(SET CMP0091 NEW)
 endif()
 
-include(cmake/widberg-toolchain.cmake)
+# Default toolchain: widberg LLVM (clang-cl/lld-link, i386-pc-win32-msvc).
+# Pass -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-toolchain.cmake for a MinGW-w64
+# cross-build from Linux instead.
+if(NOT CMAKE_TOOLCHAIN_FILE)
+  include(cmake/widberg-toolchain.cmake)
+endif()
+
+project(wmtk VERSION 0.1.0.0 LANGUAGES CXX)
 
 set(CMAKE_BUILD_TYPE RelWithDebInfo) # Override build type for correct optimization flags
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON) # Generate compile_commands.json for clangd
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF) # Disable LTO
 cmake_policy(SET CMP0091 NEW) # Enable MSVC runtime library selection
 set(CMAKE_MSVC_RUNTIME_LIBRARY "") # Manually set runtime library to avoid warning
-add_compile_options("/MT$<$<CONFIG:Debug>:d>" "$<$<COMPILE_LANGUAGE:CXX>:/GR>" "/GS-" "/clang:-ffast-math" "/clang:-fno-finite-math-only") # Use static runtime libraries
-add_link_options("/MANIFEST:NO") # Disable manifest generation
+
+if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  add_compile_options("/MT$<$<CONFIG:Debug>:d>" "$<$<COMPILE_LANGUAGE:CXX>:/GR>" "/GS-" "/clang:-ffast-math" "/clang:-fno-finite-math-only") # Use static runtime libraries
+  add_link_options("/MANIFEST:NO") # Disable manifest generation
+endif()
+
 add_compile_definitions("_CRT_SECURE_NO_DEPRECATE" "_CRT_SECURE_NO_WARNINGS" "_WINSOCK_DEPRECATED_NO_WARNINGS") # Disable CRT/Winsock warnings
 
-project(fmtk VERSION 0.0.7.0 LANGUAGES CXX)
-
-option(FMTK_DOCS        "Build the documentation." OFF)
+option(WMTK_DOCS        "Build the documentation." OFF)
 
 set(CMAKE_CXX_STANDARD 17 CACHE INTERNAL "")
 set(CMAKE_CXX_STANDARD_REQUIRED ON CACHE INTERNAL "")
-add_compile_options("/clang:-fdebug-prefix-map=${PROJECT_SOURCE_DIR}=.")
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  add_compile_options("/clang:-fdebug-prefix-map=${PROJECT_SOURCE_DIR}=.")
+endif()
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_SOURCE_DIR}/cmake" CACHE INTERNAL "")
 
 add_subdirectory(dependencies)
 
-target_sources(defuel PRIVATE
-  fmtk/fmtk.cpp
+# The output DLL is named dinput8.dll: it is a proxy that forwards
+# DirectInput8Create to the real System32 dinput8.dll, then installs the
+# DX9/Lua hooks. Drop it next to WALL-E.exe.
+add_library(wmtk SHARED
+  wmtk/wmtk.cpp
+  wmtk/hooks.cpp
+  wmtk/bind.cpp
+  wmtk/dinput8.def
 )
-target_link_libraries(defuel PUBLIC imgui discord_game_sdk spdlog libluajit sol2)
+set_target_properties(wmtk PROPERTIES OUTPUT_NAME "dinput8" PREFIX "")
+target_include_directories(wmtk PRIVATE wmtk)
+target_link_libraries(wmtk PUBLIC imgui spdlog libluajit sol2 DXSDK d3d9 dinput8 xinput dbghelp dwmapi)
 
-if(FMTK_DOCS)
+if(WMTK_DOCS)
 	add_subdirectory(docs)
 endif()
