@@ -180,18 +180,20 @@ function wmtk.mem.read_u32(a) end
 ---@return number
 function wmtk.mem.read_u8(a) end
 
+--- Scans all committed writable regions for a run of three values near
+--- (x,y,z). kind: "f32" or "f64". Returns {addrs={...}, count=N, capped=bool}.
 ---@param x number
 ---@param y number
 ---@param z number
 ---@param tol number|nil
----@return any
+---@return table
 function wmtk.mem.scan_f32(x, y, z, tol) end
 
 ---@param x number
 ---@param y number
 ---@param z number
 ---@param tol number|nil
----@return any
+---@return table
 function wmtk.mem.scan_f64(x, y, z, tol) end
 
 ---@param a any

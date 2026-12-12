@@ -31,7 +31,7 @@ function dbg.tp_status(slot)
 	local m = d.mirror
 	local sp = {}
 	for i = 0, 2 do
-		sp[i + 1] = wmtk.mem.read_f32((d.p4a4 or 0) + 0xfc + i * 4)
+		sp[i + 1] = wmtk.mem.read_f32((d.pawn or 0) + 0xfc + i * 4)
 	end
 	return string.format(
 		"active=%d pending=%d req=%.2f %.2f %.2f\nmirror=%.2f %.2f %.2f\nnode=%.2f %.2f %.2f\nspawn=%.2f %.2f %.2f",
@@ -88,12 +88,12 @@ function dbg.debug_player(slot)
 		return p and string.format("%.2f %.2f %.2f", p[1], p[2], p[3]) or "n/a"
 	end
 	return string.format(
-		"world=%.0f mid=%.0f agent=%.0f entity=%.0f p4a4=%.0f p4a8=%.0f node=%.0f\nmirror: %s\nent_t:   %s\nent_dir: %s\nauth:    %s",
+		"world=%.0f mid=%.0f agent=%.0f entity=%.0f pawn=%.0f p4a8=%.0f node=%.0f\nmirror: %s\nent_t:   %s\nent_dir: %s\nauth:    %s",
 		d.world,
 		d.mid,
 		d.agent,
 		d.entity,
-		d.p4a4 or 0,
+		d.pawn or 0,
 		d.p4a8 or 0,
 		d.auth_node or 0,
 		fmt(d.mirror),
@@ -230,14 +230,14 @@ function dbg.hunt(tag, x, y, z, tol)
 	local function report(list, kind)
 		for _, ad in ipairs(list) do
 			lines[#lines + 1] = string.format(
-				"%s %d  ent%+d agent%+d player%+d mid%+d p4a4%+d",
+				"%s %d  ent%+d agent%+d player%+d mid%+d pawn%+d",
 				kind,
 				ad,
 				ad - (d.entity or 0),
 				ad - (d.agent or 0),
 				ad - (d.world or 0),
 				ad - (d.mid or 0),
-				ad - (d.p4a4 or 0)
+				ad - (d.pawn or 0)
 			)
 		end
 	end
@@ -327,7 +327,7 @@ function dbg.poke_components(x, y, z)
 	end
 	local out = {}
 	for _, off in ipairs({ 0xf8, 0x144, 0x148, 0x14c }) do
-		local h = wmtk.mem.read_u32(d.p4a4 + off)
+		local h = wmtk.mem.read_u32(d.pawn + off)
 		local obj = h ~= 0 and wmtk.resolve_handle(h) or 0
 		if obj and obj ~= 0 then
 			local s = wmtk.mem.read_bytes(obj, 0x8000)
@@ -383,16 +383,16 @@ function dbg.agent_dump()
 	return table.concat(out, "\n")
 end
 
--- Dump floats across the p4a4 object's +0xf0..0x130 region — sub_60a3c0
+-- Dump floats across the pawn object's +0xf0..0x130 region — sub_60a3c0
 -- stores a position vec4 at +0x108 and a vec3 at +0xfc.
-function dbg.p4a4_dump()
+function dbg.pawn_dump()
 	local d = wmtk.debug_player(0)
 	if not d.ok then
 		return "chain failed"
 	end
 	local out = {}
 	for off = 0xf0, 0x12c, 4 do
-		out[#out + 1] = string.format("+%X: %.3f", off, wmtk.mem.read_f32(d.p4a4 + off))
+		out[#out + 1] = string.format("+%X: %.3f", off, wmtk.mem.read_f32(d.pawn + off))
 	end
 	return table.concat(out, "\n")
 end
@@ -441,7 +441,7 @@ function dbg.obj_find(size)
 		mid = d.mid,
 		agent = d.agent,
 		entity = d.entity,
-		p4a4 = d.p4a4,
+		pawn = d.pawn,
 		p4a8 = d.p4a8,
 		node = d.auth_node,
 	}
@@ -596,7 +596,7 @@ function dbg.deep_find_comp(off)
 	if not d.ok then
 		return "chain failed"
 	end
-	local h = wmtk.mem.read_u32(d.p4a4 + off)
+	local h = wmtk.mem.read_u32(d.pawn + off)
 	local obj = h ~= 0 and wmtk.resolve_handle(h) or 0
 	if not obj or obj == 0 then
 		return "unresolved"
@@ -613,7 +613,7 @@ function dbg.vtables()
 	local trail = wmtk.mem.read_ptr(d.agent + 0x4b0)
 	local out = {
 		string.format("agent=%d vt=%X", d.agent, wmtk.mem.read_u32(d.agent)),
-		string.format("p4a4=%d vt=%X", d.p4a4, wmtk.mem.read_u32(d.p4a4)),
+		string.format("pawn=%d vt=%X", d.pawn, wmtk.mem.read_u32(d.pawn)),
 		string.format("p4a8=%d vt=%X", d.p4a8, wmtk.mem.read_u32(d.p4a8)),
 		string.format("trail=%d vt=%X", trail, wmtk.mem.read_u32(trail)),
 	}
@@ -648,7 +648,7 @@ function dbg.pwalle_components()
 	-- Only offsets verified as handle fields in P_WALLE::vfunc_9's decompile;
 	-- resolve_handle crashes on arbitrary dwords.
 	for _, off in ipairs({ 0xf8, 0x144, 0x148, 0x14c }) do
-		local h = wmtk.mem.read_u32(d.p4a4 + off)
+		local h = wmtk.mem.read_u32(d.pawn + off)
 		if h ~= 0 then
 			local obj = wmtk.resolve_handle(h)
 			if obj and obj ~= 0 then
@@ -675,7 +675,7 @@ function dbg.vt_entries(obj, n)
 	n = n or 12
 	if type(obj) == "string" then
 		local d = wmtk.debug_player(0)
-		obj = ({ agent = d.agent, p4a4 = d.p4a4, p4a8 = d.p4a8, player = d.world, mid = d.mid, entity = d.entity })[obj]
+		obj = ({ agent = d.agent, pawn = d.pawn, p4a8 = d.p4a8, player = d.world, mid = d.mid, entity = d.entity })[obj]
 			or 0
 	end
 	local vt = wmtk.mem.read_u32(obj)
