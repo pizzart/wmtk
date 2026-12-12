@@ -173,7 +173,7 @@ uintptr_t find_code_cave(size_t need) {
     for (DWORD j = 0; j < sec->Misc.VirtualSize; ++j) {
       if (p[j] == 0xCC) {
         if (++run >= need)
-          return reinterpret_cast<uintptr_t>(
+          return addr_of(
               const_cast<uint8_t *>(p + j - run + 1));
       } else {
         run = 0;
@@ -196,10 +196,10 @@ uintptr_t find_code_cave(size_t need) {
     // The patch sites JMP here with a rel32, so the page must be within
     // +-2GB of the exe.  Ask for low, definitely-free hints first so we
     // never end up above 0x80000000..
-    const uintptr_t image = reinterpret_cast<uintptr_t>(we::g_exe_module);
+    const uintptr_t image = addr_of(we::g_exe_module);
     const uintptr_t hints[] = {0x10000000, 0x20000000, 0x30000000, 0x0};
     for (uintptr_t hint : hints) {
-      page = reinterpret_cast<uintptr_t>(
+      page = addr_of(
           VirtualAlloc(reinterpret_cast<LPVOID>(hint), size,
                        MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
       if (page == 0)
@@ -308,7 +308,7 @@ void register_all(sol::state &lua) {
   patch.set_function("code_cave", [](int n) {
     if (n <= 0)
       return 0.0;
-    return static_cast<double>(find_code_cave(static_cast<size_t>(n)));
+    return to_num(find_code_cave(static_cast<size_t>(n)));
   });
   wmtk["patch"] = patch;
 }

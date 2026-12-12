@@ -71,7 +71,7 @@ uintptr_t named_addr(const char *name) {
   const NamedAddress *e = find_named(name);
   if (e == nullptr)
     return 0;
-  return reinterpret_cast<uintptr_t>(we::at(e->va));
+  return addr_of(we::at(e->va));
 }
 
 // ---------------------------------------------------------------------------
@@ -110,7 +110,7 @@ bool is_dialog_agent(void *obj) {
     return false;
   const uintptr_t slot = vt[0x4c / 4];
   for (uintptr_t v : kDialogAgentVfuncs)
-    if (slot == reinterpret_cast<uintptr_t>(we::at(v)))
+    if (slot == addr_of(we::at(v)))
       return true;
   return false;
 }
@@ -120,7 +120,7 @@ int clear_dialog_agents() {
   if (lvl == nullptr || we::clear_agent_dialogs == nullptr)
     return 0;
 
-  auto *tbl = *reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(lvl) + 0x8);
+  auto *tbl = *byte_at<uint8_t *>(lvl, 0x8);
   if (tbl == nullptr)
     return 0;
 
@@ -133,18 +133,17 @@ int clear_dialog_agents() {
     if (tag == 0)
       continue; // free slot
     const uint8_t flags = e[1];
-    const uint16_t fw = *reinterpret_cast<uint16_t *>(e + 0xe);
+    const uint16_t fw = *byte_at<uint16_t>(e, 0xe);
     if (fw < 0x8000 && (flags & 3) >= 2)
       continue; // engine slow-resolve path, entry+4 is not the object
-    void *obj = *reinterpret_cast<void **>(e + 4);
+    void *obj = *byte_at<void *>(e, 4);
     if (!is_dialog_agent(obj))
       continue;
-    auto *bytes = static_cast<uint8_t *>(obj);
-    const uint32_t before = *reinterpret_cast<uint32_t *>(bytes + 0x98) >> 14;
+    const uint32_t before = *byte_at<uint32_t>(obj, 0x98) >> 14;
     we::clear_agent_dialogs(obj);
-    const uint32_t after = *reinterpret_cast<uint32_t *>(bytes + 0x98) >> 14;
+    const uint32_t after = *byte_at<uint32_t>(obj, 0x98) >> 14;
     SPDLOG_INFO("wmtk.clear_dialogs: slot=0x{:X} obj=0x{:08X} dialogs {} -> {}",
-                slot, static_cast<unsigned>(reinterpret_cast<uintptr_t>(obj)),
+                slot, static_cast<unsigned>(addr_of(obj)),
                 before, after);
     ++cleared;
   }
@@ -169,7 +168,7 @@ uintptr_t current_world_obj() {
   if (gd == nullptr || we::level() == nullptr || we::resolve_handle == nullptr)
     return 0;
   uint32_t handle = 0;
-  if (!mem_read<uint32_t>(reinterpret_cast<uintptr_t>(gd) + 0x4d4, handle) ||
+  if (!mem_read<uint32_t>(addr_of(gd) + 0x4d4, handle) ||
       handle == 0)
     return 0;
   return we::resolve_handle(we::level(), &handle);
@@ -219,7 +218,7 @@ uint32_t find_player_mid(int slot0, uintptr_t *world_out) {
       we::resolve_handle == nullptr)
     return 0;
 
-  const uintptr_t sm = reinterpret_cast<uintptr_t>(we::split_mgr());
+  const uintptr_t sm = addr_of(we::split_mgr());
   uint32_t packed = 0, arr = 0;
   if (!mem_read<uint32_t>(sm + 0x18, packed) ||
       !mem_read<uint32_t>(sm + 0x1c, arr) || arr == 0)
@@ -254,7 +253,7 @@ uint32_t find_player_mid(int slot0, uintptr_t *world_out) {
 int player_count_impl() {
   if (we::engine_ready() && we::split_mgr() != nullptr &&
       we::resolve_handle != nullptr) {
-    const uintptr_t sm = reinterpret_cast<uintptr_t>(we::split_mgr());
+    const uintptr_t sm = addr_of(we::split_mgr());
     uint32_t packed = 0, arr = 0;
     if (mem_read<uint32_t>(sm + 0x18, packed) &&
         mem_read<uint32_t>(sm + 0x1c, arr) && arr != 0 && (packed >> 14) != 0) {
@@ -346,9 +345,8 @@ bool player_chain(int slot0, uintptr_t &player, uintptr_t &mid,
 struct spawn_restore {
   uintptr_t pawn;
   uintptr_t agent;
-  float pos[3];  // pawn+0xfc/0x100/0x104
-  float quat[4]; // pawn+0x108/0x10c/0x110/0x114
-  int frames;    // frames waited for the request to be consumed
+  Transform spawn; // pawn+0xfc (pos) / +0x108 (quat)
+  int frames;      // frames waited for the request to be consumed
 };
 
 std::vector<spawn_restore> g_spawn_restores;
@@ -381,10 +379,7 @@ void queue_spawn_restore(uintptr_t pawn, uintptr_t agent) {
   spawn_restore r{};
   r.pawn = pawn;
   r.agent = agent;
-  for (int i = 0; i < 3; ++i)
-    mem_read<float>(pawn + 0xfc + i * 4, r.pos[i]);
-  for (int i = 0; i < 4; ++i)
-    mem_read<float>(pawn + 0x108 + i * 4, r.quat[i]);
+  r.spawn.mem_read(pawn + 0xfc);
   r.frames = 0;
   for (auto &e : g_spawn_restores) {
     if (e.pawn == pawn) { // re-requested before consumption: keep the original
@@ -396,10 +391,7 @@ void queue_spawn_restore(uintptr_t pawn, uintptr_t agent) {
 }
 
 void restore_spawn(const spawn_restore &r) {
-  for (int i = 0; i < 3; ++i)
-    mem_write<float>(r.pawn + 0xfc + i * 4, r.pos[i]);
-  for (int i = 0; i < 4; ++i)
-    mem_write<float>(r.pawn + 0x108 + i * 4, r.quat[i]);
+  r.spawn.mem_write(r.pawn + 0xfc);
 }
 
 // Returns the number of player slots requested, or -1 on bad args/state.
@@ -415,7 +407,7 @@ int teleport_impl(double x, double y, double z, sol::optional<int> slot,
     return -1;
 
   // ActiveTeleport: enable the engine teleport branch.
-  const uintptr_t active = reinterpret_cast<uintptr_t>(we::at(0x8d07ac));
+  const uintptr_t active = addr_of(we::at(0x8d07ac));
   mem_write<uint8_t>(active, 1);
 
   const float fx = static_cast<float>(x);
@@ -465,7 +457,7 @@ void tick_teleports() {
       // It is global (shared by every player agent) and set to 1.0 whenever a
       // teleport is applied. Zeroing it while our requests are pending lets
       // all players be moved in the same update.
-      mem_write<float>(reinterpret_cast<uintptr_t>(we::at(0x8d07b4)), 0.0f);
+      mem_write<float>(addr_of(we::at(0x8d07b4)), 0.0f);
     }
   }
   for (size_t i = g_spawn_restores.size(); i-- > 0;) {
@@ -496,19 +488,19 @@ sol::table debug_player_impl(sol::this_state ts, int slot0) {
   if (!player_chain(slot0, player, mid, agent, entity))
     return t;
   t["ok"] = true;
-  t["world"] = static_cast<double>(player);
-  t["mid"] = static_cast<double>(mid);
-  t["agent"] = static_cast<double>(agent);
-  t["entity"] = static_cast<double>(entity);
+  t["world"] = to_num(player);
+  t["mid"] = to_num(mid);
+  t["agent"] = to_num(agent);
+  t["entity"] = to_num(entity);
   t["count"] = player_count_impl();
 
   uint32_t pawn = 0;
   mem_read<uint32_t>(agent + 0x4a4, pawn);
-  t["pawn"] = static_cast<double>(pawn);
+  t["pawn"] = to_num(pawn);
 
   // "Current position" mirror globals used by camera/LOD/AI code.
   auto mirror = lua.create_table();
-  const uintptr_t posbase = reinterpret_cast<uintptr_t>(we::at(0x8f4968));
+  const uintptr_t posbase = addr_of(we::at(0x8f4968));
   for (int i = 0; i < 3; ++i) {
     float f = 0;
     mem_read<float>(posbase + i * 4, f);
@@ -528,7 +520,7 @@ sol::table debug_player_impl(sol::this_state ts, int slot0) {
         tp[i + 1] = f;
       }
       t["ent_t"] = tp;
-      t["ent_t_ptr"] = static_cast<double>(t78);
+      t["ent_t_ptr"] = to_num(t78);
     }
     // Candidate B: floats directly at entity+0x30/0x34/0x38.
     auto dp = lua.create_table();
@@ -553,7 +545,7 @@ sol::table debug_player_impl(sol::this_state ts, int slot0) {
       tp[i + 1] = f;
     }
     t["auth"] = tp;
-    t["auth_node"] = static_cast<double>(node);
+    t["auth_node"] = to_num(node);
     // dump 0x60 bytes around the position for velocity/neighbor analysis
     auto around = lua.create_table();
     for (int i = -8; i < 16; ++i) {
@@ -563,7 +555,7 @@ sol::table debug_player_impl(sol::this_state ts, int slot0) {
     }
     t["auth_around"] = around;
   }
-  t["p4a8"] = static_cast<double>(p4a8);
+  t["p4a8"] = to_num(p4a8);
   return t;
 }
 
@@ -608,7 +600,7 @@ void run_exec(const ExecJob &job) {
       return;
     }
     SPDLOG_INFO("wmtk.exec_console: tsc=0x{:08X} cmd='{}'",
-                static_cast<unsigned>(reinterpret_cast<uintptr_t>(tsc)),
+                static_cast<unsigned>(addr_of(tsc)),
                 job.cmd);
     we::exec_tsc(tsc, "%s", job.cmd.c_str());
     SPDLOG_INFO("wmtk.exec_console: returned");
@@ -619,7 +611,7 @@ void run_exec(const ExecJob &job) {
     return;
   }
   SPDLOG_INFO("wmtk.exec: tsc=0x{:08X} cmd='{}'",
-              static_cast<unsigned>(reinterpret_cast<uintptr_t>(tsc)), job.cmd);
+              static_cast<unsigned>(addr_of(tsc)), job.cmd);
   // if (starts_with_ci(job.cmd, "PlayLevel")) {
   //   const int n = clear_dialog_agents();
   //   SPDLOG_INFO("wmtk.exec: cleared {} dialog agent(s) before level reload",
@@ -758,7 +750,7 @@ sol::table scan_pattern_impl(sol::state_view lua, double x, double y, double z,
     while (addr < 0x7FFE0000 && VirtualQuery(reinterpret_cast<LPCVOID>(addr),
                                              &mbi, sizeof(mbi)) != 0) {
       uintptr_t next =
-          reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+          addr_of(mbi.BaseAddress) + mbi.RegionSize;
       const bool readable =
           mbi.State == MEM_COMMIT &&
           (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY |
@@ -785,8 +777,8 @@ sol::table scan_pattern_impl(sol::state_view lua, double x, double y, double z,
               c <= hi_z) {
             ++count;
             if (kept < kMaxKeep) {
-              addrs[kept + 1] = static_cast<double>(
-                  reinterpret_cast<uintptr_t>(mbi.BaseAddress) + i * esz);
+              addrs[kept + 1] = to_num(
+                  addr_of(mbi.BaseAddress) + i * esz);
               ++kept;
             }
           }
@@ -795,8 +787,8 @@ sol::table scan_pattern_impl(sol::state_view lua, double x, double y, double z,
       addr = next > addr ? next : addr + 0x1000;
     }
     t["addrs"] = addrs;
-    t["count"] = static_cast<double>(count);
-    t["kept"] = static_cast<double>(kept);
+    t["count"] = to_num(count);
+    t["kept"] = to_num(kept);
     t["capped"] = count > kept;
     return t;
   }

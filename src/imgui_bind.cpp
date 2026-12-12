@@ -17,6 +17,8 @@
 
 #include "imgui_bind.h"
 
+#include "mem.h"
+
 #include "imgui.h"
 
 #include <sol/sol.hpp>
@@ -45,8 +47,8 @@ bool ui_ready()
 double obj_num(sol::object o, double def = 0.0)
 {
     if (o.is<double>())  return o.as<double>();
-    if (o.is<int>())     return static_cast<double>(o.as<int>());
-    if (o.is<int64_t>()) return static_cast<double>(o.as<int64_t>());
+    if (o.is<int>())     return to_num(o.as<int>());
+    if (o.is<int64_t>()) return to_num(o.as<int64_t>());
     return def;
 }
 
@@ -418,7 +420,7 @@ void register_all(sol::state& lua)
             label.as<string>().c_str(), &f, static_cast<float>(obj_num(vmin)),
             static_cast<float>(obj_num(vmax)), fmt,
             static_cast<ImGuiSliderFlags>(flags.value_or(0)));
-        return std::make_tuple(changed, static_cast<double>(f));
+        return std::make_tuple(changed, to_num(f));
     });
     ui.set_function("slider_int", [](sol::object label, sol::object v,
                                       sol::object vmin, sol::object vmax,
@@ -445,7 +447,7 @@ void register_all(sol::state& lua)
             label.as<string>().c_str(), &f, static_cast<float>(speed.value_or(1)),
             static_cast<float>(vmin.value_or(0)), static_cast<float>(vmax.value_or(0)),
             fmt, static_cast<ImGuiSliderFlags>(flags.value_or(0)));
-        return std::make_tuple(changed, static_cast<double>(f));
+        return std::make_tuple(changed, to_num(f));
     });
     ui.set_function("drag_int", [](sol::object label, sol::object v,
                                    sol::optional<double> speed,
@@ -474,7 +476,7 @@ void register_all(sol::state& lua)
             label.as<string>().c_str(), &f, static_cast<float>(step.value_or(0)),
             static_cast<float>(step_fast.value_or(0)), fmt,
             static_cast<ImGuiInputTextFlags>(flags.value_or(0)));
-        return std::make_tuple(changed, static_cast<double>(f));
+        return std::make_tuple(changed, to_num(f));
     });
     ui.set_function("input_int", [](sol::object label, sol::object v,
                                     sol::optional<int> step,
@@ -551,10 +553,10 @@ void register_all(sol::state& lua)
             label.as<string>().c_str(), col,
             static_cast<ImGuiColorEditFlags>(flags.value_or(0)));
         auto out = lua.create_table();
-        out["r"] = static_cast<double>(col[0]);
-        out["g"] = static_cast<double>(col[1]);
-        out["b"] = static_cast<double>(col[2]);
-        out["a"] = static_cast<double>(col[3]);
+        out["r"] = to_num(col[0]);
+        out["g"] = to_num(col[1]);
+        out["b"] = to_num(col[2]);
+        out["a"] = to_num(col[3]);
         out["changed"] = edited;
         return out;
     });
@@ -640,10 +642,10 @@ void register_all(sol::state& lua)
     });
 
     // -- scrolling ----------------------------------------------------------------
-    ui.set_function("get_scroll_x", [] { return ui_ready() ? static_cast<double>(ImGui::GetScrollX()) : 0.0; });
-    ui.set_function("get_scroll_y", [] { return ui_ready() ? static_cast<double>(ImGui::GetScrollY()) : 0.0; });
-    ui.set_function("get_scroll_max_x", [] { return ui_ready() ? static_cast<double>(ImGui::GetScrollMaxX()) : 0.0; });
-    ui.set_function("get_scroll_max_y", [] { return ui_ready() ? static_cast<double>(ImGui::GetScrollMaxY()) : 0.0; });
+    ui.set_function("get_scroll_x", [] { return ui_ready() ? to_num(ImGui::GetScrollX()) : 0.0; });
+    ui.set_function("get_scroll_y", [] { return ui_ready() ? to_num(ImGui::GetScrollY()) : 0.0; });
+    ui.set_function("get_scroll_max_x", [] { return ui_ready() ? to_num(ImGui::GetScrollMaxX()) : 0.0; });
+    ui.set_function("get_scroll_max_y", [] { return ui_ready() ? to_num(ImGui::GetScrollMaxY()) : 0.0; });
     ui.set_function("set_scroll_x", [](double v) { if (ui_ready()) ImGui::SetScrollX(static_cast<float>(v)); });
     ui.set_function("set_scroll_y", [](double v) { if (ui_ready()) ImGui::SetScrollY(static_cast<float>(v)); });
     ui.set_function("set_scroll_here_x", [](sol::optional<double> ratio) {
@@ -687,19 +689,19 @@ void register_all(sol::state& lua)
         return { p.x, p.y };
     });
     ui.set_function("get_text_line_height", [] {
-        return ui_ready() ? static_cast<double>(ImGui::GetTextLineHeight()) : 0.0;
+        return ui_ready() ? to_num(ImGui::GetTextLineHeight()) : 0.0;
     });
     ui.set_function("get_text_line_height_with_spacing", [] {
-        return ui_ready() ? static_cast<double>(ImGui::GetTextLineHeightWithSpacing()) : 0.0;
+        return ui_ready() ? to_num(ImGui::GetTextLineHeightWithSpacing()) : 0.0;
     });
     ui.set_function("get_frame_height", [] {
-        return ui_ready() ? static_cast<double>(ImGui::GetFrameHeight()) : 0.0;
+        return ui_ready() ? to_num(ImGui::GetFrameHeight()) : 0.0;
     });
     ui.set_function("get_frame_height_with_spacing", [] {
-        return ui_ready() ? static_cast<double>(ImGui::GetFrameHeightWithSpacing()) : 0.0;
+        return ui_ready() ? to_num(ImGui::GetFrameHeightWithSpacing()) : 0.0;
     });
     ui.set_function("get_font_size", [] {
-        return ui_ready() ? static_cast<double>(ImGui::GetFontSize()) : 0.0;
+        return ui_ready() ? to_num(ImGui::GetFontSize()) : 0.0;
     });
     ui.set_function("calc_text_size", [](sol::object text, sol::optional<bool> hide_hash,
                                          sol::optional<double> wrap) {
@@ -708,7 +710,7 @@ void register_all(sol::state& lua)
                                              hide_hash.value_or(true),
                                              static_cast<float>(wrap.value_or(-1)))
                        : ImVec2(0, 0);
-        return std::make_tuple(static_cast<double>(p.x), static_cast<double>(p.y));
+        return std::make_tuple(to_num(p.x), to_num(p.y));
     });
 
     // -- style ---------------------------------------------------------------------
@@ -843,7 +845,7 @@ void register_all(sol::state& lua)
     // -- io / clipboard ---------------------------------------------------------------------
     auto io = lua.create_table();
     io.set_function("delta_time", [] {
-        return ui_ready() ? static_cast<double>(ImGui::GetIO().DeltaTime) : 0.0;
+        return ui_ready() ? to_num(ImGui::GetIO().DeltaTime) : 0.0;
     });
     io.set_function("display_size", []() -> std::tuple<double, double> {
         ImVec2 p = ui_ready() ? ImGui::GetIO().DisplaySize : ImVec2(0, 0);

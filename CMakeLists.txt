@@ -40,7 +40,7 @@ add_compile_definitions("_CRT_SECURE_NO_DEPRECATE" "_CRT_SECURE_NO_WARNINGS" "_W
 
 option(WMTK_DOCS        "Build the documentation." OFF)
 
-set(CMAKE_CXX_STANDARD 26 CACHE INTERNAL "")
+set(CMAKE_CXX_STANDARD 23 CACHE INTERNAL "")
 set(CMAKE_CXX_STANDARD_REQUIRED ON CACHE INTERNAL "")
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
   add_compile_options("/clang:-fdebug-prefix-map=${PROJECT_SOURCE_DIR}=.")

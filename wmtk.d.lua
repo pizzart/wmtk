@@ -12,7 +12,7 @@ wmtk = {}
 ---@return number
 function wmtk.addr(arg1) end
 
----@return number
+---@return any
 function wmtk.d3d_device() end
 
 --- Debug dump of the player object chain + candidate position fields.
@@ -23,7 +23,7 @@ function wmtk.debug_player(slot) end
 ---@return boolean
 function wmtk.engine_ready() end
 
----@return number
+---@return any
 function wmtk.exe_base() end
 
 --- executes a tsc command
@@ -36,7 +36,7 @@ function wmtk.exec(arg1) end
 ---@return boolean
 function wmtk.exec_console(arg1) end
 
----@return number
+---@return any
 function wmtk.hwnd() end
 
 ---@return boolean
@@ -60,7 +60,7 @@ function wmtk.remove_all_dialogs() end
 --- Returns the object pointer or 0. Handles the engine's slow-resolve
 --- path, unlike a hand-rolled table walk.
 ---@param h any
----@return number
+---@return any
 function wmtk.resolve_handle(h) end
 
 --- Teleport through the game's own request path (does not rubber-band).
@@ -546,7 +546,7 @@ function wmtk.ui.button(label, w, h) end
 ---@param text any
 ---@param hide_hash boolean|nil
 ---@param wrap number|nil
----@return number
+---@return any
 ---@return number
 function wmtk.ui.calc_text_size(text, hide_hash, wrap) end
 
@@ -609,7 +609,7 @@ function wmtk.ui.combo(label, current, items, popup_h) end
 ---@param format any|nil
 ---@param flags number|nil
 ---@return boolean
----@return number
+---@return any
 function wmtk.ui.drag_float(label, v, speed, vmin, vmax, format, flags) end
 
 --- If v_min >= v_max we have no bound
@@ -763,7 +763,7 @@ function wmtk.ui.indent(w) end
 ---@param format any|nil
 ---@param flags number|nil
 ---@return boolean
----@return number
+---@return any
 function wmtk.ui.input_float(label, v, step, step_fast, format, flags) end
 
 ---@param label any
@@ -1099,7 +1099,7 @@ function wmtk.ui.set_scroll_y(v) end
 ---@param format any|nil
 ---@param flags number|nil
 ---@return boolean
----@return number
+---@return any
 function wmtk.ui.slider_float(label, v, vmin, vmax, format, flags) end
 
 ---@param label any

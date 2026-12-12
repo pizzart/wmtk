@@ -191,7 +191,7 @@ void wmtk_ensure_input_hook()
     g_orig_wndproc = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(we::g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&WndProc_hook)));
     if (g_orig_wndproc != nullptr)
-        SPDLOG_INFO("wmtk: WndProc subclassed on hwnd=0x{:X}", static_cast<unsigned>(reinterpret_cast<uintptr_t>(we::g_hwnd)));
+        SPDLOG_INFO("wmtk: WndProc subclassed on hwnd=0x{:X}", static_cast<unsigned>(addr_of(we::g_hwnd)));
     else
         SPDLOG_WARN("wmtk: SetWindowLongPtrW failed (err={})", GetLastError());
 }
@@ -213,9 +213,9 @@ HRESULT WINAPI CreateDevice_hook(IDirect3D9* self, UINT adapter, D3DDEVTYPE devt
         we::g_device_lost = false;
 
         SPDLOG_INFO("wmtk: D3D9 device created hwnd=0x{:X} (focus=0x{:X}) dev=0x{:X}",
-                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(effective_hwnd)),
-                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(hwnd)),
-                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(*out)));
+                    static_cast<unsigned>(addr_of(effective_hwnd)),
+                    static_cast<unsigned>(addr_of(hwnd)),
+                    static_cast<unsigned>(addr_of(*out)));
 
         // Swap the device vtable (every device object; same class -> same
         // original function pointers).
@@ -240,7 +240,7 @@ HRESULT WINAPI Present_hook(IDirect3DDevice9* self, CONST RECT* src, CONST RECT*
     if (!g_present_logged)
     {
         g_present_logged = true;
-        SPDLOG_INFO("wmtk: first Present (dev=0x{:X})", static_cast<unsigned>(reinterpret_cast<uintptr_t>(self)));
+        SPDLOG_INFO("wmtk: first Present (dev=0x{:X})", static_cast<unsigned>(addr_of(self)));
     }
     wmtk_frame();
     HRESULT hr = g_orig_present(self, src, dst, dst_wnd, dirty);
@@ -361,7 +361,7 @@ void init_thread()
     }
 
     SPDLOG_INFO("wmtk: hooks installed (tsc_state=0x{:08X})",
-                static_cast<unsigned>(reinterpret_cast<uintptr_t>(we::tsc_state())));
+                static_cast<unsigned>(addr_of(we::tsc_state())));
 }
 
 DWORD WINAPI init_thread_proc(LPVOID)
@@ -433,7 +433,7 @@ void install_tsc_command_hook() {
   //   8B C7    MOV EAX,EDI
   //   8D 50 01 LEA EDX,[EAX+1]        ; strlen-loop setup
   // Resume at 0x4765b9 (LEA ESP,[ESP] alignment nop).
-  const uintptr_t site = reinterpret_cast<uintptr_t>(we::at(0x4765b4));
+  const uintptr_t site = addr_of(we::at(0x4765b4));
 
   // Already patched (e.g. a previous install attempt succeeded).
   uint8_t b0 = 0;
@@ -469,7 +469,7 @@ void install_tsc_command_hook() {
   //   8B C7             mov eax,edi         ; replay relocated insns
   //   8D 50 01          lea edx,[eax+1]
   //   E9 <rel32>        jmp site+5
-  const uintptr_t observe = reinterpret_cast<uintptr_t>(&tsc_observe_cmd);
+  const uintptr_t observe = addr_of(&tsc_observe_cmd);
   string code;
   code += "\x55";                                            // push ebp
   code += "\x8B\xEC";                                        // mov ebp,esp

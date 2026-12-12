@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <type_traits>
 
 // Accept integer or number; Lua numbers are doubles, addresses < 2^53.
 inline uintptr_t as_addr(sol::object obj) {
@@ -25,6 +26,12 @@ inline uintptr_t as_addr(sol::object obj) {
   if (obj.is<int64_t>())
     return static_cast<uintptr_t>(obj.as<int64_t>());
   return 0;
+}
+
+// Pointer (object or function) to its integer address.
+template <typename T> uintptr_t addr_of(T p) {
+  static_assert(std::is_pointer_v<T>, "addr_of requires a pointer");
+  return reinterpret_cast<uintptr_t>(p);
 }
 
 template <typename T> bool mem_read(uintptr_t addr, T &out) {
@@ -49,6 +56,69 @@ template <typename T> bool mem_write(uintptr_t addr, T value) {
   return true;
 }
 
+// Generic readable/writable struct base (CRTP): derived structs gain
+// checked mem_read/mem_write member functions that transfer the whole
+// trivially-copyable object via the mem_read/mem_write templates above.
+// Usage:  Vector3 v;  v.mem_read(addr);  v.mem_write(addr);
+template <typename Derived> struct MemReadable {
+  bool mem_read(uintptr_t addr) {
+    static_assert(std::is_trivially_copyable_v<Derived>,
+                  "MemReadable requires a trivially copyable struct");
+    return ::mem_read<Derived>(addr, static_cast<Derived &>(*this));
+  }
+
+  bool mem_write(uintptr_t addr) const {
+    static_assert(std::is_trivially_copyable_v<Derived>,
+                  "MemReadable requires a trivially copyable struct");
+    return ::mem_write<Derived>(addr, static_cast<const Derived &>(*this));
+  }
+};
+
+// Minimal math types matching the engine's in-memory layouts. Vector3 is
+// generic over its scalar type: float for world-space positions, uint8_t
+// for byte vectors (e.g. color/anim channels stored as three bytes).
+template <typename T = float> struct Vector3 : MemReadable<Vector3<T>> {
+  static_assert(std::is_same_v<T, float> || std::is_same_v<T, std::uint8_t>,
+                "Vector3 scalar must be float or uint8_t");
+  T x, y, z;
+};
+
+using Vector3f = Vector3<float>;
+using Vector3b = Vector3<std::uint8_t>;
+
+struct Quaternion : MemReadable<Quaternion> {
+  float x, y, z, w;
+};
+
+// Engine transform: position + rotation as separate fields, stored
+// contiguously (pos3 immediately followed by quat4) — e.g. the pawn
+// spawn/checkpoint transform at pawn+0xfc (quat at +0x108).
+struct Transform : MemReadable<Transform> {
+  Vector3f pos;
+  Quaternion quat;
+};
+
+// Numeric conversion for Lua-facing returns: addresses, handles and counts
+// are all handed to Lua as doubles. Pointers convert via their integer
+// address; everything else via a plain numeric conversion.
+template <typename T> double to_num(T v) {
+  if constexpr (std::is_pointer_v<std::decay_t<T>>)
+    return static_cast<double>(addr_of(v));
+  else
+    return static_cast<double>(v);
+}
+
+// Byte-offset field access: byte_at<T>(base, off) is the field of type T at
+// base+off — replaces reinterpret_cast<T*>(static_cast<uint8_t*>(base)+off)
+// at raw-struct walk sites.
+template <typename T> T *byte_at(void *base, uintptr_t off) {
+  return reinterpret_cast<T *>(reinterpret_cast<uint8_t *>(base) + off);
+}
+template <typename T> const T *byte_at(const void *base, uintptr_t off) {
+  return reinterpret_cast<const T *>(reinterpret_cast<const uint8_t *>(base) +
+                                     off);
+}
+
 // True when [p, p+n) lies inside a single committed, readable region.
 inline bool region_ok(const void *p, size_t n) {
   MEMORY_BASIC_INFORMATION mbi{};
@@ -56,9 +126,9 @@ inline bool region_ok(const void *p, size_t n) {
     return false;
   if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
     return false;
-  const uintptr_t start = reinterpret_cast<uintptr_t>(p);
+  const uintptr_t start = addr_of(p);
   const uintptr_t end =
-      reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+      addr_of(mbi.BaseAddress) + mbi.RegionSize;
   return start + n <= end;
 }
 

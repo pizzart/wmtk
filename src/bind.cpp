@@ -114,7 +114,7 @@ void register_all(sol::state &lua) {
   wmtk.set_function("exe_base", []() {
     if (!we::resolve_exe_module() || we::g_exe_module == nullptr)
       return 0.0;
-    return static_cast<double>(reinterpret_cast<uintptr_t>(we::g_exe_module));
+    return to_num(we::g_exe_module);
   });
 
   // Engine handle -> object resolution via sub_586a70 (level() manager).
@@ -129,14 +129,14 @@ void register_all(sol::state &lua) {
     if (handle == 0)
       return 0.0;
     uint32_t obj = we::resolve_handle(lvl, &handle);
-    return static_cast<double>(obj);
+    return to_num(obj);
   });
 
   // -- named addresses ----------------------------------------------------
 
   wmtk.set_function("addr", [](const char *name) -> double {
     uintptr_t a = named_addr(name);
-    return a ? static_cast<double>(a) : 0.0;
+    return a ? to_num(a) : 0.0;
   });
   wmtk.set_function("ptr", [](const char *name) -> double {
     uintptr_t a = named_addr(name);
@@ -144,46 +144,43 @@ void register_all(sol::state &lua) {
       return 0.0;
     uintptr_t obj = 0;
     mem_read<uintptr_t>(a, obj);
-    return static_cast<double>(obj);
+    return to_num(obj);
   });
 
   // Convenience: current global object pointers as numbers.
   wmtk["g"] = lua.create_table_with(
       "tsc_state",
       []() {
-        return static_cast<double>(
-            reinterpret_cast<uintptr_t>(we::tsc_state()));
+        return to_num(we::tsc_state());
       },
       "game_data",
       []() {
-        return static_cast<double>(
-            reinterpret_cast<uintptr_t>(we::game_data()));
+        return to_num(we::game_data());
       },
       "level",
       []() {
-        return static_cast<double>(reinterpret_cast<uintptr_t>(we::level()));
+        return to_num(we::level());
       },
       "renderer",
       []() {
-        return static_cast<double>(reinterpret_cast<uintptr_t>(we::renderer()));
+        return to_num(we::renderer());
       },
       "split_mgr",
       []() {
-        return static_cast<double>(
-            reinterpret_cast<uintptr_t>(we::split_mgr()));
+        return to_num(we::split_mgr());
       },
       "fade_mgr",
       []() {
-        return static_cast<double>(reinterpret_cast<uintptr_t>(we::fade_mgr()));
+        return to_num(we::fade_mgr());
       });
 
   // -- render objects -----------------------------------------------------
 
   wmtk.set_function("hwnd", []() {
-    return static_cast<double>(reinterpret_cast<uintptr_t>(we::g_hwnd));
+    return to_num(we::g_hwnd);
   });
   wmtk.set_function("d3d_device", []() {
-    return static_cast<double>(reinterpret_cast<uintptr_t>(we::g_d3d_device));
+    return to_num(we::g_d3d_device);
   });
 
   // -- memory --------------------------------------------------------------
@@ -192,23 +189,23 @@ void register_all(sol::state &lua) {
 
   mem.set_function("read_u8", [](sol::object a) {
     uint8_t v = 0;
-    return mem_read(as_addr(a), v) ? static_cast<double>(v) : 0.0;
+    return mem_read(as_addr(a), v) ? to_num(v) : 0.0;
   });
   mem.set_function("read_u16", [](sol::object a) {
     uint16_t v = 0;
-    return mem_read(as_addr(a), v) ? static_cast<double>(v) : 0.0;
+    return mem_read(as_addr(a), v) ? to_num(v) : 0.0;
   });
   mem.set_function("read_u32", [](sol::object a) {
     uint32_t v = 0;
-    return mem_read(as_addr(a), v) ? static_cast<double>(v) : 0.0;
+    return mem_read(as_addr(a), v) ? to_num(v) : 0.0;
   });
   mem.set_function("read_i32", [](sol::object a) {
     int32_t v = 0;
-    return mem_read(as_addr(a), v) ? static_cast<double>(v) : 0.0;
+    return mem_read(as_addr(a), v) ? to_num(v) : 0.0;
   });
   mem.set_function("read_f32", [](sol::object a) {
     float v = 0;
-    return mem_read(as_addr(a), v) ? static_cast<double>(v) : 0.0;
+    return mem_read(as_addr(a), v) ? to_num(v) : 0.0;
   });
   mem.set_function("read_f64", [](sol::object a) {
     double v = 0;
@@ -216,7 +213,7 @@ void register_all(sol::state &lua) {
   });
   mem.set_function("read_ptr", [](sol::object a) {
     uintptr_t v = 0;
-    return mem_read(as_addr(a), v) ? static_cast<double>(v) : 0.0;
+    return mem_read(as_addr(a), v) ? to_num(v) : 0.0;
   });
   mem.set_function("read_str", [](sol::object a, sol::optional<int> maxlen) {
     uintptr_t addr = as_addr(a);
@@ -246,7 +243,7 @@ void register_all(sol::state &lua) {
         mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
       return string();
     uintptr_t region_end =
-        reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        addr_of(mbi.BaseAddress) + mbi.RegionSize;
     if (addr + static_cast<uintptr_t>(n) > region_end)
       n = static_cast<int>(region_end - addr);
     if (n <= 0)

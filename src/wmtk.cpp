@@ -50,6 +50,7 @@
 #include "addr.h"
 #include "backward.hpp"
 #include "bind.h"
+#include "mem.h"
 #include "hooks.h"
 
 using std::string;
@@ -165,7 +166,7 @@ LONG WINAPI wmtk_unhandled_filter(EXCEPTION_POINTERS *ep) {
       "eip=0x{:08X} eax=0x{:08X} ebx=0x{:08X} ecx=0x{:08X} edx=0x{:08X} "
       "esi=0x{:08X} edi=0x{:08X} ebp=0x{:08X} esp=0x{:08X}",
       er->ExceptionCode, where,
-      static_cast<unsigned>(reinterpret_cast<uintptr_t>(er->ExceptionAddress)),
+      static_cast<unsigned>(addr_of(er->ExceptionAddress)),
       c->Eip, c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
   SPDLOG_CRITICAL("wmtk: faulting stack:");
   CONTEXT ctx = *c;
