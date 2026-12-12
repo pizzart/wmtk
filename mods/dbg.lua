@@ -1,24 +1,25 @@
--- dbg.lua — WALL-E debug / inspection helpers.
+-- dbg.lua - WALL-E debug / inspection helpers
 --
 -- Moved out of coop.lua. Everything here is read-mostly introspection for
 -- console use (player chains, teleport state, memory scans, dumps); the
--- `poke_*` helpers write memory and are kept for experiments.
+-- `poke_*` helpers write memory and are kept for experiments
 --
--- Namespace: dbg.*   (e.g. dbg.tp_status(1), dbg.players())
--- wmtk.debug_player (C++) is the underlying primitive used throughout.
+-- Namespace: dbg.*   (e.g. dbg.tp_status(0), dbg.players())
+-- Player slots are 0-based everywhere (slot 0 = first player)
+-- wmtk.debug_player (C++) is the underlying primitive used throughout
 
 _META = {}
 
 dbg = dbg or {}
 
--- Dump the state of the engine teleport path (for troubleshooting).
+-- Dump the state of the engine teleport path (for troubleshooting)
 --   dat_8d07ac   ActiveTeleport gate (must be 1 while vfunc_13 runs)
 --   agent+0xd70  pending flag on the move agent (1 = request not yet consumed)
 --   agent+0xd74..0xd7c  requested x,y,z
 --   agent+0xd74 mirror (dat_8f4968) = engine's "current position"
 function dbg.tp_status(slot)
 	local base = wmtk.exe_base()
-	local d = wmtk.debug_player((tonumber(slot) or 1) - 1)
+	local d = wmtk.debug_player(tonumber(slot) or 0)
 	if not d.ok then
 		return "tp_status: chain resolution failed"
 	end
@@ -53,7 +54,7 @@ function dbg.tp_status(slot)
 end
 
 -- List every player slot the engine reports, with the resolved agent and its
--- current world position. Handy to verify per-slot addressing in multiplayer.
+-- current world position. Handy to verify per-slot addressing in multiplayer
 function dbg.players()
 	local n = wmtk.player_count()
 	local lines = { string.format("players=%d", n) }
@@ -62,7 +63,7 @@ function dbg.players()
 		if d.ok then
 			lines[#lines + 1] = string.format(
 				"[%d] world=%x mid=%x agent=%x node=%.2f %.2f %.2f",
-				i + 1,
+				i,
 				d.world or 0,
 				d.mid or 0,
 				d.agent or 0,
@@ -71,16 +72,16 @@ function dbg.players()
 				d.auth and d.auth[3] or 0
 			)
 		else
-			lines[#lines + 1] = string.format("[%d] <no player>", i + 1)
+			lines[#lines + 1] = string.format("[%d] <no player>", i)
 		end
 	end
 	return table.concat(lines, "\n")
 end
 
 -- Dump the player object chain + candidate position fields for a slot
--- (1-based player number, default 1). For finding the real transform offset.
+-- (0-based, default slot 0). For finding the real transform offset
 function dbg.debug_player(slot)
-	local d = wmtk.debug_player((tonumber(slot) or 1) - 1)
+	local d = wmtk.debug_player(tonumber(slot) or 0)
 	if not d.ok then
 		return "debug_player: chain resolution failed"
 	end
@@ -103,9 +104,9 @@ function dbg.debug_player(slot)
 	)
 end
 
--- Scan memory regions for a run of three floats near (x, y, z).
+-- Scan memory regions for a run of three floats near (x, y, z)
 --   dbg.scan_pos(x, y, z, {addr, ...}, size)
--- Returns a list of "addr+off: x y z" strings for manual inspection.
+-- Returns a list of "addr+off: x y z" strings for manual inspection
 function dbg.scan_pos(x, y, z, addrs, size)
 	local tol = 4.0
 	size = size or 0x8000
@@ -128,9 +129,9 @@ function dbg.scan_pos(x, y, z, addrs, size)
 end
 
 -- Pointer-chasing scan: BFS from each root object through plausible heap
--- pointers, scanning every visited region for a float3 near (x,y,z).
+-- pointers, scanning every visited region for a float3 near (x,y,z)
 --   dbg.scan_tree(x, y, z, {addr,...}, depth, size)
--- Capped at ~400 visited nodes; read_bytes failures are skipped.
+-- Capped at ~400 visited nodes; read_bytes failures are skipped
 function dbg.scan_tree(x, y, z, roots, depth, size)
 	depth = depth or 2
 	size = size or 0x4000
@@ -174,7 +175,7 @@ function dbg.scan_tree(x, y, z, roots, depth, size)
 	return out
 end
 
--- Persistent scan storage in the Lua registry (survives console env quirks).
+-- Persistent scan storage in the Lua registry (survives console env quirks)
 local function scan_slot(tag)
 	local r = debug.getregistry()
 	local k = "wmtk_scan_" .. tostring(tag)
@@ -184,7 +185,7 @@ local function scan_slot(tag)
 	return r[k]
 end
 
--- Step 1: full-process scan at (x,y,z); stores result under `tag`.
+-- Step 1: full-process scan at (x,y,z); stores result under `tag`
 --   dbg.scan_save("a", 263, 155, 279)
 function dbg.scan_save(tag, x, y, z, tol)
 	local s = scan_slot(tag)
@@ -194,7 +195,7 @@ function dbg.scan_save(tag, x, y, z, tol)
 end
 
 -- Step 2: after moving to (x,y,z), returns addresses from the saved scan
--- that now hold the new coords (f32 and f64 candidates).
+-- that now hold the new coords (f32 and f64 candidates)
 --   dbg.scan_verify("a", newx, newy, newz)
 function dbg.scan_verify(tag, x, y, z, tol)
 	tol = tol or 1.0
@@ -246,9 +247,9 @@ function dbg.hunt(tag, x, y, z, tol)
 	return table.concat(lines, "\n")
 end
 
--- Write (x,y,z) as f32 into every address from a saved scan tag.
+-- Write (x,y,z) as f32 into every address from a saved scan tag
 -- Experiment: if the player stays put afterwards, the authoritative
--- transform was among the candidates.
+-- transform was among the candidates
 --   dbg.poke_all("b", x, y, z)
 function dbg.poke_all(tag, x, y, z)
 	local s = scan_slot(tag)
@@ -261,7 +262,7 @@ function dbg.poke_all(tag, x, y, z)
 	return n
 end
 
--- Write (x,y,z) f32 to every known live position field on agent/p4a8/node.
+-- Write (x,y,z) f32 to every known live position field on agent/p4a8/node
 -- If the player stays after this, bisect the field list to find the
 -- authoritative one.   dbg.poke_fields(x, y, z)
 function dbg.poke_fields(x, y, z)
@@ -301,10 +302,10 @@ function dbg.poke_fields(x, y, z)
 end
 
 -- Write (x,y,z) f32 to every position record inside P_WALLE's resolved
--- components (InGamePlayer_G, IT_Dyn_WallE_G, IT_Dyn_Eve_G,
+-- components (InGamePlayer_G, IT_Dyn_WallE_G, IT_Dyn_Eve_G
 -- IT_DynCube_WallE_G). Scans each component for triples near the CURRENT
 -- pos first, then overwrites those offsets. If the player stays after
--- this, the authoritative transform lives in a component.
+-- this, the authoritative transform lives in a component
 --   dbg.poke_components(x, y, z)
 function dbg.poke_components(x, y, z)
 	local d = wmtk.debug_player(0)
@@ -357,7 +358,7 @@ function dbg.poke_components(x, y, z)
 	return table.concat(out, "\n")
 end
 
--- Dump floats across agent+0x140..0x1c0 and the position-cache triples.
+-- Dump floats across agent+0x140..0x1c0 and the position-cache triples
 --   dbg.agent_dump()
 function dbg.agent_dump()
 	local d = wmtk.debug_player(0)
@@ -383,8 +384,8 @@ function dbg.agent_dump()
 	return table.concat(out, "\n")
 end
 
--- Dump floats across the pawn object's +0xf0..0x130 region — sub_60a3c0
--- stores a position vec4 at +0x108 and a vec3 at +0xfc.
+-- Dump floats across the pawn object's +0xf0..0x130 region - Player_G::SetLastCheckPointPosAndRot
+-- stores a position vec4 at +0x108 and a vec3 at +0xfc
 function dbg.pawn_dump()
 	local d = wmtk.debug_player(0)
 	if not d.ok then
@@ -397,7 +398,7 @@ function dbg.pawn_dump()
 	return table.concat(out, "\n")
 end
 
--- Scan one object for float3s near the CURRENT auth position (exact coords,
+-- Scan one object for float3s near the CURRENT auth position (exact coords
 -- tight tol).   dbg.obj_find(size)  -> string of "obj+off: x y z" hits
 function dbg.obj_find(size)
 	size = size or 0x4000
@@ -469,7 +470,7 @@ function dbg.obj_find(size)
 end
 
 -- Deep scan: treat every plausible pointer in agent+0x400..0x800 as a
--- sub-object, scan 8KB of each for the current pos float3.
+-- sub-object, scan 8KB of each for the current pos float3
 --   dbg.deep_find()
 function dbg.deep_find()
 	local d = wmtk.debug_player(0)
@@ -521,7 +522,7 @@ end
 -- Generalized deep scan: chase every plausible pointer in
 -- base+start..base+start+len as a sub-object, scan 8KB of each (and one
 -- more level via ptrs in the first 0x400 of each hit object) for the
--- current pos float3.
+-- current pos float3
 --   dbg.deep_find2(base, start, len)
 function dbg.deep_find2(base, start, len)
 	local d = wmtk.debug_player(0)
@@ -589,7 +590,7 @@ function dbg.deep_find2(base, start, len)
 	return table.concat(out, "\n")
 end
 
--- Resolve a P_WALLE component handle and deep-scan it (2 levels).
+-- Resolve a P_WALLE component handle and deep-scan it (2 levels)
 --   dbg.deep_find_comp(0x144)
 function dbg.deep_find_comp(off)
 	local d = wmtk.debug_player(0)
@@ -604,7 +605,7 @@ function dbg.deep_find_comp(off)
 	return dbg.deep_find2(obj, 0, 0x1000)
 end
 
--- Print vtable pointers (first dword) of interesting objects for class ID.
+-- Print vtable pointers (first dword) of interesting objects for class ID
 function dbg.vtables()
 	local d = wmtk.debug_player(0)
 	if not d.ok then
@@ -624,7 +625,7 @@ function dbg.vtables()
 end
 
 -- Resolve P_WALLE's component handles (+0xf8/+0x144/+0x148/+0x14c) and
--- scan each component for the current position; prints vtables too.
+-- scan each component for the current position; prints vtables too
 function dbg.pwalle_components()
 	local d = wmtk.debug_player(0)
 	if not d.ok or not d.auth then
@@ -645,8 +646,8 @@ function dbg.pwalle_components()
 		return sign * (man + 8388608) * 2 ^ (exp - 150)
 	end
 	local out = {}
-	-- Only offsets verified as handle fields in P_WALLE::vfunc_9's decompile;
-	-- resolve_handle crashes on arbitrary dwords.
+	-- Only offsets verified as handle fields in P_WALLE::vfunc_9's decompile
+	-- resolve_handle crashes on arbitrary dwords
 	for _, off in ipairs({ 0xf8, 0x144, 0x148, 0x14c }) do
 		local h = wmtk.mem.read_u32(d.pawn + off)
 		if h ~= 0 then
@@ -669,7 +670,7 @@ function dbg.pwalle_components()
 	return table.concat(out, "\n")
 end
 
--- Dump first n vtable entries (function VAs) of an object/address.
+-- Dump first n vtable entries (function VAs) of an object/address
 --   dbg.vt_entries(addr_or_obj, n)
 function dbg.vt_entries(obj, n)
 	n = n or 12
@@ -687,9 +688,9 @@ function dbg.vt_entries(obj, n)
 end
 
 -- Snapshot agent+p4a8 float fields into the registry; diff_agent reports
--- which offsets changed (physics state candidates: pos, vel, timers).
+-- which offsets changed (physics state candidates: pos, vel, timers)
 --   dbg.snap_agent("s")   -- while standing still
---   ... move ...
+--   ... move
 --   dbg.diff_agent("s")   -- returns changed offsets with old->new
 function dbg.snap_agent(tag)
 	local d = wmtk.debug_player(0)
@@ -755,7 +756,7 @@ function dbg.diff_agent(tag, tol)
 	return table.concat(out, "\n")
 end
 
--- Hexdump + float interpretation around an address.
+-- Hexdump + float interpretation around an address
 --   dbg.hexdump(addr[, n])  -> string
 function dbg.hexdump(addr, n)
 	n = n or 64

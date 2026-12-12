@@ -47,7 +47,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 endif()
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_SOURCE_DIR}/cmake" CACHE INTERNAL "")
 
-add_subdirectory(dependencies)
+add_subdirectory(lib)
 
 # The output DLL is named dinput8.dll: it is a proxy that forwards
 # DirectInput8Create to the real System32 dinput8.dll, then installs the
@@ -70,13 +70,28 @@ target_link_libraries(wmtk PUBLIC imgui spdlog libluajit sol2 DXSDK d3d9 dinput8
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
 	add_custom_command(
-		OUTPUT ${CMAKE_SOURCE_DIR}/wmtk.d.lua
+		OUTPUT ${CMAKE_SOURCE_DIR}/wmtk.d.lua ${CMAKE_SOURCE_DIR}/src/lua_signatures.h
 		COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/gen_wmtk_d.py
 			-o ${CMAKE_SOURCE_DIR}/wmtk.d.lua
 		DEPENDS src/bind.cpp src/patch_asm.cpp src/imgui_bind.cpp tools/gen_wmtk_d.py
-		COMMENT "Generating wmtk.d.lua (LuaLS annotations)"
+			mods/coop.lua mods/dbg.lua mods/patches.lua
+		COMMENT "Generating wmtk.d.lua (LuaLS annotations) + lua_signatures.h"
 		VERBATIM)
-	add_custom_target(wmtk_lua_ls ALL DEPENDS ${CMAKE_SOURCE_DIR}/wmtk.d.lua)
+	add_custom_target(wmtk_lua_ls ALL DEPENDS ${CMAKE_SOURCE_DIR}/wmtk.d.lua ${CMAKE_SOURCE_DIR}/src/lua_signatures.h)
+	# lua_signatures.h is included by wmtk.cpp - generate it before compiling
+	add_dependencies(wmtk wmtk_lua_ls)
+
+	# Regenerate src/tsc_commands.h + the tsc_commands.md table from
+	# tsc_commands.csv (the source of truth) whenever the CSV or generator
+	# changes. The header is compiled into the DLL, so build it first.
+	add_custom_command(
+		OUTPUT ${CMAKE_SOURCE_DIR}/src/tsc_commands.h ${CMAKE_SOURCE_DIR}/tsc_commands.md
+		COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/gen_tsc_commands.py
+		DEPENDS tsc_commands.csv tools/gen_tsc_commands.py
+		COMMENT "Generating tsc_commands.h + tsc_commands.md table from tsc_commands.csv"
+		VERBATIM)
+	add_custom_target(wmtk_tsc_gen ALL DEPENDS ${CMAKE_SOURCE_DIR}/src/tsc_commands.h ${CMAKE_SOURCE_DIR}/tsc_commands.md)
+	add_dependencies(wmtk wmtk_tsc_gen)
 endif()
 
 if(WMTK_DOCS)

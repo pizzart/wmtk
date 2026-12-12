@@ -8,14 +8,15 @@
 --- wmtk toolkit Lua API.
 ---@class wmtk
 wmtk = {}
----@param arg1 string
+--- --- named addresses
+---@param name string
 ---@return number
-function wmtk.addr(arg1) end
+function wmtk.addr(name) end
 
 ---@return any
 function wmtk.d3d_device() end
 
---- Debug dump of the player object chain + candidate position fields.
+--- Debug dump of the player object chain + candidate position fields
 ---@param slot number
 ---@return any
 function wmtk.debug_player(slot) end
@@ -26,63 +27,73 @@ function wmtk.engine_ready() end
 ---@return any
 function wmtk.exe_base() end
 
---- executes a tsc command
----@param arg1 string
+--- executes a command through the appropriate interpreter: console-family
+--- commands (kTscConsoleCommands) via PushCommand, everything else via
+--- InterpCommand
+---@param cmd string
 ---@return boolean
-function wmtk.exec(arg1) end
+function wmtk.exec(cmd) end
 
---- executes a tsc command through the console
----@param arg1 string
+--- executes a command through the console interpreter (Console_Z::PushCommand)
+---@param cmd string
 ---@return boolean
-function wmtk.exec_console(arg1) end
+function wmtk.exec_console(cmd) end
 
+--- executes a gameplay tsc command (Console_Z::InterpCommand)
+---@param cmd string
+---@return boolean
+function wmtk.exec_tsc(cmd) end
+
+--- Live position of one player as x, y, z (nil when unavailable)
+--- slot: 0-based player index (default 0)
+---@param slot number|nil
+---@return number|nil
+---@return number|nil
+---@return number|nil
+function wmtk.get_position(slot) end
+
+--- --- render objects
 ---@return any
 function wmtk.hwnd() end
 
 ---@return boolean
 function wmtk.overlay_open() end
 
---- Number of active players in the current level (engine sub_6b2240).
---- NOTE: split_mgr+0x18>>14 is the *world* count, not the player count.
+--- Number of active players in the current level (engine
+--- ScriptManager_G::GetNbPlayer) NOTE: split_mgr+0x18>>14 is the *world*
+--- count, not the player count
 ---@return any
 function wmtk.player_count() end
 
----@param arg1 string
+---@param name string
 ---@return number
-function wmtk.ptr(arg1) end
+function wmtk.ptr(name) end
 
---- Destroy the in-game HUD dialog lists (the game's own "RemoveAllDialogs").
---- Called automatically before every wmtk.exec("PlayLevel...") command.
+--- destroy the HUD dialog lists ("RemoveAllDialogs")
 ---@return number
 function wmtk.remove_all_dialogs() end
 
---- Engine handle -> object resolution via sub_586a70 (level() manager).
---- Returns the object pointer or 0. Handles the engine's slow-resolve
---- path, unlike a hand-rolled table walk.
+--- Engine handle -> object resolution via HandleManager_Z::GetPtr (level()
+--- manager) Returns the object pointer or 0. Handles the engine's slow-resolve
+--- path, unlike a hand-rolled table walk
 ---@param h any
 ---@return any
 function wmtk.resolve_handle(h) end
 
---- Teleport through the game's own request path (does not rubber-band).
---- Enables the engine's ActiveTeleport branch (dat_8d07ac) and queues the
---- pending move on the move agent (agent+0xd70/0xd74/d78/d7c); the engine's
---- PlayerMove_G::vfunc_13 performs sub_5eb330 (hard SetTransform) next tick.
---- x, y, z   destination
---- slot      0-based player index, nil = every active player
---- set_spawn true = the destination also becomes the respawn point
---- (engine default behaviour), false/nil = keep the old spawn
---- Returns count queued, -1 on failure.
+--- Teleport via native engine function
+--- slot: 0-based player index, nil = all. set_spawn: dest becomes the
+--- respawn point (default false)
 ---@param x number
 ---@param y number
 ---@param z number
 ---@param slot number|nil
 ---@param set_spawn boolean|nil
----@return any
+---@return number
 function wmtk.teleport(x, y, z, slot, set_spawn) end
 
----@param arg1 string
+---@param msg string
 ---@return boolean
-function wmtk.test_log(arg1) end
+function wmtk.test_log(msg) end
 
 --- Current global object pointers (call to get the address).
 wmtk.g = {}
@@ -181,7 +192,7 @@ function wmtk.mem.read_u32(a) end
 function wmtk.mem.read_u8(a) end
 
 --- Scans all committed writable regions for a run of three values near
---- (x,y,z). kind: "f32" or "f64". Returns {addrs={...}, count=N, capped=bool}.
+--- (x,y,z). kind: "f32" or "f64". Returns {addrs={...}, count=N, capped=bool}
 ---@param x number
 ---@param y number
 ---@param z number
@@ -197,9 +208,9 @@ function wmtk.mem.scan_f32(x, y, z, tol) end
 function wmtk.mem.scan_f64(x, y, z, tol) end
 
 ---@param a any
----@param arg2 string
+---@param s string
 ---@return boolean
-function wmtk.mem.write_bytes(a, arg2) end
+function wmtk.mem.write_bytes(a, s) end
 
 ---@param a any
 ---@param v number
@@ -239,24 +250,24 @@ function wmtk.mem.write_u8(a, v) end
 --- Code patching helpers: jmp/jz/nop/u32 encode bytes, hex formats, code_cave finds space.
 wmtk.patch = {}
 --- add reg,imm (imm8 form when it fits, imm32 otherwise)
----@param arg1 string
+---@param reg string
 ---@param imm number
 ---@return string
-function wmtk.patch.add(arg1, imm) end
+function wmtk.patch.add(reg, imm) end
 
 --- cmp reg,imm32
----@param arg1 string
+---@param reg string
 ---@param imm number
 ---@return string
-function wmtk.patch.cmp(arg1, imm) end
+function wmtk.patch.cmp(reg, imm) end
 
 ---@param n number
 ---@return number
 function wmtk.patch.code_cave(n) end
 
----@param arg1 string
+---@param s string
 ---@return string
-function wmtk.patch.hex(arg1) end
+function wmtk.patch.hex(s) end
 
 --- jb rel32 to target (mirror of jz)
 ---@param site any
@@ -275,40 +286,40 @@ function wmtk.patch.jmp(site, target) end
 function wmtk.patch.jz(site, target) end
 
 --- lea dst,[base+disp]
----@param arg1 string
----@param arg2 string
+---@param dst string
+---@param base string
 ---@param disp number
 ---@return string
-function wmtk.patch.lea(arg1, arg2, disp) end
+function wmtk.patch.lea(dst, base, disp) end
 
 --- mov dst,[base+disp] (disp omitted = mov dst,src register-register)
----@param arg1 string
----@param arg2 string
+---@param dst string
+---@param src string
 ---@param disp number|nil
 ---@return string
-function wmtk.patch.mov(arg1, arg2, disp) end
+function wmtk.patch.mov(dst, src, disp) end
 
 --- mov reg,imm32
----@param arg1 string
+---@param dst string
 ---@param imm any
 ---@return string
-function wmtk.patch.mov_imm(arg1, imm) end
+function wmtk.patch.mov_imm(dst, imm) end
 
 --- mov dword [base+disp],imm32
----@param arg1 string
+---@param base string
 ---@param disp number
 ---@param imm any
 ---@return string
-function wmtk.patch.mov_mem(arg1, disp, imm) end
+function wmtk.patch.mov_mem(base, disp, imm) end
 
 ---@param n number
 ---@return string
 function wmtk.patch.nop(n) end
 
 --- push reg
----@param arg1 string
+---@param reg string
 ---@return string
-function wmtk.patch.push(arg1) end
+function wmtk.patch.push(reg) end
 
 --- ret [imm16]
 ---@param imm16 number|nil
@@ -316,23 +327,23 @@ function wmtk.patch.push(arg1) end
 function wmtk.patch.ret(imm16) end
 
 --- test dst,src (register-register)
----@param arg1 string
----@param arg2 string
+---@param dst string
+---@param src string
 ---@return string
-function wmtk.patch.test(arg1, arg2) end
+function wmtk.patch.test(dst, src) end
 
 ---@param n any
 ---@return string
 function wmtk.patch.u32(n) end
 
 wmtk.thread = {}
---- Blocking sleep used by wmtk.wait on the main thread.
+--- Blocking sleep used by wmtk.wait on the main thread
 ---@param sec number
 function wmtk.thread._sleep(sec) end
 
 --- wmtk.defer(fn|"code") -> coroutine. Resumed once per frame by
 --- wmtk_bind::tick_deferred; coroutine.yield(number) sleeps that many
---- seconds (see wmtk.wait). Non-blocking: work spreads across frames.
+--- seconds (see wmtk.wait). Non-blocking: work spreads across frames
 ---@param fn any
 ---@return any
 function wmtk.thread.defer(fn) end
@@ -362,8 +373,9 @@ function wmtk.ui._color_edit4(label, r, g, b, a, flags) end
 ---@param s any
 function wmtk.ui._label_text(label, s) end
 
+--- --- style
 --- ui.push_style_color is defined by the Lua wrapper below (accepts a color
---- table or r,g,b,a numbers); it calls this impl.
+--- table or r,g,b,a numbers); it calls this impl
 --- Parameters stacks (shared)
 --- modify a style color. always use this if you modify the style after NewFrame().
 ---@param idx any
@@ -377,6 +389,7 @@ function wmtk.ui._push_style_color(idx, r, g, b, a) end
 ---@param label any
 function wmtk.ui._separator_text(label) end
 
+--- --- text (Lua-wrapped for string.format)
 --- Widgets: Text
 --- raw text without formatting. Roughly equivalent to Text("%s", text) but: A) doesn't require null terminated string if 'text_end' is specified, B) it's faster, no memory copy is done, no buffer size limits, recommended for long chunks of text.
 ---@param s any
@@ -415,6 +428,7 @@ function wmtk.ui._unpack_color(a, b, c, d) end
 ---@return boolean
 function wmtk.ui.arrow_button(id, dir) end
 
+--- --- windows
 --- Windows
 --- - Begin() = push window to the stack and start appending to it. End() = pop window from the stack.
 --- - Passing 'bool* p_open != NULL' shows a window-closing widget in the upper-right corner of the window,
@@ -454,6 +468,7 @@ function wmtk.ui.begin(name, flags) end
 ---@return boolean
 function wmtk.ui.begin_child(id, w, h, border, flags) end
 
+--- --- menus / popups / tooltips
 --- create and append to a full screen menu-bar.
 ---@return boolean
 function wmtk.ui.begin_main_menu_bar() end
@@ -480,6 +495,7 @@ function wmtk.ui.begin_menu(label, enabled) end
 ---@return boolean
 function wmtk.ui.begin_popup(id, flags) end
 
+--- --- tab bar
 --- Tab Bars, Tabs
 --- - Note: Tabs are automatically created by the docking system (when in 'docking' branch). Use this to create tab bars/tabs yourself.
 --- create and append into a TabBar
@@ -494,6 +510,7 @@ function wmtk.ui.begin_tab_bar(id, flags) end
 ---@return boolean
 function wmtk.ui.begin_tab_item(label, flags) end
 
+--- --- tables (basic)
 --- Tables
 --- - Full-featured replacement for old Columns API.
 --- - See Demo->Tables for demo code. See top of imgui_tables.cpp for general commentary.
@@ -507,7 +524,6 @@ function wmtk.ui.begin_tab_item(label, flags) end
 --- - In most situations you can use TableNextRow() + TableSetColumnIndex(N) to start appending into a column.
 --- - If you are using tables as a sort of grid, where every column is holding the same type of contents,
 --- you may prefer using TableNextColumn() instead of TableNextRow() + TableSetColumnIndex().
---- TableNextColumn() will automatically wrap-around into the next row if needed.
 ---@param id any
 ---@param columns any
 ---@param outer_w number|nil
@@ -532,6 +548,7 @@ function wmtk.ui.bullet() end
 ---@param ... any
 function wmtk.ui.bullet_text(f, ...) end
 
+--- --- widgets
 --- Widgets: Main
 --- - Most widgets return true when the value has been changed or when pressed/selected
 --- - You may also use one of the many IsItemXXX functions (e.g. IsItemActive, IsItemHovered, etc.) to query widget state.
@@ -572,6 +589,7 @@ function wmtk.ui.collapsing_header(label, flags) end
 ---@return boolean
 function wmtk.ui.color_edit4(label, col, flags) end
 
+--- --- columns (legacy)
 --- Legacy Columns API (prefer using Tables!)
 --- - You can also use SameLine(pos_x) to mimic simplified columns.
 ---@param count number|nil
@@ -668,6 +686,7 @@ function wmtk.ui.get_columns_count() end
 ---@return number
 function wmtk.ui.get_content_region_avail() end
 
+--- --- cursor / metrics
 --- [window-local] cursor position in window-local coordinates. This is not your best friend.
 ---@return number
 ---@return number
@@ -723,6 +742,7 @@ function wmtk.ui.get_scroll_max_x() end
 ---@return number
 function wmtk.ui.get_scroll_max_y() end
 
+--- --- scrolling
 --- Windows Scrolling
 --- - Any change of Scroll will be applied at the beginning of next frame in the first call to Begin().
 --- - You may instead use SetNextWindowScroll() prior to calling Begin() to avoid this delay, as an alternative to using SetScrollX()/SetScrollY().
@@ -843,6 +863,7 @@ function wmtk.ui.is_item_visible() end
 ---@return boolean
 function wmtk.ui.is_key_down(key) end
 
+--- --- input state
 --- was key pressed (went from !Down to Down)? if repeat=true, uses io.KeyRepeatDelay / KeyRepeatRate
 ---@param key any
 ---@param repeat_ boolean|nil
@@ -1085,6 +1106,7 @@ function wmtk.ui.set_scroll_x(v) end
 ---@param v number
 function wmtk.ui.set_scroll_y(v) end
 
+--- --- value widgets
 --- Widgets: Regular Sliders
 --- - CTRL+Click on any slider to turn them into an input box. Manually input values aren't clamped by default and can go off-bounds. Use ImGuiSliderFlags_AlwaysClamp to always clamp.
 --- - Adjust format string to decorate the value with a prefix, a suffix, or adapt the editing and display precision e.g. "%.3f" -> 1.234; "%5.2f secs" -> 01.23 secs; "Biscuit: %.0f" -> Biscuit: 1; etc.

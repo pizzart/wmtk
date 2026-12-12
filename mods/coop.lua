@@ -1,18 +1,20 @@
--- coop.lua — WALL-E local split-screen co-op.
+-- coop.lua - WALL-E local split-screen co-op
 --
 -- Loaded from mods/ by the toolkit. Everything here runs on the thin wmtk.*
--- primitives exposed by the DLL:
---   wmtk.exec(cmd) / wmtk.exec_console(cmd)   run a TSC command
+-- primitives exposed by the DLL
+--   wmtk.exec(cmd)         run a command (routes to exec_tsc/exec_console)
+--   wmtk.exec_tsc(cmd)     gameplay TSC interpreter only (InterpCommand)
+--   wmtk.exec_console(cmd) console interpreter only (PushCommand)
 --   wmtk.world.get_current()          active level name (MENU in the menu)
 --   wmtk.mem.read_*/write_*                   raw memory access
 --   wmtk.g.*()                                current global object pointers
 --   wmtk.hooks.on_init/on_frame(dt)/on_imgui  lifecycle callbacks
 --
--- Engine crash patches live in mods/patches.lua (wmtk.patches).
+-- Engine crash patches live in mods/patches.lua (wmtk.patches)
 -- Toggle the overlay with ~ (tilde). The "wmtk Co-op" panel (drawn via
--- wmtk.ui in wmtk.hooks.on_imgui) calls coop.enable(n)/coop.disable().
+-- wmtk.ui in wmtk.hooks.on_imgui) calls coop.enable(n)/coop.disable()
 -- Co-op API lives in the global `coop` table: coop.enable/disable/status/
--- play_level_multi.
+-- play_level_multi
 
 _META = {
 	deps = { "patches" },
@@ -51,20 +53,20 @@ local exec = wmtk.exec
 -- per-level fix table
 --
 -- Story missions are not IsMultiPlayerMission(), so RTC/cutscene/checkpoint
--- logic assumes a single player. Fill these in per level as issues are found.
--- Each hook receives (world_name) and runs every frame while state=="active".
+-- logic assumes a single player. Fill these in per level as issues are found
+-- Each hook receives (world_name) and runs every frame while state=="active"
 -- ---------------------------------------------------------------------------
 
 local level_fixes = {
 	-- TU_EARTH = {
-	--     on_enter = function(world) ... end,
+	--     on_enter = function(world) ... end
 	--     on_mission_end = function(world) ... end,  -- RTC/mission-end assumes P1 only
-	-- },
+	-- }
 }
 
 local tick_world = nil
 local function per_level_tick()
-	-- current_world() can trigger a memory scan; don't call it every frame.
+	-- current_world() can trigger a memory scan; don't call it every frame
 	if S.frames % 120 ~= 0 then
 		if tick_world == nil then
 			return
@@ -85,28 +87,29 @@ end
 -- ---------------------------------------------------------------------------
 -- co-op state machine
 --
--- Command paths (verified against the binary):
---   SetSPLIT / PlayLevel / LAUNCHMission  -> game-side TSC commands, wmtk.exec
---     (sub_6ac8f0 registrations). SetSPLIT resolves the world itself and
---     emits "SwitchGameToMUlti <world> 2" through exec_tsc internally.
+-- Command paths (verified against the binary)
+--   SetSPLIT / PlayLevel / LAUNCHMission  -> game-side TSC commands
+--     (RegisterUserCommand registrations; wmtk.exec routes these to exec_tsc).
+--     SetSPLIT resolves the world itself and emits
+--     "SwitchGameToMUlti <world> 2" through the console interpreter internally
 --   SwitchGameToMUlti / SwitchGameToMono / AddGamePlayer / ActivateGamePlayer
---   / RemoveGamePlayer                     -> engine ConsoleInterp commands,
---     wmtk.exec_console (sub_4546b0). They read the ConsoleInterp parser
---     state at tsc_state+0x67c4 (argc) / +0x67c8.. (argv) / +0x6820 (numeric
---     args) — exec_script never fills that, so they MUST go through
---     exec_console or they silently no-op.
+--   / RemoveGamePlayer                     -> engine ConsoleInterp commands
+--     (wmtk.exec routes these to exec_console, Console_Z::PushCommand).
+--     They read the ConsoleInterp parser state at tsc_state+0x67c4 (argc) /
+--     +0x67c8.. (argv) / +0x6820 (numeric args) - exec_tsc (InterpCommand)
+--     alone silently no-ops for them
 --   Player ids are 1-based (fn_AddGamePlayer validates id in [1,4] and uses
---   it as the split_mgr viewport index): P1=1, P2=2.
+--   it as the split_mgr viewport index): P1=1, P2=2
 --
--- Flow (verified in-game):
+-- Flow (verified in-game)
 --   spawn:      exec_console AddGamePlayer/ActivateGamePlayer for slots
---               2..N — the same commands mission scripts issue through
---               sub_4546b0 (see sub_6b4a40). Spawns characters into the
+--               2..N - the same commands mission scripts issue through
+--               Console_Z::PushCommand (see ScriptManager_G::ChangePerso). Spawns characters into the
 --               LIVE level; no reload (PlayLevelMulti reload crashes when
---               the level is already loaded).
---   settle:     grace period for entities/cameras to come up.
---   splitting:  exec_console SwitchGameToMUlti <world> N — splits viewports
---               and binds cameras to the spawned players.
+--               the level is already loaded)
+--   settle:     grace period for entities/cameras to come up
+--   splitting:  exec_console SwitchGameToMUlti <world> N - splits viewports
+--               and binds cameras to the spawned players
 --   verify -> active
 -- ---------------------------------------------------------------------------
 
@@ -115,7 +118,7 @@ local STAGE_DELAY = 30 -- frames between staged commands
 
 -- Read argv[1] of the last ConsoleInterp command (the world-name arg of
 -- "SwitchGameToMUlti <world> N" emitted by SetSPLIT). Returns nil unless it
--- looks like a world name.
+-- looks like a world name
 local function world_from_tokens()
 	local ts = wmtk.g.tsc_state()
 	if ts == 0 then
@@ -183,10 +186,10 @@ function coop.disable()
 	log("wmtk: co-op disabled")
 end
 
--- Cold-boot path: restart the current level as a multi session.
--- PlayLevelMulti only works from the MENU world — issuing it while a
+-- Cold-boot path: restart the current level as a multi session
+-- PlayLevelMulti only works from the MENU world - issuing it while a
 -- level is live hangs the loader or hits a stale-state crash. So when
--- we're in-level, go BackToMenu first, then fire the command.
+-- we're in-level, go BackToMenu first, then fire the command
 -- Usage from the Lua console: coop.play_level_multi("TU_EARTH", "P_WALLE", "P_EVE")
 function coop.play_level_multi(world, ...)
 	if not world then
@@ -215,31 +218,39 @@ function coop.play_level_multi(world, ...)
 	end
 end
 
--- Teleport through the game's own teleport request (does not rubber-band).
+-- Teleport through the game's own teleport request (does not rubber-band)
 -- Enables dat_8d07ac ("ActiveTeleport"), queues agent+0xd70 = 1 and the
 -- destination at agent+0xd74/d78/d7c; the engine's PlayerMove_G::vfunc_13
--- applies it on the next move update via sub_5eb330 (hard SetTransform).
+-- applies it on the next move update via Creatures_G::DoTeleportTo (hard SetTransform)
 --   coop.teleport(x, y, z)                     -> all active players
---   coop.teleport(x, y, z, slot)               -> one player (1-based)
+--   coop.teleport(x, y, z, slot)               -> one player (0-based slot)
 --   coop.teleport(x, y, z, slot, true)         -> ... and set the
 --                                                  respawn point there
 -- set_spawn defaults to false: the pawn's spawn/checkpoint transform
 -- (pawn+0xfc/+0x108) is snapshotted by the C++ binding and restored once the
--- engine consumed the request, so respawning stays where it was.
--- Returns the number of players queued (-1 on failure).
+-- engine consumed the request, so respawning stays where it was
+-- Returns the number of players queued (-1 on failure)
 function coop.teleport(x, y, z, slot, set_spawn)
 	local s = slot and tonumber(slot) or nil
-	local done = wmtk.teleport(tonumber(x), tonumber(y), tonumber(z), s and (s - 1) or nil, set_spawn and true or false)
+	local done = wmtk.teleport(tonumber(x), tonumber(y), tonumber(z), s, set_spawn and true or false)
 	return done
 end
 
--- Per-player helper for the coop mod: teleport player number `slot` (1-based).
+-- Per-player helper for the coop mod: teleport player at `slot` (0-based)
 function coop.teleport_player(slot, x, y, z, set_spawn)
 	return coop.teleport(x, y, z, slot, set_spawn)
 end
 
--- Debug/inspection helpers (tp_status, players, debug_player, scans, dumps,
--- hexdump, poke_*) live in mods/dbg.lua as dbg.*.
+-- Live position of the player at `slot` (0-based, default slot 0)
+-- Returns x, y, z or nil when the slot has no live player
+--   local x, y, z = coop.get_position(1)   -- second player
+function coop.get_position(slot)
+	local s = slot and tonumber(slot) or 0
+	return wmtk.get_position(s)
+end
+
+-- Debug/inspection helpers (tp_status, players, debug_player, scans, dumps
+-- hexdump, poke_*) live in mods/dbg.lua as dbg.*
 
 function coop.status()
 	local w = current_world() or "?"
@@ -257,8 +268,8 @@ function wmtk.hooks.on_frame(_)
 		if S.frames < STAGE_DELAY then
 			return
 		end
-		-- Native per-player spawn, same sequence missions use (sub_6b4a40):
-		-- remove any stale slot, add with char, activate. All ConsoleInterp.
+		-- Native per-player spawn, same sequence missions use (ScriptManager_G::ChangePerso)
+		-- remove any stale slot, add with char, activate. All ConsoleInterp
 		for i = 2, S.players do
 			wmtk.exec_console(string.format("ReMoveGamePlayer %s %d", S.world, i))
 			wmtk.exec_console(string.format("AddGamePlayer %s %d %s", S.world, i, S.chars[i] or PERSONAS[i]))
@@ -279,15 +290,15 @@ function wmtk.hooks.on_frame(_)
 		end
 		local w = current_world() or S.world
 		S.world = w
-		-- Split viewports now that all player characters exist.
+		-- Split viewports now that all player characters exist
 		wmtk.exec_console(string.format("SwitchGameToMUlti %s %d", w, S.players))
 		log(string.format("wmtk: SwitchGameToMUlti %s %d sent", w, S.players))
 		S.state = "verify"
 		S.frames = 0
 	elseif S.state == "verify" then
 		-- TODO: poll split_mgr viewports / level player array to confirm
-		-- slots 2..N are live, then S.state = "active".
-		-- For now, assume success after a grace period.
+		-- slots 2..N are live, then S.state = "active"
+		-- For now, assume success after a grace period
 		if S.frames > VERIFY_FRAMES then
 			log(string.format("wmtk: %dP co-op active on %s", S.players, current_world() or "?"))
 			S.state = "active"
@@ -298,7 +309,7 @@ function wmtk.hooks.on_frame(_)
 end
 
 -- ---------------------------------------------------------------------------
--- ImGui panel — drawn through the wmtk.ui bindings every frame.
+-- ImGui panel - drawn through the wmtk.ui bindings every frame
 -- ---------------------------------------------------------------------------
 
 function wmtk.hooks.on_imgui()

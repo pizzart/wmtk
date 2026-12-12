@@ -1,13 +1,7 @@
-// wmtk — WALL-E modding toolkit.
-//
-// Forked from widberg/fmtk (FUEL Modding Toolkit). Keeps the ImGui DX9
-// overlay, spdlog logging, sol2/LuaJIT scripting and console. All FUEL-specific
-// globals, Discord RPC and the FUELDecompilation dependency are removed;
-// game access goes through addr.h + the thin primitives in bind.cpp, and ALL
-// multiplayer logic lives in mods/coop.lua.
-//
-// This DLL is loaded as dinput8.dll (proxy). hooks.cpp owns injection and the
-// DX9/WndProc hooks; it calls the wmtk_* entry points below.
+// wmtk - WALL-E modding toolkit (fork of fmtk): ImGui DX9 overlay
+// spdlog logging, sol2/LuaJIT scripting + console. This DLL loads as
+// dinput8.dll (proxy); hooks.cpp owns injection/DX9/WndProc hooks and calls
+// the wmtk_* entry points below
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -52,6 +46,8 @@
 #include "bind.h"
 #include "mem.h"
 #include "hooks.h"
+#include "lua_signatures.h"
+#include "tsc_commands.h"
 
 using std::string;
 
@@ -70,11 +66,8 @@ std::wstring g_module_dir;
 bool g_imgui_ready = false;
 bool g_scripts_loaded = false;
 
-// ---------------------------------------------------------------------------
-// Crash diagnostics: our own unhandled-exception filter (backward's handler
-// deadlocks under Wine). Logs fault address/registers and the REAL faulting
-// stack from the exception context, then terminates cleanly.
-// ---------------------------------------------------------------------------
+// --- Crash diagnostics
+// Own unhandled-exception filter (backward's deadlocks under Wine)
 
 BOOL CALLBACK wmtk_read_mem(HANDLE, DWORD64 addr, PVOID buf, DWORD size,
                             LPDWORD read) {
@@ -89,8 +82,8 @@ BOOL CALLBACK wmtk_read_mem(HANDLE, DWORD64 addr, PVOID buf, DWORD size,
   return TRUE;
 }
 
-// Stack-walk core used by the crash filter.
-// ctx may be nullptr to use the thread's current context.
+// Stack-walk core used by the crash filter
+// ctx may be nullptr to use the thread's current context
 void wmtk_dump_stack(HANDLE hThread, DWORD tid, CONTEXT *ctx, int max_frames) {
   CONTEXT local{};
   if (ctx == nullptr) {
@@ -140,10 +133,8 @@ void wmtk_dump_stack(HANDLE hThread, DWORD tid, CONTEXT *ctx, int max_frames) {
   }
 }
 
-// Our own unhandled-exception filter. backward::SignalHandling's handler
-// deadlocks under Wine/Wine-sync primitives, turning every crash into a hang.
-// This logs the fault address/registers and the REAL faulting stack (from the
-// exception context), then terminates cleanly.
+// Own unhandled-exception filter: logs fault + real stack from the exception
+// context, then terminates cleanly
 LONG WINAPI wmtk_unhandled_filter(EXCEPTION_POINTERS *ep) {
   auto *er = ep->ExceptionRecord;
   auto *c = ep->ContextRecord;
@@ -166,8 +157,8 @@ LONG WINAPI wmtk_unhandled_filter(EXCEPTION_POINTERS *ep) {
       "eip=0x{:08X} eax=0x{:08X} ebx=0x{:08X} ecx=0x{:08X} edx=0x{:08X} "
       "esi=0x{:08X} edi=0x{:08X} ebp=0x{:08X} esp=0x{:08X}",
       er->ExceptionCode, where,
-      static_cast<unsigned>(addr_of(er->ExceptionAddress)),
-      c->Eip, c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
+      static_cast<unsigned>(addr_of(er->ExceptionAddress)), c->Eip, c->Eax,
+      c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
   SPDLOG_CRITICAL("wmtk: faulting stack:");
   CONTEXT ctx = *c;
   wmtk_dump_stack(GetCurrentThread(), GetCurrentThreadId(), &ctx, 48);
@@ -178,14 +169,12 @@ LONG WINAPI wmtk_unhandled_filter(EXCEPTION_POINTERS *ep) {
 
 } // namespace
 
-// Called by hooks.cpp with our DLL's directory (mods/ lives there).
+// Called by hooks.cpp with our DLL's directory (mods/ lives there)
 void wmtk_set_module_path(const wchar_t *dir) {
   g_module_dir = dir ? dir : L"";
 }
 
-// ---------------------------------------------------------------------------
-// Logging / Lua state (was fmtk_extension_point_before_win_main)
-// ---------------------------------------------------------------------------
+// --- Logging / Lua state (was fmtk_extension_point_before_win_main)
 
 // Can't make this a global because of static initialization fiasco
 backward::SignalHandling &theSignalHandling() {
@@ -266,7 +255,7 @@ void wmtk_init_logging_and_lua() {
 
   theSignalHandling();
   // Replace backward's handler (it deadlocks under Wine) with ours, which
-  // logs the fault context + stack then terminates cleanly.
+  // logs the fault context + stack then terminates cleanly
   SetUnhandledExceptionFilter(wmtk_unhandled_filter);
 
   sol::state &lua = theLua();
@@ -288,15 +277,13 @@ void wmtk_init_logging_and_lua() {
                  lua_log_info, "warn", lua_log_warn, "error", lua_log_error,
                  "critical", lua_log_critical, "log", lua_log_any));
 
-  // Thin primitives (exec/mem/addr/...) — see bind.cpp.
+  // Thin primitives (exec/mem/addr/...) - see bind.cpp
   wmtk_bind::register_all(lua);
 
   lua["print"] = lua["wmtk"]["log"]["info"];
 }
 
-// ---------------------------------------------------------------------------
-// Script loading (mods/*.lua)
-// ---------------------------------------------------------------------------
+// --- Script loading (mods/*.lua)
 
 string wide_to_utf8(const wchar_t *w) {
   if (w == nullptr)
@@ -340,17 +327,10 @@ bool run_lua_file(const string &path) {
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// Mod dependency pre-pass.
-//
-// Each mod may declare, at load time, a global `_META` table (absent = empty):
-//   _META = { deps = { "othermod" } }   -- "othermod" is a file stem, no .lua
-// To read it we run the chunk once in a sandboxed environment (falling back
-// to the real globals for reads, so ordinary top-level code works), then load
-// for real in dependency order. Mods should therefore keep load-time code
-// idempotent: it runs twice (sandbox, then real). Unfulfilled dependencies
-// and cycles only warn — the mod still loads.
-// ---------------------------------------------------------------------------
+// --- Mod dependencies
+// Each chunk is pre-run in a sandbox env to read its global _META.deps
+// (absent = none), then all load in topo order - load-time code runs twice
+// (keep idempotent). Missing dep/cycle: warn, load anyway
 
 string mod_stem_of(const string &filename) {
   // strip a trailing ".lua" (any case) if present
@@ -365,9 +345,8 @@ string mod_stem_of(const string &filename) {
 }
 
 // Run `path` in a sandbox env (__index = real globals) purely to read the
-// global _META.deps list. Returns dep names (normalized, deduped).
-std::vector<string> read_mod_deps(const string &path,
-                                       const string &name) {
+// global _META.deps list. Returns dep names (normalized, deduped)
+std::vector<string> read_mod_deps(const string &path, const string &name) {
   std::vector<string> deps;
   lua_State *L = theLua().lua_state();
 
@@ -379,15 +358,15 @@ std::vector<string> read_mod_deps(const string &path,
     lua_pop(L, 1);
     return deps;
   }
-  // stack: chunk. Build env = { __index = globals } and set it as chunk env.
+  // stack: chunk. Build env = { __index = globals } and set it as chunk env
   lua_newtable(L); // env
   lua_newtable(L); // metatable
   lua_pushvalue(L, LUA_GLOBALSINDEX);
   lua_setfield(L, -2, "__index");
-  lua_setmetatable(L, -2);   // env's metatable (pops metatable)
-  lua_pushvalue(L, -1);      // copy of env
-  lua_setfenv(L, -3);        // chunk env = env (pops the copy), stack: chunk, env
-  lua_insert(L, -2);         // chunk back on top for pcall, stack: env, chunk
+  lua_setmetatable(L, -2); // env's metatable (pops metatable)
+  lua_pushvalue(L, -1);    // copy of env
+  lua_setfenv(L, -3);      // chunk env = env (pops the copy), stack: chunk, env
+  lua_insert(L, -2);       // chunk back on top for pcall, stack: env, chunk
   if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
     const char *err = lua_tostring(L, -1);
     SPDLOG_WARN("wmtk: mod '{}' _META pre-pass error ({}); "
@@ -432,8 +411,8 @@ std::vector<string> read_mod_deps(const string &path,
 }
 
 struct mod_node {
-  string name; // file stem
-  string path; // full utf8 path
+  string name;           // file stem
+  string path;           // full utf8 path
   std::vector<int> deps; // indices into the nodes vector (resolved deps only)
 };
 
@@ -452,7 +431,7 @@ void load_mods_directory(const std::wstring &mods_dir_w) {
   do {
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
       continue;
-    // Only Lua mods: the directory may contain docs or .gitkeep.
+    // Only Lua mods: the directory may contain docs or .gitkeep
     std::wstring name = fd.cFileName;
     if (name.size() < 5)
       continue;
@@ -467,7 +446,7 @@ void load_mods_directory(const std::wstring &mods_dir_w) {
 
   std::sort(files.begin(), files.end());
 
-  // Build the mod list (alphabetical base order) and resolve _META deps.
+  // Build the mod list (alphabetical base order) and resolve _META deps
   std::vector<mod_node> nodes;
   std::unordered_map<string, int> by_name;
   for (const auto &f : files) {
@@ -490,9 +469,10 @@ void load_mods_directory(const std::wstring &mods_dir_w) {
   }
 
   // Topological sort (deps first). A dependency cycle warns and the
-  // back-edge is ignored so every mod still loads.
+  // back-edge is ignored so every mod still loads
   std::vector<int> order;
-  auto state = std::vector<int>(nodes.size(), 0); // 0 unvisited, 1 on stack, 2 done
+  auto state =
+      std::vector<int>(nodes.size(), 0); // 0 unvisited, 1 on stack, 2 done
   std::vector<int> stack;
   std::function<void(int)> visit = [&](int i) {
     state[i] = 1;
@@ -528,7 +508,7 @@ void load_mods_directory(const std::wstring &mods_dir_w) {
         names += ", ";
       names += nodes[i].name;
     }
-    SPDLOG_INFO("wmtk: mod load order: {}", names);
+    SPDLOG_DEBUG("wmtk: mod load order: {}", names);
   }
   for (int i : order) {
     SPDLOG_DEBUG("wmtk: loading mod {}", nodes[i].path);
@@ -547,14 +527,14 @@ void ensure_scripts_loaded() {
 
   sol::state &lua = theLua();
 
-  // Pass command-line args to a Lua global (scripts may inspect it).
+  // Pass command-line args to a Lua global (scripts may inspect it)
   auto args = command_line_args();
   auto argt = lua.create_table();
   for (size_t i = 0; i < args.size(); ++i)
     argt[i + 1] = args[i];
   lua["arg"] = argt;
 
-  // Load every mod from <dll_dir>\mods (fallback: .\mods).
+  // Load every mod from <dll_dir>\mods (fallback: .\mods)
   std::wstring mods_dir;
   if (!g_module_dir.empty())
     mods_dir = join_path(g_module_dir, L"mods");
@@ -569,7 +549,7 @@ void ensure_scripts_loaded() {
 
   g_scripts_loaded = true;
 
-  // Fire wmtk.hooks.on_init() if the script defined it.
+  // Fire wmtk.hooks.on_init() if the script defined it
   sol::object fn = lua["wmtk"]["hooks"]["on_init"];
   if (!fn.is<sol::function>())
     fn = lua["wmtk"]["on_init"];
@@ -585,9 +565,7 @@ void ensure_scripts_loaded() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// DX9 device-state tracking (kept from fmtk)
-// ---------------------------------------------------------------------------
+// --- DX9 device-state tracking (kept from fmtk)
 
 enum class WMTKDX9DeviceState {
   Unknown,
@@ -609,7 +587,7 @@ static void update_imgui_cursor_policy() {
 
   ImGuiIO &io = ImGui::GetIO();
   // Let the game own the OS cursor and draw an ImGui cursor only when overlay
-  // is open.
+  // is open
   io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
   io.MouseDrawCursor = show_overlay;
 }
@@ -698,9 +676,7 @@ static void update_dx9_imgui_device_state() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// ImGui init / frame (called from hooks.cpp)
-// ---------------------------------------------------------------------------
+// --- ImGui init / frame (called from hooks.cpp)
 
 void wmtk_imgui_init() {
   IMGUI_CHECKVERSION();
@@ -723,234 +699,7 @@ void wmtk_imgui_init() {
   SPDLOG_INFO("wmtk: ImGui initialized");
 }
 
-// ---------------------------------------------------------------------------
-// Console + overlay UI
-// ---------------------------------------------------------------------------
-
-// TSC command names registered with the game's script dispatcher
-// (sub_6ac8f0 game-side + sub_139db2c engine-side, both via sub_4763b0).
-static const char *const kTscCommands[] = {"ACtivateGamePlayer",
-                                           "ActivateCHEAT",
-                                           "ActiveTeleport",
-                                           "AddArtefact",
-                                           "AddCHAPter",
-                                           "AddChampionShip",
-                                           "AddCharacter",
-                                           "AddChapterArtefactToFind",
-                                           "AddChapterImprovableMission",
-                                           "AddChapterMissionAdvancement",
-                                           "AddChapterMissionOpen",
-                                           "AddChapterMissionWon",
-                                           "AddChapterMovieIntro",
-                                           "AddCharInPlayer",
-                                           "AddComboChampionship",
-                                           "AddExtraCHAMPIONSHIP",
-                                           "AddExtraCHEAT",
-                                           "AddExtraMulti",
-                                           "AddExtraMovieClip",
-                                           "AddExtraMovieStill",
-                                           "AddExtraSolo",
-                                           "AddGamePlayer",
-                                           "AddGameMovie",
-                                           "AddInGameTextInfos",
-                                           "AddIngameDiaLoG",
-                                           "AddLangDefine",
-                                           "AddLevel",
-                                           "AddLevelDemoMenu",
-                                           "AddLevelMenu",
-                                           "AddLevelMPEG",
-                                           "AddLevelRTC",
-                                           "AddLevelMenuRTC",
-                                           "AddMUSIC",
-                                           "AddMISSION",
-                                           "AddMpegMenu",
-                                           "AddMISSIONPlayer",
-                                           "AddMultiGame",
-                                           "AddRTC",
-                                           "AddTextInfos",
-                                           "ALLOCGlobalMission",
-                                           "AskFailureMenu",
-                                           "AskMenuSave",
-                                           "AskMenuType",
-                                           "BackToMenu",
-                                           "Be10000PtsRicher",
-                                           "Be5000PtsRicher",
-                                           "Be50000PtsRicher",
-                                           "BeRich",
-                                           "BlindageFadeAfterRTC",
-                                           "BlocFader",
-                                           "BuyAll",
-                                           "CAMDebug",
-                                           "CameraINFO",
-                                           "CameraMouseControl",
-                                           "CHANGEChapter",
-                                           "ChangeCurrentPerso",
-                                           "ChangeStartBase",
-                                           "CheckAutoStart",
-                                           "CheckUnlock",
-                                           "CheatNoRtc",
-                                           "CLONEClassDone",
-                                           "CompleteObjectif",
-                                           "ContinueAfterMission",
-                                           "ConvertToQuat",
-                                           "DebugItemMgr",
-                                           "DebugMC",
-                                           "DebugMenuBox",
-                                           "DebugNmyMgr",
-                                           "DebugWeaponCamera",
-                                           "DebugWhiteFade",
-                                           "DisableABILITIESForChapter",
-                                           "DisableDebugTools",
-                                           "DisableMusic",
-                                           "DPlayRtc",
-                                           "DumpMemoryFile",
-                                           "EnableDebugTools",
-                                           "EnableNightmareDifficulty",
-                                           "EndMENURessourceParsing",
-                                           "EndOfMission",
-                                           "EndSTRIP",
-                                           "ForceUnLock",
-                                           "GotoDummyName",
-                                           "GotoDummyTeleport",
-                                           "HideInGameGUI",
-                                           "I@SwitchGameToMUlti",
-                                           "InfoMissions",
-                                           "InitGameMgr",
-                                           "InitLanguageMC",
-                                           "InputDefAdd",
-                                           "KillFade",
-                                           "KillHelicopter",
-                                           "KillPlayer",
-                                           "KillRTC",
-                                           "LAUNCHMission",
-                                           "LEVELLoaded",
-                                           "Load",
-                                           "LoadINPUT",
-                                           "LoadMissionData",
-                                           "LoadRTC",
-                                           "MENUDEBug",
-                                           "MENUDialog",
-                                           "MENUEndDialog",
-                                           "MENUEndWindow",
-                                           "MENUParseTSC",
-                                           "MENUPlatform",
-                                           "MENUPropertyBackgroundImage",
-                                           "MENUPropertyBITMAP",
-                                           "MENUPropertyBitmapColorAndStyle",
-                                           "MENUPropertyBitmapDim",
-                                           "MENUPropertyBitmapStyle",
-                                           "MENUPropertyCOLOR",
-                                           "MENUPropertyChecked",
-                                           "MENUPropertyConstantYSize",
-                                           "MENUPropertyDisplayedItemCount",
-                                           "MENUPropertyForceDisplayScrollBar",
-                                           "MENUPropertyFrameAlignment",
-                                           "MENUPropertyGoToCriticalColor",
-                                           "MENUPropertyHorizontalScroll",
-                                           "MENUPropertyHorizontalScrollTime",
-                                           "MENUPropertyIgnoreScreenRatio",
-                                           "MENUPropertyImage",
-                                           "MENUPropertyListItem",
-                                           "MENUPropertyLowerCaseForced",
-                                           "MENUPropertyMAXValue",
-                                           "MENUPropertyMINValue",
-                                           "MENUPropertyMoviePath",
-                                           "MENUPropertyOverPossibleWithMouse",
-                                           "MENUPropertyOverPossibleWithPAD",
-                                           "MENUPropertySHADOW",
-                                           "MENUPropertySrollable",
-                                           "MENUPropertyStateVisibility",
-                                           "MENUPropertySTEPValue",
-                                           "MENUPropertySmallFont",
-                                           "MENUPropertyText",
-                                           "MENUPropertyTextAlign",
-                                           "MENUPropertyTextScale",
-                                           "MENUPropertyTextSTYLE",
-                                           "MENUPropertyUpperCaseForced",
-                                           "MENUPropertyUFlipped",
-                                           "MENUPropertyVFlipped",
-                                           "MENUPropertyVerticalAligned",
-                                           "MENUPropertyVisible",
-                                           "MENUPropertyWaitingStyle",
-                                           "MENUPropertyWindowed",
-                                           "MENUSTyleTextStruct",
-                                           "MENUStyleBITMAP",
-                                           "MENUStyleBitMapColor",
-                                           "MENUStyleBox",
-                                           "MENUStyleTextScroll",
-                                           "MENUUpdate",
-                                           "MENUWindow",
-                                           "MissionExtrasInfo",
-                                           "MissionManagerEnemyAttackPlayer",
-                                           "MuteSounds",
-                                           "NoBackOmniInRtc",
-                                           "NoFadeAndStrip",
-                                           "PackUnPackSaveBuffer",
-                                           "PauseConsole",
-                                           "PersoSPEED",
-                                           "PlayLevel",
-                                           "PlayLevelMulti",
-                                           "PLAYChapter",
-                                           "PlayLevelMUSIC",
-                                           "PlayerPP",
-                                           "REMOVEOldLevel",
-                                           "REsetGame",
-                                           "RESETTextAdd",
-                                           "RemapTextAdd",
-                                           "ReMoveGamePlayer",
-                                           "RemoveAllDialogs",
-                                           "SAVEGame",
-                                           "SayStartingDiaLoG",
-                                           "SEEStartedMission",
-                                           "SEERunningMission",
-                                           "SeeEnemies",
-                                           "SeeRTC",
-                                           "SetAIDifficulty",
-                                           "SetAutoCompletion",
-                                           "SetBOrderMargin",
-                                           "SetBlackScreen",
-                                           "SetChapterAsBonus",
-                                           "SetDefaultMissionValues",
-                                           "SetDefaultRatio",
-                                           "SetGame",
-                                           "SetGameLogicAgent",
-                                           "SetGameTSCFolder",
-                                           "SetInitLASERForChapter",
-                                           "SetInitLIFEForChapter",
-                                           "SetLanguageAuto",
-                                           "SetLightLevel",
-                                           "SetLoadingDraw",
-                                           "SetRtcFatherDummy",
-                                           "SetSPLIT",
-                                           "Show3DArrow",
-                                           "SoundINFO",
-                                           "StackPlayRtc",
-                                           "STARTMission",
-                                           "StartDrawLoadingBitmap",
-                                           "StartFadeFromBlack",
-                                           "StartFadeToBlack",
-                                           "StartMENUDefinition",
-                                           "StartSTRIP",
-                                           "StopPreventMusic",
-                                           "SwitchCameraUser",
-                                           "SWitchEnemies",
-                                           "SwitchGameToMUlti",
-                                           "TeleportToMission",
-                                           "TestBackUp",
-                                           "TestFreeCollect",
-                                           "UnFragmentGame",
-                                           "UnlockAll",
-                                           "UnlockAllAbilities",
-                                           "UnlockAllChapters",
-                                           "UnlockNeed",
-                                           "UnlockPlayMission",
-                                           "UnlockRTC",
-                                           "UnlockShop",
-                                           "UnlockTT",
-                                           "UnMuteSounds",
-                                           "UpdateINPUTS",
-                                           "VOID",
-                                           "WinCurrentMission"};
+// --- Console + overlay UI
 
 static bool prefix_match_ci(const char *s, const string &prefix) {
   size_t i = 0;
@@ -966,20 +715,174 @@ static bool prefix_match_ci(const char *s, const string &prefix) {
   return i == prefix.size();
 }
 
+// Capital letters of a command name ("PL" for PlayLevel): an all-caps
+// typed token matches a command when it is a prefix of its capitals
+static string tsc_initials(const char *name) {
+  string s;
+  for (; *name != '\0'; ++name)
+    if (*name >= 'A' && *name <= 'Z')
+      s.push_back(*name);
+  return s;
+}
+
+static bool tsc_initials_match(const char *name, const string &word) {
+  if (word.empty())
+    return false;
+  for (char ch : word)
+    if (ch < 'A' || ch > 'Z')
+      return false;
+  return tsc_initials(name).starts_with(word);
+}
+
+static bool tsc_name_eq_ci(const char *name, const string &word) {
+  return strlen(name) == word.size() && prefix_match_ci(name, word);
+}
+
+// Canonical spelling of a typed command token when it resolves
+// unambiguously: exact, fully-spelled case-insensitive, or unique
+// all-caps initials match. Empty when unknown or ambiguous
+static string canonical_tsc_command(const string &word) {
+  string found;
+  for (const char *c : wmtk_tsc::kTscCommands) {
+    if (strcmp(c, word.c_str()) == 0)
+      return c;
+    if (tsc_name_eq_ci(c, word)) {
+      if (!found.empty())
+        return string();
+      found = c;
+    }
+  }
+  if (!found.empty())
+    return found;
+  for (const char *c : wmtk_tsc::kTscCommands) {
+    if (tsc_initials_match(c, word)) {
+      if (!found.empty())
+        return string();
+      found = c;
+    }
+  }
+  return found;
+}
+
+// Argument usage for the command named by the first token of a TSC input
+// line (empty when the command is unknown or has no documented usage).
+// Fully-spelled names match case-insensitively; all-caps tokens fall back
+// to the first command whose capitals they prefix (PL -> PlayLevel).
+// CSV placeholders are stored md-escaped (\\<...\\>); unescape for display
+static string tsc_usage_for(const char *buf) {
+  while (*buf == ' ' || *buf == '\t')
+    ++buf;
+  if (buf[0] == 'I' && buf[1] == '@')
+    buf += 2;
+  string tok;
+  while (*buf != '\0' && *buf != ' ' && *buf != '\t')
+    tok.push_back(*buf++);
+  if (tok.empty())
+    return string();
+  const wmtk_tsc::TscCommandUsage *hit = nullptr;
+  for (const auto &u : wmtk_tsc::kTscCommandUsages)
+    if (tsc_name_eq_ci(u.name, tok)) {
+      hit = &u;
+      break;
+    }
+  if (hit == nullptr && tok.size() >= 2)
+    for (const auto &u : wmtk_tsc::kTscCommandUsages)
+      if (tsc_initials(u.name) == tok) {
+        hit = &u;
+        break;
+      }
+  if (hit == nullptr && tok.size() >= 2)
+    for (const auto &u : wmtk_tsc::kTscCommandUsages)
+      if (tsc_initials_match(u.name, tok)) {
+        hit = &u;
+        break;
+      }
+  if (hit == nullptr)
+    return string();
+  string out;
+  for (size_t i = 0; hit->usage[i] != '\0'; ++i) {
+    if (hit->usage[i] == '\\' &&
+        (hit->usage[i + 1] == '<' || hit->usage[i + 1] == '>'))
+      continue;
+    out.push_back(hit->usage[i]);
+  }
+  return out;
+}
+
+// Signature (with argument types) for the function being typed in the
+// Lua input, considering only the text before the cursor (len bytes): the
+// callee of the innermost unclosed '(' (string literals skipped), else
+// the trailing dotted name. A ')' after the cursor (e.g. tab-completed
+// "()") does not hide it. Empty when nothing matches
+static string lua_signature_for(const char *buf, size_t len) {
+  const string s(buf, len);
+  std::vector<size_t> stack;
+  bool in_str = false;
+  char quote = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const char c = s[i];
+    if (in_str) {
+      if (c == '\\')
+        ++i;
+      else if (c == quote)
+        in_str = false;
+      continue;
+    }
+    if (c == '"' || c == '\'') {
+      in_str = true;
+      quote = c;
+    } else if (c == '(') {
+      stack.push_back(i);
+    } else if (c == ')' && !stack.empty()) {
+      stack.pop_back();
+    }
+  }
+  size_t callee_end;
+  if (!stack.empty()) {
+    callee_end = stack.back();
+  } else {
+    callee_end = s.size();
+    while (callee_end > 0 &&
+           (s[callee_end - 1] == ' ' || s[callee_end - 1] == '\t'))
+      --callee_end;
+    if (callee_end == 0 || s[callee_end - 1] == ')')
+      return string();
+  }
+  while (callee_end > 0 &&
+         (s[callee_end - 1] == ' ' || s[callee_end - 1] == '\t'))
+    --callee_end;
+  size_t begin = callee_end;
+  while (begin > 0) {
+    const char c = s[begin - 1];
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') || c == '_' || c == '.')
+      --begin;
+    else
+      break;
+  }
+  if (begin == callee_end || s[callee_end - 1] == '.')
+    return string();
+  const string path = s.substr(begin, callee_end - begin);
+  for (const auto &sg : wmtk_sig::kLuaSignatures)
+    if (path == sg.name)
+      return sg.signature;
+  return string();
+}
+
 // Gates per-command TSC logging in lua_frame_tick (Options -> "Log TSC
-// Commands"). File scope so the frame tick can see it.
+// Commands"). File scope so the frame tick can see it
 bool g_log_tsc_commands = false;
 
 struct Console {
   char TSCInputBuf[2048];
   char LuaInputBuf[2048];
   ImVector<char *> History;
-  int HistoryPos; // -1: new line, 0..History.Size-1 browsing history.
+  int HistoryPos; // -1: new line, 0..History.Size-1 browsing history
   ImGuiTextFilter Filter;
   bool AutoScroll;
   bool ScrollToBottom;
   int LogLevel = spdlog::level::info; // spdlog::level::level_enum value
-  int CompletionKind; // 0 none, 1 TSC, 2 Lua
+  int CompletionKind;                 // 0 none, 1 TSC, 2 Lua
   std::vector<string> CandidateStore;
   bool CompletionPopupOpen = false;
   int CompletionTarget = 0; // 1 TSC, 2 Lua
@@ -1019,7 +922,7 @@ struct Console {
     *str_end = 0;
   }
 
-  // Collect Lua global/table member names matching `word` (dotted path).
+  // Collect Lua global/table member names matching `word` (dotted path)
   void CollectLuaCandidates(const string &word) {
     CandidateStore.clear();
     string base;
@@ -1058,7 +961,7 @@ struct Console {
     }
   }
 
-  // Resolve a dotted Lua name against the globals (invalid object on miss).
+  // Resolve a dotted Lua name against the globals (invalid object on miss)
   sol::object LuaResolveName(const string &name) {
     sol::object scope = theLua().globals();
     size_t pos = 0;
@@ -1076,7 +979,7 @@ struct Console {
     }
   }
 
-  // Completion suffix decides: table -> ".", function -> "()", else " ".
+  // Completion suffix decides: table -> ".", function -> "()", else " "
   bool LuaNameIsTable(const string &name) {
     auto o = LuaResolveName(name);
     return o.valid() && o.is<sol::table>();
@@ -1095,7 +998,7 @@ struct Console {
     CompletionCursorPos = -1;
     if (CompletionTarget == 2 && LuaNameIsFunction(cand)) {
       // Function: append "()" and park the cursor between the parens
-      // (applied in Draw() via the InputText reload-selection machinery).
+      // (applied in Draw() via the InputText reload-selection machinery)
       sep = "()";
       CompletionCursorPos =
           static_cast<int>(CompletionPrefix.size() + cand.size()) + 1;
@@ -1117,16 +1020,44 @@ struct Console {
   }
 
   string GatherCompletionCandidates(const char *buf_begin,
-                                         const char *word_start,
-                                         const char *word_end) {
+                                    const char *word_start,
+                                    const char *word_end) {
     CandidateStore.clear();
     auto word = string(word_start, word_end);
     if (CompletionKind == 1) {
-      // TSC: only complete the first word (command name)
-      if (word_start == buf_begin)
-        for (const char *c : kTscCommands)
-          if (prefix_match_ci(c, word))
-            CandidateStore.push_back(c);
+      // TSC: only complete the first word (command name). Matching tiers:
+      // exact, fully-spelled case-insensitive, all-caps initials exact
+      // (PL -> PlayLevel), case-sensitive prefix, all-caps initials
+      // prefix, case-insensitive prefix
+      if (word_start == buf_begin) {
+        struct Tiered {
+          int tier;
+          const char *name;
+        };
+        std::vector<Tiered> tiered;
+        for (const char *c : wmtk_tsc::kTscCommands) {
+          int tier = -1;
+          if (strcmp(c, word.c_str()) == 0)
+            tier = 0;
+          else if (tsc_name_eq_ci(c, word))
+            tier = 1;
+          else if (word.size() >= 2 && tsc_initials(c) == word)
+            tier = 2;
+          else if (strncmp(c, word.c_str(), word.size()) == 0)
+            tier = 3;
+          else if (word.size() >= 2 && tsc_initials_match(c, word))
+            tier = 4;
+          else if (prefix_match_ci(c, word))
+            tier = 5;
+          if (tier >= 0)
+            tiered.push_back({tier, c});
+        }
+        std::stable_sort(
+            tiered.begin(), tiered.end(),
+            [](const Tiered &a, const Tiered &b) { return a.tier < b.tier; });
+        for (const auto &t : tiered)
+          CandidateStore.push_back(t.name);
+      }
     } else if (CompletionKind == 2) {
       try {
         CollectLuaCandidates(word);
@@ -1136,7 +1067,12 @@ struct Console {
     return word;
   }
 
-  void RefreshCompletionPopup(ImGuiInputTextCallbackData *data) {
+  // Rebuilds the completion popup for the word at the cursor. Called on
+  // every edit (auto-show while typing; no preselection unless asked, so
+  // Enter still executes the line as typed). An empty word closes the
+  // popup - on an empty line it only appears via the Tab callback
+  void RefreshCompletionPopup(ImGuiInputTextCallbackData *data,
+                              bool preselect) {
     const char *word_end = data->Buf + data->CursorPos;
     const char *word_start = word_end;
     while (word_start > data->Buf) {
@@ -1145,7 +1081,7 @@ struct Console {
         break;
       word_start--;
     }
-    if (word_start == word_end && word_start > data->Buf) {
+    if (word_start == word_end) {
       CompletionPopupOpen = false;
       CompletionClicked = -1;
       CompletionActiveIdx = -1;
@@ -1171,7 +1107,7 @@ struct Console {
         static_cast<size_t>(data->BufTextLen - (word_end - data->Buf)));
     CompletionTarget = CompletionKind;
     CompletionClicked = -1;
-    CompletionActiveIdx = 0;
+    CompletionActiveIdx = preselect ? 0 : -1;
     CompletionSelectionChanged = false;
     CompletionPopupOpen = true;
     CompletionHasPos = false;
@@ -1195,15 +1131,13 @@ struct Console {
     if (ImGui::BeginPopup("Options")) {
       ImGui::Checkbox("Auto-scroll", &AutoScroll);
       ImGui::Checkbox("Log TSC Commands", &g_log_tsc_commands);
-      static const char *kLogLevelNames[] = {"trace",   "debug", "info",
-                                             "warn",    "err",   "critical",
-                                             "off"};
+      static const char *kLogLevelNames[] = {
+          "trace", "debug", "info", "warn", "err", "critical", "off"};
       ImGui::Text("Log level");
       ImGui::PushItemWidth(180.0f);
       if (ImGui::SliderInt("##LogLevel", &LogLevel, 0, 6)) {
         if (auto logger = spdlog::get("wmtk_logger"))
-          logger->set_level(
-              static_cast<spdlog::level::level_enum>(LogLevel));
+          logger->set_level(static_cast<spdlog::level::level_enum>(LogLevel));
       }
       ImGui::PopItemWidth();
       ImGui::SameLine();
@@ -1211,7 +1145,6 @@ struct Console {
       ImGui::EndPopup();
     }
 
-    // Options, Filter
     ImGui::SetNextItemShortcut(ImGuiMod_Ctrl | ImGuiKey_O,
                                ImGuiInputFlags_Tooltip);
 
@@ -1289,7 +1222,7 @@ struct Console {
         ImGui::LogFinish();
 
       // Keep up at the bottom of the scroll region if we were already at the
-      // bottom at the beginning of the frame.
+      // bottom at the beginning of the frame
       if (ScrollToBottom ||
           (AutoScroll && ImGui::GetScrollY() >= ImGui::GetScrollMaxY()))
         ImGui::SetScrollHereY(1.0f);
@@ -1300,7 +1233,6 @@ struct Console {
     ImGui::EndChild();
     ImGui::Separator();
 
-    // Command-line
     bool reclaim_focus = false;
     ImGuiInputTextFlags input_text_flags =
         ImGuiInputTextFlags_EnterReturnsTrue |
@@ -1339,7 +1271,18 @@ struct Console {
       CompletionRefocus = false;
     }
 
-    // Auto-focus on window apparition
+    // Argument tooltip for the command currently in the TSC input,
+    // anchored below the input line (not at the cursor)
+    const string tsc_usage = tsc_usage_for(TSCInputBuf);
+    if (!tsc_usage.empty() && !(CompletionPopupOpen && CompletionTarget == 1) &&
+        (ImGui::IsItemHovered() || ImGui::IsItemActive())) {
+      ImGui::SetNextWindowPos(
+          ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + 2));
+      ImGui::BeginTooltip();
+      ImGui::TextUnformatted(tsc_usage.c_str());
+      ImGui::EndTooltip();
+    }
+
     ImGui::SetItemDefaultFocus();
     if (reclaim_focus)
       ImGui::SetKeyboardFocusHere(-1); // Auto focus previous widget
@@ -1373,13 +1316,12 @@ struct Console {
             SPDLOG_ERROR(err.what());
           } else {
             // Print each non-nil return value (function calls /
-            // expressions); statements simply yield nothing.
+            // expressions); statements simply yield nothing
             for (auto obj : result) {
               if (obj.get_type() == sol::type::nil)
                 continue;
               sol::object ts = lua["tostring"](obj);
-              SPDLOG_INFO("{}",
-                          ts.is<string>() ? ts.as<string>() : "?");
+              SPDLOG_INFO("{}", ts.is<string>() ? ts.as<string>() : "?");
             }
           }
         }
@@ -1389,10 +1331,10 @@ struct Console {
     LuaInputID = ImGui::GetItemID();
     if (CompletionCursorPos >= 0) {
       // A function completion was applied to the buffer directly: place the
-      // cursor between its parentheses on the next InputText reload.
+      // cursor between its parentheses on the next InputText reload
       if (ImGuiInputTextState *st = ImGui::GetInputTextState(LuaInputID)) {
-        const int pos = (std::min)(
-            CompletionCursorPos, static_cast<int>(strlen(LuaInputBuf)));
+        const int pos = (std::min)(CompletionCursorPos,
+                                   static_cast<int>(strlen(LuaInputBuf)));
         st->WantReloadUserBuf = true;
         st->ReloadSelectionStart = st->ReloadSelectionEnd = pos;
       }
@@ -1406,6 +1348,22 @@ struct Console {
     if (CompletionRefocus && CompletionTarget == 2) {
       ImGui::SetKeyboardFocusHere(-1);
       CompletionRefocus = false;
+    }
+
+    // Signature tooltip for the function being typed in the Lua input,
+    // anchored below the input line (not at the cursor)
+    size_t lua_cursor = strlen(LuaInputBuf);
+    if (ImGuiInputTextState *st = ImGui::GetInputTextState(LuaInputID))
+      lua_cursor = static_cast<size_t>((
+          std::min)(st->GetCursorPos(), static_cast<int>(strlen(LuaInputBuf))));
+    const string lua_sig = lua_signature_for(LuaInputBuf, lua_cursor);
+    if (!lua_sig.empty() && !(CompletionPopupOpen && CompletionTarget == 2) &&
+        (ImGui::IsItemHovered() || ImGui::IsItemActive())) {
+      ImGui::SetNextWindowPos(
+          ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + 2));
+      ImGui::BeginTooltip();
+      ImGui::TextUnformatted(lua_sig.c_str());
+      ImGui::EndTooltip();
     }
 
     ImGui::End();
@@ -1457,7 +1415,7 @@ struct Console {
 
   void AddToHistory(const char *command_line) {
     // Insert into history. First find match and delete it so it can be pushed
-    // to the back.
+    // to the back
     HistoryPos = -1;
     for (int i = History.Size - 1; i >= 0; i--)
       if (_stricmp(History[i], command_line) == 0) {
@@ -1473,18 +1431,37 @@ struct Console {
     CompletionClicked = -1;
     CompletionHasPos = false;
     CompletionRefocus = false;
-    SPDLOG_INFO("# {}\n", command_line);
 
-    AddToHistory(command_line);
+    // Canonicalize a fully-spelled (case-insensitive) or unique
+    // initials-style command token before sending (engine dispatch
+    // itself is case-sensitive); ambiguous/unknown lines pass through
+    string line = command_line;
+    {
+      const char *p = line.c_str();
+      while (*p == ' ' || *p == '\t')
+        ++p;
+      const bool at_prefix = (p[0] == 'I' && p[1] == '@');
+      const char *tok_begin = p + (at_prefix ? 2 : 0);
+      const char *tok_end = tok_begin;
+      while (*tok_end != '\0' && *tok_end != ' ' && *tok_end != '\t')
+        ++tok_end;
+      const string canon = canonical_tsc_command(
+          string(tok_begin, static_cast<size_t>(tok_end - tok_begin)));
+      if (!canon.empty() && canon != string(tok_begin, tok_end - tok_begin))
+        line = line.substr(0, static_cast<size_t>(tok_begin - line.c_str())) +
+               canon + tok_end;
+    }
 
-    wmtk_bind::exec_command(command_line);
+    SPDLOG_INFO("# {}\n", line);
+
+    AddToHistory(line.c_str());
+
+    wmtk_bind::exec_command(line.c_str());
 
     // On command input, we scroll to bottom even if AutoScroll==false
     ScrollToBottom = true;
   }
 
-  // In C++11 you'd be better off using lambdas for this sort of forwarding
-  // callbacks
   static int TextEditCallbackStub(ImGuiInputTextCallbackData *data) {
     Console *console = (Console *)data->UserData;
     return console->TextEditCallback(data);
@@ -1493,11 +1470,11 @@ struct Console {
   int TextEditCallback(ImGuiInputTextCallbackData *data) {
     switch (data->EventFlag) {
     case ImGuiInputTextFlags_CallbackEdit:
-      if (CompletionPopupOpen && CompletionTarget == CompletionKind)
-        RefreshCompletionPopup(data);
+      // Show/update the completion list on any edit (no preselection:
+      // Enter executes as typed unless the user navigated or pressed Tab)
+      RefreshCompletionPopup(data, false);
       break;
     case ImGuiInputTextFlags_CallbackCompletion: {
-      // Example of TEXT COMPLETION
       const char *word_end = data->Buf + data->CursorPos;
       const char *word_start = word_end;
       while (word_start > data->Buf) {
@@ -1517,9 +1494,10 @@ struct Console {
         const bool is_fn = CompletionKind == 2 && LuaNameIsFunction(cand);
         const bool is_table =
             !is_fn && CompletionKind == 2 && LuaNameIsTable(cand);
-        data->InsertChars(data->CursorPos, is_fn ? "()" : (is_table ? "." : " "));
+        data->InsertChars(data->CursorPos,
+                          is_fn ? "()" : (is_table ? "." : " "));
         if (is_fn) {
-          // Cursor sits after ')': step back between the parens.
+          // Cursor sits after ')': step back between the parens
           data->CursorPos -= 1;
           data->SelectionStart = data->SelectionEnd = data->CursorPos;
         }
@@ -1535,7 +1513,8 @@ struct Console {
       CompletionPopupOpen = false;
       CompletionHasPos = false;
       CompletionRefocus = false;
-      auto word_str = GatherCompletionCandidates(data->Buf, word_start, word_end);
+      auto word_str =
+          GatherCompletionCandidates(data->Buf, word_start, word_end);
 
       ImVector<const char *> candidates;
       for (const auto &s : CandidateStore)
@@ -1549,9 +1528,8 @@ struct Console {
                           (int)(word_end - word_start));
         data->InsertChars(data->CursorPos, candidates[0]);
         // Lua: functions get "()" (cursor between parens), tables get "." so
-        // completion can descend, everything else gets " ".
-        bool is_fn =
-            CompletionKind == 2 && LuaNameIsFunction(candidates[0]);
+        // completion can descend, everything else gets " "
+        bool is_fn = CompletionKind == 2 && LuaNameIsFunction(candidates[0]);
         bool is_table =
             !is_fn && CompletionKind == 2 && LuaNameIsTable(candidates[0]);
         data->InsertChars(data->CursorPos,
@@ -1611,7 +1589,6 @@ struct Console {
         }
         break;
       }
-      // Example of HISTORY
       const int prev_history_pos = HistoryPos;
       if (data->EventKey == ImGuiKey_UpArrow) {
         if (HistoryPos == -1)
@@ -1636,7 +1613,7 @@ struct Console {
 };
 
 // Call a Lua hook on the wmtk.hooks table if it exists. Falls back to the
-// top-level wmtk.* name for mods written before the hooks table existed.
+// top-level wmtk.* name for mods written before the hooks table existed
 template <typename... Args> void call_lua(const char *name, Args &&...args) {
   sol::state &lua = theLua();
   sol::object fn = lua["wmtk"]["hooks"][name];
@@ -1652,11 +1629,8 @@ template <typename... Args> void call_lua(const char *name, Args &&...args) {
   }
 }
 
-// Poll the mouse each frame so ImGui keeps working while the engine's modal
-// TrackPopupMenu debug menu (right-click) captures the mouse — during tracking
-// our hwnd receives no WM_MOUSE* messages, starving the WndProc-fed backend.
-// Keyboard input is left to the WndProc path (the menu owns key nav while
-// open).
+// Poll the mouse directly: while the engine's modal menu owns the mouse
+// our hwnd gets no WM_MOUSE* messages to feed ImGui
 static void poll_imgui_mouse() {
   if (we::g_hwnd == nullptr || GetForegroundWindow() != we::g_hwnd)
     return;
@@ -1691,7 +1665,7 @@ void wmtk_imgui_frame() {
   }
 
   // Lua UI hook: mods draw ImGui widgets here (wmtk.ui bindings). Runs
-  // every rendered frame so mods can do always-on HUDs too.
+  // every rendered frame so mods can do always-on HUDs too
   if (g_scripts_loaded)
     call_lua("on_imgui");
 
@@ -1701,15 +1675,13 @@ void wmtk_imgui_frame() {
   ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
 }
 
-// ---------------------------------------------------------------------------
-// Entry points called from hooks.cpp
-// ---------------------------------------------------------------------------
+// --- Entry points called from hooks.cpp
 
 namespace wmtk_bind {
 bool wmtk_overlay_visible() { return show_overlay; }
 } // namespace wmtk_bind
 
-// Per-frame Lua tick: hooks.on_frame(dt) then any due wmtk.defer coroutines.
+// Per-frame Lua tick: hooks.on_frame(dt) then any due wmtk.defer coroutines
 void lua_frame_tick(double dt) {
   if (!g_scripts_loaded)
     return;
@@ -1717,10 +1689,8 @@ void lua_frame_tick(double dt) {
   wmtk_bind::tick_deferred(theLua());
   wmtk_bind::tick_teleport();
 
-  // Drain TSC command lines observed by the sub_476580 hook. Cap per frame
-  // so a command burst can't stall the frame; the rest drain on subsequent
-  // frames. Each command is logged to the console when "Log TSC Commands"
-  // is enabled and also delivered to wmtk.hooks.on_command(cmd) for mods.
+  // Drain observed TSC commands (capped per frame) into the log + on_command
+  // hook
   string cmd;
   for (int i = 0; i < 256 && wmtk_hooks::pop_tsc_command(cmd); ++i) {
     if (g_log_tsc_commands)
@@ -1729,13 +1699,13 @@ void lua_frame_tick(double dt) {
   }
 }
 
-// Called every IDirect3DDevice9::Present, before the real Present.
+// Called every IDirect3DDevice9::Present, before the real Present
 void wmtk_frame() {
   wmtk_init_logging_and_lua();
 
   // Engine-init poll: once globals are live, load wmtk.lua + mods and fire
   // wmtk.hooks.on_init(). Runs even before ImGui is up so Lua logic isn't gated
-  // on the overlay.
+  // on the overlay
   ensure_scripts_loaded();
 
   if (!g_imgui_ready) {
@@ -1751,12 +1721,12 @@ void wmtk_frame() {
   if (g_dx9_state.last_state != WMTKDX9DeviceState::Ready ||
       !g_dx9_state.imgui_device_objects_valid) {
     // Still give Lua a chance to run its frame logic even if the overlay
-    // can't draw this frame.
+    // can't draw this frame
     lua_frame_tick(0.0);
     return;
   }
 
-  // Per-frame Lua tick.
+  // Per-frame Lua tick
   static auto last = std::chrono::steady_clock::now();
   auto now = std::chrono::steady_clock::now();
   double dt = std::chrono::duration<double>(now - last).count();
@@ -1766,7 +1736,7 @@ void wmtk_frame() {
   wmtk_imgui_frame();
 }
 
-// Called before/after IDirect3DDevice9::Reset.
+// Called before/after IDirect3DDevice9::Reset
 void wmtk_reset_pre() {
   if (g_imgui_ready && g_dx9_state.imgui_device_objects_valid)
     ImGui_ImplDX9_InvalidateDeviceObjects();
@@ -1778,7 +1748,7 @@ void wmtk_reset_post() {
         ImGui_ImplDX9_CreateDeviceObjects();
 }
 
-// Called from our WndProc subclass. Returns true when the message was consumed.
+// Called from our WndProc subclass. Returns true when the message was consumed
 bool wmtk_handle_wndproc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
   if (!g_imgui_ready)
     return false;
@@ -1811,7 +1781,7 @@ bool wmtk_handle_wndproc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
   return false;
 }
 
-// Best-effort shutdown on DLL_PROCESS_DETACH.
+// Best-effort shutdown on DLL_PROCESS_DETACH
 void wmtk_shutdown() {
   if (g_imgui_ready) {
     update_dx9_imgui_device_state();

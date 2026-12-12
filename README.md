@@ -19,7 +19,7 @@ wmtk/           C++ sources (wmtk.cpp UI core, hooks.cpp injection,
                 bind.cpp Lua primitives, addr.h versioned addresses)
 mods/           Lua mods loaded at startup: coop.lua (co-op logic),
                 patches.lua (engine crash fixes), plus any user mods
-dependencies/   imgui, LuaJIT, sol2, spdlog, d3d9_headers
+lib/            imgui, LuaJIT, sol2, spdlog, d3d9_headers
 ```
 
 ## Building

@@ -1,11 +1,11 @@
--- patches.lua — in-memory engine crash patches.
+-- patches.lua - in-memory engine crash patches
 --
--- Each fix redirects a faulting instruction sequence through a code cave.
+-- Each fix redirects a faulting instruction sequence through a code cave
 -- Encoders and cave allocation live in C++ (wmtk.patch.*); this file only
--- describes sites, expected bytes and the replacement logic.
+-- describes sites, expected bytes and the replacement logic
 --
--- All addresses below are RVAs from the exe image base (preferred 0x400000);
--- they are resolved against wmtk.exe_base() at apply time.
+-- All addresses below are RVAs from the exe image base (preferred 0x400000)
+-- they are resolved against wmtk.exe_base() at apply time
 --
 _META = {}
 
@@ -38,7 +38,7 @@ local function mark(name)
 	applied[name] = true
 end
 
--- Read `n` site bytes and compare them with `expect`; logs the mismatch.
+-- Read `n` site bytes and compare them with `expect`; logs the mismatch
 local function site_matches(site, expect)
 	local actual = wmtk.mem.read_bytes(site, #expect)
 	if actual ~= expect then
@@ -50,12 +50,12 @@ end
 
 -- ---------------------------------------------------------------------------
 -- sound: SoundManager_Z::vfunc_6 (0x4798b0) resolves voice handles through
--- the level handle table and dereferences the result unconditionally:
+-- the level handle table and dereferences the result unconditionally
 --   0x4799e5  mov ecx,[esp+0xC]     ; 4 bytes
 --   0x4799e9  mov edx,[esi+0x130]   ; 6 bytes  <- faults when ESI==0
--- On world/split switches stale voice handles make the lookup fail (ESI=0).
+-- On world/split switches stale voice handles make the lookup fail (ESI=0)
 -- Fix: JMP to a cave that treats ESI==0 like the engine's own "not found"
--- path at 0x479a03 (writes -1, continues the loop).
+-- path at 0x479a03 (writes -1, continues the loop)
 -- ---------------------------------------------------------------------------
 
 function M.sound()
@@ -89,7 +89,7 @@ function M.sound()
 		return false
 	end
 
-	-- cave code (23 bytes):
+	-- cave code (23 bytes)
 	--   test esi,esi
 	--   jz   notfound
 	--   mov  ecx,[esp+0xC]
@@ -113,14 +113,14 @@ end
 
 -- ---------------------------------------------------------------------------
 -- camera: CameraStream_Z::vfunc_13 (0x4f6b90) resolves the camera
--- follow-target handle and dereferences it unconditionally:
+-- follow-target handle and dereferences it unconditionally
 --   0x4f6c81  mov eax,[eax+0x78]    <- faults when EAX==0 (handle lookup
 --   0x4f6c84  mov ecx,[eax+0x30]       miss at 0x4f6c7f sets EAX=0)
 --   0x4f6c87  mov edx,[eax+0x34]
 --   0x4f6c8a  mov eax,[eax+0x38]
--- Seen when unpausing after SetSPLIT (player-2 camera target missing).
+-- Seen when unpausing after SetSPLIT (player-2 camera target missing)
 -- Fix: JMP to a cave that treats EAX==0 like the function's own early
--- return at 0x4f6cbc (same epilogue as the v6<0 bail-out at 0x4f6bba).
+-- return at 0x4f6cbc (same epilogue as the v6<0 bail-out at 0x4f6bba)
 -- ---------------------------------------------------------------------------
 
 function M.camera()
@@ -154,7 +154,7 @@ function M.camera()
 		return false
 	end
 
-	-- cave code (25 bytes):
+	-- cave code (25 bytes)
 	--   test eax,eax
 	--   jz   bailout           ; null target -> early return
 	--   mov  eax,[eax+0x78]
@@ -182,17 +182,17 @@ end
 
 -- ---------------------------------------------------------------------------
 -- gameclip: sub_4f32b0 (called from ObjectsGameClip_Z::vfunc_13) iterates
--- camera users and resolves each one's +0x1c follow-target handle:
+-- camera users and resolves each one's +0x1c follow-target handle
 --   0x4f332d  mov eax,[esi+0x130]    <- faults when ESI==0 (handle lookup
 --                                      miss at 0x4f332b sets ESI=0)
--- Seen on unpause after SetSPLIT (player-2 camera has no target yet).
+-- Seen on unpause after SetSPLIT (player-2 camera has no target yet)
 --
 -- The consumer at 0x4f38d0 reads the record's pointer fields and FLDs
--- [ptr+0x20..0x34] — a NULL record crashes there (0x4f38d3). So the null
+-- [ptr+0x20..0x34] - a NULL record crashes there (0x4f38d3). So the null
 -- path writes a record whose two pointer fields point at a zeroed 64-byte
--- block inside the cave: readable, semantically empty, no downstream AV.
+-- block inside the cave: readable, semantically empty, no downstream AV
 -- Loop advance mirrors the normal path (EBX++, EDX+=0xC) then resumes at
--- the loop condition 0x4f3388.
+-- the loop condition 0x4f3388
 -- ---------------------------------------------------------------------------
 
 function M.gameclip()
@@ -229,12 +229,12 @@ function M.gameclip()
 		return false
 	end
 
-	-- cave code (50 bytes):
+	-- cave code (50 bytes)
 	--   test esi,esi
 	--   jz   nullpath
 	--   mov  eax,[esi+0x130]
 	--   jmp  back
-	-- nullpath:
+	-- nullpath
 	--   mov  dword [edx-4], zeros  ; record ptr1 -> zero block
 	--   mov  dword [edx],   zeros  ; record ptr2 -> zero block
 	--   mov  dword [edx+4], 0      ; float field
@@ -262,15 +262,15 @@ function M.gameclip()
 end
 
 -- ---------------------------------------------------------------------------
--- mission: sub_63b8a0 (mission target tick) dereferences its `this` without a
--- null check:
+-- mission: Dialog_LaserGauge::SetValue (mission target tick) dereferences its `this` without a
+-- null check
 --   0x63b8a0  push esi
 --   0x63b8a1  mov  esi,ecx
 --   0x63b8a3  mov  ecx,[esi+0xAC]   <- faults when ECX==0 (fault addr 0xAC)
 -- Reached from Mission_MultiResistance::vfunc_32 (0x6e116d: ECX = result of
 -- sub_60ef70, which returns a null list entry while a level is being torn
--- down / reloaded) and from Mission_Global::vfunc_73 and friends.
--- Fix: JMP to a cave that returns immediately when this==NULL.
+-- down / reloaded) and from Mission_Global::vfunc_73 and friends
+-- Fix: JMP to a cave that returns immediately when this==NULL
 -- ---------------------------------------------------------------------------
 
 function M.mission()
@@ -278,7 +278,7 @@ function M.mission()
 		return true
 	end
 
-	local site = va(0x23b8a0) -- VA 0x63b8a0
+	local site = va(0x23b8a0) -- Dialog_LaserGauge::SetValue
 	local back = va(0x23b8a9) -- VA 0x63b8a9 (test ecx,ecx of this->0xAC)
 	if site == 0 then
 		warn("wmtk.missionfix: exe base unresolved")
@@ -305,12 +305,12 @@ function M.mission()
 		return false
 	end
 
-	-- cave code (25 bytes):
+	-- cave code (25 bytes)
 	--   test ecx,ecx
 	--   jz   nullpath
 	--   push esi / mov esi,ecx / mov ecx,[esi+0xAC]
 	--   jmp  back
-	-- nullpath:
+	-- nullpath
 	--   ret  8
 	local code = P.test("ecx", "ecx") -- test ecx,ecx
 		.. P.jz(cave + 2, nullpath) -- ends at cave+8
@@ -332,9 +332,9 @@ end
 
 -- ---------------------------------------------------------------------------
 -- copyblock: sub_704e30 is a shared "copy 10 dwords from this+4 to dst" helper
--- used by ~20 GUI/mission widget functions (Dialog_G, CMovie_G, CBox_G,
+-- used by ~20 GUI/mission widget functions (Dialog_G, CMovie_G, CBox_G
 -- CGauge_G, CCounter_G, mission targets). During level teardown a stale widget
--- calls it with this==NULL (handle lookup miss), so the SOURCE becomes 4:
+-- calls it with this==NULL (handle lookup miss), so the SOURCE becomes 4
 --   0x704e30  mov eax,[esp+4]
 --   0x704e34  push esi
 --   0x704e35  push edi
@@ -344,7 +344,7 @@ end
 --   0x704e40  movsd.rep            <- faults reading ES:[ESI]==4
 -- Fix: JMP to a cave that skips the copy when this(ECX) or dst < 0x10000 (no
 -- real pointer is ever that low); the skipped copy only loses GUI state for a
--- dead widget.
+-- dead widget
 -- ---------------------------------------------------------------------------
 
 function M.copyblock()
@@ -377,7 +377,7 @@ function M.copyblock()
 		return false
 	end
 
-	-- cave code (40 bytes):
+	-- cave code (40 bytes)
 	--   mov  eax,[esp+4]        ; dst
 	--   cmp  ecx,0x10000        ; this
 	--   jb   ret                ; null/stale this -> skip
@@ -385,7 +385,7 @@ function M.copyblock()
 	--   jb   ret                ; bad dst -> skip
 	--   push esi / push edi / lea esi,[ecx+4]
 	--   jmp  back               ; resume at mov ecx,0xa (edi set there)
-	-- ret:
+	-- ret
 	--   ret  4
 	local code = P.mov("eax", "esp", 4) -- mov eax,[esp+4]
 		.. P.cmp("ecx", 0x10000) -- cmp ecx,0x10000
@@ -410,14 +410,14 @@ end
 
 -- ---------------------------------------------------------------------------
 -- handle130: sub_6cbed0 resolves a handle stored at this+0x54 through the
--- level handle table, then dereferences the result unconditionally:
+-- level handle table, then dereferences the result unconditionally
 --   0x6cbeda  call 0x586a70           ; resolve_handle -> EAX (0 on miss)
 --   0x6cbedf  mov eax,[eax+0x130]     <- faults when EAX==0
 --   0x6cbee5  test [eax+0xf0],0xffffc000
 --   0x6cbeef  jz  0x6cbf02            ; "not found" -> *out=0, ret 4
 -- Seen when reloading an already-loaded level (stale handle in the object
 -- being torn down). Fix: JMP to a cave that sends EAX==0 to the function's
--- own not-found path at 0x6cbf02.
+-- own not-found path at 0x6cbf02
 -- ---------------------------------------------------------------------------
 
 function M.handle130()
@@ -451,7 +451,7 @@ function M.handle130()
 		return false
 	end
 
-	-- cave code (19 bytes):
+	-- cave code (19 bytes)
 	--   test eax,eax
 	--   jz   notfound           ; null handle -> engine's own not-found path
 	--   mov  eax,[eax+0x130]
@@ -472,8 +472,8 @@ function M.handle130()
 end
 
 function wmtk.hooks.on_init()
-	-- Engine crash patches are defined by mods/patches.lua and applied here,
-	-- once the engine globals exist. Each patch verifies the site bytes first.
+	-- Engine crash patches are defined by mods/patches.lua and applied here
+	-- once the engine globals exist. Each patch verifies the site bytes first
 	for _, name in ipairs({ "sound", "camera", "gameclip", "mission", "copyblock", "handle130" }) do
 		local fn = M[name]
 		if type(fn) == "function" then

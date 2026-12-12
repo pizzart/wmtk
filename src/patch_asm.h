@@ -6,10 +6,10 @@
 #include <cstdint>
 #include <string>
 
-// x86 patch encoders + the wmtk.patch Lua table (moved out of bind.cpp).
+// x86 patch encoders + the wmtk.patch Lua table (moved out of bind.cpp)
 // Used by mods/patches.lua to build code-cave fixes; encode_jmp /
 // encode_mov_imm / find_code_cave / protect_write are also called from
-// bind.cpp (TSC command hook cave, mem.write_bytes).
+// bind.cpp (TSC command hook cave, mem.write_bytes)
 namespace patch_asm {
 
 std::string pack_u32(int64_t n);
@@ -31,13 +31,13 @@ std::string encode_ret(sol::optional<int> imm16);
 std::string hex_bytes(const std::string &s);
 
 // Find `need` bytes of executable scratch space (0xCC padding in the exe's
-// code sections, else a private low executable page). 0 on failure.
+// code sections, else a private low executable page). 0 on failure
 uintptr_t find_code_cave(size_t need);
-// Write bytes to possibly read-only/executable memory (protect, copy,
-// restore, flush i-cache).
+// Write bytes to possibly read-only/executable memory (protect, copy
+// restore, flush i-cache)
 bool protect_write(uintptr_t addr, const void *data, size_t size);
 
-// Registers wmtk.patch.* (jmp/jz/jb/test/mov/.../nop/u32/hex/code_cave).
+// Registers wmtk.patch.* (jmp/jz/jb/test/mov/.../nop/u32/hex/code_cave)
 void register_all(sol::state &lua);
 
 } // namespace patch_asm

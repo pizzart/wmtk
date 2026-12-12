@@ -1,33 +1,6 @@
-// wmtk Lua bindings — registration only.
-//
-// This file contains nothing but register_all(): thin lambdas that wire
-// the wmtk.* Lua API to implementations in bind_impl.cpp (declared in
-// bind_impl.h), patch_asm.cpp (wmtk.patch.*) and imgui_bind.cpp (wmtk.ui).
-//
-// Exposed to Lua (see mods/coop.lua and mods/patches.lua for usage):
-//   wmtk.exec(cmd)                     run a TSC/console command line
-//   wmtk.remove_all_dialogs()          destroy in-game HUD dialog lists
-//   wmtk.world.get_current()           active level name (nil if unknown)
-//   wmtk.world.is_active()             is a world currently loaded?
-//   wmtk.engine_ready()                true once script/level globals are live
-//   wmtk.teleport(x,y,z[,slot[,set_spawn]])
-//                                      teleport via the engine's own request
-//                                      (no rubber-band); set_spawn = make the
-//                                      destination the respawn point
-//   wmtk.addr(name)                    runtime VA of a named global/function
-//   wmtk.ptr(name)                     dereferenced pointer of a named global
-//   (0 if null) wmtk.mem.read_u8/u16/u32/i32/f32/f64/ptr/str/bytes(addr, ...)
-//   wmtk.mem.write_u8/u16/u32/i32/f32/f64/ptr(addr, value)
-//   wmtk.patch.jmp/jz/jb/nop/u32/hex(...) x86 patch encoders
-//   wmtk.patch.test/mov/mov_mem/mov_imm/lea/push/cmp/add/ret(...)
-//                                      register/memory instruction encoders
-//   wmtk.patch.code_cave(n)            executable scratch space for patches
-//   wmtk.hwnd() / wmtk.d3d_device()    render-window / device pointers
-//
-// Callbacks invoked by wmtk.cpp (set them in a mod):
-//   wmtk.on_init()                     once, when engine globals are live
-//   wmtk.on_frame(dt_seconds)          every rendered frame
-//   wmtk.hooks.on_command(cmd)         every TSC/console command run
+// bind.cpp - Lua registration only: register_all wires wmtk.* to impls in
+// bind_impl.cpp / patch_asm.cpp / imgui_bind.cpp. Usage: mods/coop.lua
+// mods/patches.lua. Callbacks: wmtk.hooks.on_init/on_frame/on_imgui/on_command
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -40,6 +13,7 @@
 #include <chrono>
 #include <cstring>
 #include <thread>
+#include <tuple>
 
 #include "addr.h"
 #include "bind.h"
@@ -54,10 +28,7 @@ using std::string;
 namespace wmtk_bind {
 
 void register_all(sol::state &lua) {
-  // Install the TSC command observer here (engine is up, same phase the
-  // mods/patches.lua crash fixes apply) rather than in the init thread —
-  // .text is settled and a stray early command can't hit a half-patched
-  // site. Idempotent; no-ops if the site bytes don't match.
+  // Install the TSC observer now (scripts phase; .text settled). Idempotent
   wmtk_hooks::install_tsc_command_hook();
 
   sol::object existing = lua["wmtk"];
@@ -69,40 +40,44 @@ void register_all(sol::state &lua) {
     lua["wmtk"] = wmtk;
   }
 
-  // -- commands -----------------------------------------------------------
-  //
-  // Lifecycle hooks live in their own table: wmtk.hooks.on_init /
-  // on_frame(dt) / on_imgui(). Mod-facing API stays on wmtk.* directly.
+  // Lifecycle hooks live in wmtk.hooks.*; mod API stays on wmtk.* directly
   wmtk["hooks"] = lua.create_table();
 
-  // executes a tsc command
-  wmtk.set_function("exec", [](const char *cmd) { return exec_command(cmd); });
-  // executes a tsc command through the console
+  // executes a gameplay tsc command (Console_Z::InterpCommand)
+  wmtk.set_function("exec_tsc",
+                    [](const char *cmd) { return exec_command(cmd); });
+  // executes a command through the appropriate interpreter: console-family
+  // commands (kTscConsoleCommands) via PushCommand, everything else via
+  // InterpCommand
+  wmtk.set_function("exec",
+                    [](const char *cmd) { return exec_dispatch_command(cmd); });
+  // executes a command through the console interpreter (Console_Z::PushCommand)
   wmtk.set_function("exec_console",
                     [](const char *cmd) { return exec_console_command(cmd); });
-  // Destroy the in-game HUD dialog lists (the game's own "RemoveAllDialogs").
-  // Called automatically before every wmtk.exec("PlayLevel...") command.
+  // destroy the HUD dialog lists ("RemoveAllDialogs")
   wmtk.set_function("remove_all_dialogs",
                     []() { return clear_dialog_agents(); });
   wmtk.set_function("engine_ready", []() { return we::engine_ready(); });
-  // Number of active players in the current level (engine sub_6b2240).
-  // NOTE: split_mgr+0x18>>14 is the *world* count, not the player count.
+  // Number of active players in the current level (engine
+  // ScriptManager_G::GetNbPlayer) NOTE: split_mgr+0x18>>14 is the *world*
+  // count, not the player count
   wmtk.set_function("player_count", []() { return player_count_impl(); });
-  // Teleport through the game's own request path (does not rubber-band).
-  // Enables the engine's ActiveTeleport branch (dat_8d07ac) and queues the
-  // pending move on the move agent (agent+0xd70/0xd74/d78/d7c); the engine's
-  // PlayerMove_G::vfunc_13 performs sub_5eb330 (hard SetTransform) next tick.
-  //   x, y, z   destination
-  //   slot      0-based player index, nil = every active player
-  //   set_spawn true = the destination also becomes the respawn point
-  //             (engine default behaviour), false/nil = keep the old spawn
-  // Returns count queued, -1 on failure.
+  // Teleport via native engine function
+  // slot: 0-based player index, nil = all. set_spawn: dest becomes the
+  // respawn point (default false)
   wmtk.set_function("teleport",
                     [](double x, double y, double z, sol::optional<int> slot,
                        sol::optional<bool> set_spawn) {
                       return teleport_impl(x, y, z, slot, set_spawn);
                     });
-  // Debug dump of the player object chain + candidate position fields.
+  // Live position of one player as x, y, z (nil when unavailable)
+  // slot: 0-based player index (default 0)
+  wmtk.set_function("get_position",
+                    [](sol::optional<int> slot)
+                        -> sol::optional<std::tuple<double, double, double>> {
+                      return get_position_impl(slot);
+                    });
+  // Debug dump of the player object chain + candidate position fields
   wmtk.set_function("debug_player", [](sol::this_state ts, int slot) {
     return debug_player_impl(ts, slot);
   });
@@ -117,9 +92,9 @@ void register_all(sol::state &lua) {
     return to_num(we::g_exe_module);
   });
 
-  // Engine handle -> object resolution via sub_586a70 (level() manager).
-  // Returns the object pointer or 0. Handles the engine's slow-resolve
-  // path, unlike a hand-rolled table walk.
+  // Engine handle -> object resolution via HandleManager_Z::GetPtr (level()
+  // manager) Returns the object pointer or 0. Handles the engine's slow-resolve
+  // path, unlike a hand-rolled table walk
   wmtk.set_function("resolve_handle", [](sol::object h) {
     we::resolve_exe_module();
     void *lvl = we::level();
@@ -132,8 +107,7 @@ void register_all(sol::state &lua) {
     return to_num(obj);
   });
 
-  // -- named addresses ----------------------------------------------------
-
+  // --- named addresses
   wmtk.set_function("addr", [](const char *name) -> double {
     uintptr_t a = named_addr(name);
     return a ? to_num(a) : 0.0;
@@ -147,44 +121,20 @@ void register_all(sol::state &lua) {
     return to_num(obj);
   });
 
-  // Convenience: current global object pointers as numbers.
+  // Convenience: current global object pointers as numbers
   wmtk["g"] = lua.create_table_with(
-      "tsc_state",
-      []() {
-        return to_num(we::tsc_state());
-      },
-      "game_data",
-      []() {
-        return to_num(we::game_data());
-      },
-      "level",
-      []() {
-        return to_num(we::level());
-      },
-      "renderer",
-      []() {
-        return to_num(we::renderer());
-      },
-      "split_mgr",
-      []() {
-        return to_num(we::split_mgr());
-      },
-      "fade_mgr",
-      []() {
-        return to_num(we::fade_mgr());
-      });
+      "tsc_state", []() { return to_num(we::tsc_state()); }, "game_data",
+      []() { return to_num(we::game_data()); }, "level",
+      []() { return to_num(we::level()); }, "renderer",
+      []() { return to_num(we::renderer()); }, "split_mgr",
+      []() { return to_num(we::split_mgr()); }, "fade_mgr",
+      []() { return to_num(we::fade_mgr()); });
 
-  // -- render objects -----------------------------------------------------
+  // --- render objects
+  wmtk.set_function("hwnd", []() { return to_num(we::g_hwnd); });
+  wmtk.set_function("d3d_device", []() { return to_num(we::g_d3d_device); });
 
-  wmtk.set_function("hwnd", []() {
-    return to_num(we::g_hwnd);
-  });
-  wmtk.set_function("d3d_device", []() {
-    return to_num(we::g_d3d_device);
-  });
-
-  // -- memory --------------------------------------------------------------
-
+  // --- memory
   auto mem = lua.create_table();
 
   mem.set_function("read_u8", [](sol::object a) {
@@ -242,8 +192,7 @@ void register_all(sol::state &lua) {
     if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0 ||
         mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
       return string();
-    uintptr_t region_end =
-        addr_of(mbi.BaseAddress) + mbi.RegionSize;
+    uintptr_t region_end = addr_of(mbi.BaseAddress) + mbi.RegionSize;
     if (addr + static_cast<uintptr_t>(n) > region_end)
       n = static_cast<int>(region_end - addr);
     if (n <= 0)
@@ -255,14 +204,14 @@ void register_all(sol::state &lua) {
   });
 
   // Scans all committed writable regions for a run of three values near
-  // (x,y,z). kind: "f32" or "f64". Returns {addrs={...}, count=N, capped=bool}.
-  mem.set_function("scan_f32", [](sol::this_state ts, double x, double y, double z,
-                                  sol::optional<double> tol) {
+  // (x,y,z). kind: "f32" or "f64". Returns {addrs={...}, count=N, capped=bool}
+  mem.set_function("scan_f32", [](sol::this_state ts, double x, double y,
+                                  double z, sol::optional<double> tol) {
     return scan_pattern_impl(sol::state_view(ts), x, y, z, tol.value_or(0.5),
                              "f32");
   });
-  mem.set_function("scan_f64", [](sol::this_state ts, double x, double y, double z,
-                                  sol::optional<double> tol) {
+  mem.set_function("scan_f64", [](sol::this_state ts, double x, double y,
+                                  double z, sol::optional<double> tol) {
     return scan_pattern_impl(sol::state_view(ts), x, y, z, tol.value_or(0.5),
                              "f64");
   });
@@ -295,7 +244,7 @@ void register_all(sol::state &lua) {
   });
   wmtk["mem"] = mem;
 
-  // -- world detection ----------------------------------------------------
+  // --- world detection
   //
   // returns currently loaded world or nil
   auto world = lua.create_table();
@@ -309,20 +258,20 @@ void register_all(sol::state &lua) {
   world.set_function("is_active", []() { return world_is_active(); });
   wmtk["world"] = world;
 
-  // -- patch encoders (patch_asm.cpp) ------------------------------------
+  // --- patch encoders (patch_asm.cpp)
   patch_asm::register_all(lua);
 
-  // -- deferred coroutines ---------------------------------------------------
+  // --- deferred coroutines
   auto thr = lua.create_table();
 
   // wmtk.defer(fn|"code") -> coroutine. Resumed once per frame by
   // wmtk_bind::tick_deferred; coroutine.yield(number) sleeps that many
-  // seconds (see wmtk.wait). Non-blocking: work spreads across frames.
+  // seconds (see wmtk.wait). Non-blocking: work spreads across frames
   thr.set_function("defer", [](sol::this_state ts, sol::object fn) {
     return defer_impl(ts, fn);
   });
 
-  // Blocking sleep used by wmtk.wait on the main thread.
+  // Blocking sleep used by wmtk.wait on the main thread
   thr.set_function("_sleep", [](double sec) {
     if (sec > 0.0)
       std::this_thread::sleep_for(
@@ -330,15 +279,14 @@ void register_all(sol::state &lua) {
               std::chrono::duration<double>(sec)));
   });
 
-  // wmtk.wait(sec): inside a wmtk.defer coroutine this yields for `sec`
-  // seconds (non-blocking); on the main thread it really sleeps.
-  // NB: wmtk.thread must be installed on the wmtk table BEFORE this script
-  // runs — `function wmtk.thread.wait` indexes it.
   wmtk["thread"] = thr;
+
+  // wmtk.wait(sec): sleeps on thread/coroutine
+  // wmtk.thread must exist before this script
   lua.safe_script(R"LUA(
 function wmtk.thread.wait(sec)
-  -- Lua 5.1 (LuaJIT): coroutine.running() -> nil on the main thread.
-  -- Lua 5.2+: -> (co, is_main). Cover both.
+  -- Lua 5.1 (LuaJIT): coroutine.running() -> nil on the main thread
+  -- Lua 5.2+: -> (co, is_main). Cover both
   local co, is_main = coroutine.running()
   if co == nil or is_main then
     wmtk.thread._sleep(sec)
@@ -348,7 +296,7 @@ function wmtk.thread.wait(sec)
 end
 )LUA");
 
-  // wmtk.ui — ImGui bindings for mods (call from wmtk.on_imgui()).
+  // wmtk.ui - ImGui bindings for mods (call from wmtk.on_imgui())
   wmtk_imgui_bind::register_all(lua);
 }
 
