@@ -330,5 +330,5 @@ function wmtk.hooks.on_imgui()
 end
 
 function wmtk.hooks.on_init()
-	log("coop.lua loaded — press ~ for the console, use the Co-op panel or coop.enable(2)")
+	log("coop.lua loaded - use the mod panel or coop.enable(2)")
 end

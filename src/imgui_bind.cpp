@@ -29,6 +29,8 @@
 #include <tuple>
 #include <unordered_map>
 
+using std::string;
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -57,10 +59,10 @@ int obj_int(sol::object o, int def = 0)
 // key names -> ImGuiKey
 // ---------------------------------------------------------------------------
 
-const std::unordered_map<std::string, ImGuiKey>& key_names()
+const std::unordered_map<string, ImGuiKey>& key_names()
 {
-    static const std::unordered_map<std::string, ImGuiKey> m = [] {
-        std::unordered_map<std::string, ImGuiKey> t;
+    static const std::unordered_map<string, ImGuiKey> m = [] {
+        std::unordered_map<string, ImGuiKey> t;
         auto add = [&t](const char* name, ImGuiKey k) { t[name] = k; };
         add("escape", ImGuiKey_Escape);   add("esc", ImGuiKey_Escape);
         add("enter", ImGuiKey_Enter);     add("return", ImGuiKey_Enter);
@@ -119,8 +121,8 @@ ImGuiKey as_key(sol::object k)
 {
     if (k.is<double>() || k.is<int>() || k.is<int64_t>())
         return static_cast<ImGuiKey>(static_cast<int>(obj_num(k)));
-    if (!k.is<std::string>()) return ImGuiKey_None;
-    std::string s = k.as<std::string>();
+    if (!k.is<string>()) return ImGuiKey_None;
+    auto s = k.as<string>();
     for (auto& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     auto it = key_names().find(s);
     return it != key_names().end() ? it->second : ImGuiKey_None;
@@ -132,21 +134,21 @@ ImGuiKey as_key(sol::object k)
 
 struct InputSlot
 {
-    std::string buf;        // raw buffer handed to ImGui (capacity incl. NUL)
-    std::string committed;  // last text we returned to Lua
+    string buf;        // raw buffer handed to ImGui (capacity incl. NUL)
+    string committed;  // last text we returned to Lua
 };
 
-std::unordered_map<std::string, InputSlot>& input_slots()
+std::unordered_map<string, InputSlot>& input_slots()
 {
-    static std::unordered_map<std::string, InputSlot> m;
+    static std::unordered_map<string, InputSlot> m;
     return m;
 }
 
-std::tuple<bool, std::string> input_text_run(
-    const std::string& label, const std::string* value, int flags,
+std::tuple<bool, string> input_text_run(
+    const string& label, const string* value, int flags,
     const ImVec2& size, const char* hint, bool multiline)
 {
-    if (!ui_ready()) return { false, value ? *value : std::string() };
+    if (!ui_ready()) return { false, value ? *value : string() };
 
     InputSlot& slot = input_slots()[label];
 
@@ -183,10 +185,10 @@ std::tuple<bool, std::string> input_text_run(
 }
 
 // Pulls an optional string `value` arg out of a sol::optional<sol::object>.
-const std::string* opt_str(sol::optional<sol::object>& value, std::string& storage)
+const string* opt_str(sol::optional<sol::object>& value, string& storage)
 {
-    if (value && value->is<std::string>()) {
-        storage = value->as<std::string>();
+    if (value && value->is<string>()) {
+        storage = value->as<string>();
         return &storage;
     }
     return nullptr;
@@ -211,13 +213,13 @@ void register_all(sol::state& lua)
         lua["wmtk"] = wmtk;
     }
 
-    sol::table ui = lua.create_table();
+    auto ui = lua.create_table();
     wmtk["ui"] = ui;
 
     // -- windows ------------------------------------------------------------
     ui.set_function("begin", [](sol::object name, sol::optional<int> flags) {
         if (!ui_ready()) return false;
-        return ImGui::Begin(name.as<std::string>().c_str(), nullptr,
+        return ImGui::Begin(name.as<string>().c_str(), nullptr,
                             static_cast<ImGuiWindowFlags>(flags.value_or(0)));
     });
     ui.set_function("end_", [] {
@@ -232,7 +234,7 @@ void register_all(sol::state& lua)
                                       sol::optional<int> flags) {
         if (!ui_ready()) return false;
         ImGuiChildFlags cf = border.value_or(false) ? ImGuiChildFlags_Border : ImGuiChildFlags_None;
-        return ImGui::BeginChild(id.as<std::string>().c_str(),
+        return ImGui::BeginChild(id.as<string>().c_str(),
                                  ImVec2(static_cast<float>(w.value_or(0)),
                                         static_cast<float>(h.value_or(0))),
                                  cf, static_cast<ImGuiWindowFlags>(flags.value_or(0)));
@@ -270,40 +272,40 @@ void register_all(sol::state& lua)
     ui.set_function("button", [](sol::object label, sol::optional<double> w,
                                  sol::optional<double> h) {
         if (!ui_ready()) return false;
-        return ImGui::Button(label.as<std::string>().c_str(),
+        return ImGui::Button(label.as<string>().c_str(),
                              ImVec2(static_cast<float>(w.value_or(0)),
                                     static_cast<float>(h.value_or(0))));
     });
     ui.set_function("small_button", [](sol::object label) {
-        return ui_ready() && ImGui::SmallButton(label.as<std::string>().c_str());
+        return ui_ready() && ImGui::SmallButton(label.as<string>().c_str());
     });
     ui.set_function("arrow_button", [](sol::object id, sol::object dir) {
         if (!ui_ready()) return false;
-        static const std::unordered_map<std::string, ImGuiDir> dirs = {
+        static const std::unordered_map<string, ImGuiDir> dirs = {
             {"left", ImGuiDir_Left}, {"right", ImGuiDir_Right},
             {"up", ImGuiDir_Up},     {"down", ImGuiDir_Down},
         };
         ImGuiDir d = ImGuiDir_Left;
-        if (dir.is<std::string>()) {
-            auto it = dirs.find(dir.as<std::string>());
+        if (dir.is<string>()) {
+            auto it = dirs.find(dir.as<string>());
             d = it != dirs.end() ? it->second : ImGuiDir_Left;
         } else {
             d = static_cast<ImGuiDir>(obj_int(dir));
         }
-        return ImGui::ArrowButton(id.as<std::string>().c_str(), d);
+        return ImGui::ArrowButton(id.as<string>().c_str(), d);
     });
     ui.set_function("checkbox", [](sol::object label, bool v) {
         if (!ui_ready()) return v;
         bool b = v;
-        ImGui::Checkbox(label.as<std::string>().c_str(), &b);
+        ImGui::Checkbox(label.as<string>().c_str(), &b);
         return b;
     });
     ui.set_function("radio_button", [](sol::object label, bool active) {
-        return ui_ready() && ImGui::RadioButton(label.as<std::string>().c_str(), active);
+        return ui_ready() && ImGui::RadioButton(label.as<string>().c_str(), active);
     });
     ui.set_function("radio_button_int", [](sol::object label, sol::object v, sol::object btn) {
         int cur = obj_int(v);
-        if (ui_ready() && ImGui::RadioButton(label.as<std::string>().c_str(), cur == obj_int(btn)))
+        if (ui_ready() && ImGui::RadioButton(label.as<string>().c_str(), cur == obj_int(btn)))
             cur = obj_int(btn);
         return cur;
     });
@@ -311,7 +313,7 @@ void register_all(sol::state& lua)
                                      sol::optional<double> w, sol::optional<double> h,
                                      sol::optional<int> flags) {
         if (!ui_ready()) return false;
-        return ImGui::Selectable(label.as<std::string>().c_str(), selected.value_or(false),
+        return ImGui::Selectable(label.as<string>().c_str(), selected.value_or(false),
                                  static_cast<ImGuiSelectableFlags>(flags.value_or(0)),
                                  ImVec2(static_cast<float>(w.value_or(0)),
                                         static_cast<float>(h.value_or(0))));
@@ -319,7 +321,7 @@ void register_all(sol::state& lua)
     ui.set_function("progress_bar", [](double fraction, sol::optional<double> w,
                                        sol::optional<double> h, sol::optional<sol::object> overlay) {
         if (!ui_ready()) return;
-        const char* ov = overlay && overlay->is<std::string>() ? overlay->as<std::string>().c_str() : nullptr;
+        const char* ov = overlay && overlay->is<string>() ? overlay->as<string>().c_str() : nullptr;
         ImGui::ProgressBar(static_cast<float>(fraction),
                            ImVec2(static_cast<float>(w.value_or(-FLT_MIN)),
                                   static_cast<float>(h.value_or(0))), ov);
@@ -344,19 +346,19 @@ void register_all(sol::state& lua)
 
     ui.set_function("tree_node", [](sol::object label, sol::optional<int> flags) {
         if (!ui_ready()) return false;
-        return ImGui::TreeNodeEx(label.as<std::string>().c_str(),
+        return ImGui::TreeNodeEx(label.as<string>().c_str(),
                                  static_cast<ImGuiTreeNodeFlags>(flags.value_or(0)));
     });
     ui.set_function("tree_pop", [] { if (ui_ready()) ImGui::TreePop(); });
     ui.set_function("collapsing_header", [](sol::object label, sol::optional<int> flags) {
         if (!ui_ready()) return false;
-        return ImGui::CollapsingHeader(label.as<std::string>().c_str(),
+        return ImGui::CollapsingHeader(label.as<string>().c_str(),
                                        static_cast<ImGuiTreeNodeFlags>(flags.value_or(0)));
     });
 
     // -- text (Lua-wrapped for string.format) ---------------------------------
     ui.set_function("_text", [](sol::object s) {
-        if (ui_ready()) ImGui::TextUnformatted(s.as<std::string>().c_str());
+        if (ui_ready()) ImGui::TextUnformatted(s.as<string>().c_str());
     });
     ui.set_function("_text_colored", [](sol::object r, sol::object g, sol::object b,
                                       sol::object a, sol::object s) {
@@ -365,23 +367,23 @@ void register_all(sol::state& lua)
                                   static_cast<float>(obj_num(g)),
                                   static_cast<float>(obj_num(b)),
                                   static_cast<float>(obj_num(a, 1))),
-                           "%s", s.as<std::string>().c_str());
+                           "%s", s.as<string>().c_str());
     });
     ui.set_function("_text_disabled", [](sol::object s) {
-        if (ui_ready()) ImGui::TextDisabled("%s", s.as<std::string>().c_str());
+        if (ui_ready()) ImGui::TextDisabled("%s", s.as<string>().c_str());
     });
     ui.set_function("_text_wrapped", [](sol::object s) {
-        if (ui_ready()) ImGui::TextWrapped("%s", s.as<std::string>().c_str());
+        if (ui_ready()) ImGui::TextWrapped("%s", s.as<string>().c_str());
     });
     ui.set_function("_bullet_text", [](sol::object s) {
-        if (ui_ready()) ImGui::BulletText("%s", s.as<std::string>().c_str());
+        if (ui_ready()) ImGui::BulletText("%s", s.as<string>().c_str());
     });
     ui.set_function("_label_text", [](sol::object label, sol::object s) {
-        if (ui_ready()) ImGui::LabelText(label.as<std::string>().c_str(), "%s",
-                                         s.as<std::string>().c_str());
+        if (ui_ready()) ImGui::LabelText(label.as<string>().c_str(), "%s",
+                                         s.as<string>().c_str());
     });
     ui.set_function("_separator_text", [](sol::object label) {
-        if (ui_ready()) ImGui::SeparatorText(label.as<std::string>().c_str());
+        if (ui_ready()) ImGui::SeparatorText(label.as<string>().c_str());
     });
 
     // color arg unpacker: table {r,g,b,a}/{x,y,z,w}/{1..4} or r,g,b[,a] numbers
@@ -390,7 +392,7 @@ void register_all(sol::state& lua)
                                       sol::optional<sol::object> d) {
         double r = 0, g = 0, bl = 0, al = 1;
         if (a.is<sol::table>()) {
-            sol::table t = a.as<sol::table>();
+            auto t = a.as<sol::table>();
             r  = obj_num(t["r"], obj_num(t["x"], obj_num(t[1])));
             g  = obj_num(t["g"], obj_num(t["y"], obj_num(t[2])));
             bl = obj_num(t["b"], obj_num(t["z"], obj_num(t[3])));
@@ -410,10 +412,10 @@ void register_all(sol::state& lua)
                                         sol::optional<sol::object> format,
                                         sol::optional<int> flags) {
         float f = static_cast<float>(obj_num(v));
-        const char* fmt = format && format->is<std::string>()
-                              ? format->as<std::string>().c_str() : "%.3f";
+        const char* fmt = format && format->is<string>()
+                              ? format->as<string>().c_str() : "%.3f";
         bool changed = ui_ready() && ImGui::SliderFloat(
-            label.as<std::string>().c_str(), &f, static_cast<float>(obj_num(vmin)),
+            label.as<string>().c_str(), &f, static_cast<float>(obj_num(vmin)),
             static_cast<float>(obj_num(vmax)), fmt,
             static_cast<ImGuiSliderFlags>(flags.value_or(0)));
         return std::make_tuple(changed, static_cast<double>(f));
@@ -423,10 +425,10 @@ void register_all(sol::state& lua)
                                       sol::optional<sol::object> format,
                                       sol::optional<int> flags) {
         int i = obj_int(v);
-        const char* fmt = format && format->is<std::string>()
-                              ? format->as<std::string>().c_str() : "%d";
+        const char* fmt = format && format->is<string>()
+                              ? format->as<string>().c_str() : "%d";
         bool changed = ui_ready() && ImGui::SliderInt(
-            label.as<std::string>().c_str(), &i, obj_int(vmin), obj_int(vmax), fmt,
+            label.as<string>().c_str(), &i, obj_int(vmin), obj_int(vmax), fmt,
             static_cast<ImGuiSliderFlags>(flags.value_or(0)));
         return std::make_tuple(changed, i);
     });
@@ -437,10 +439,10 @@ void register_all(sol::state& lua)
                                      sol::optional<sol::object> format,
                                      sol::optional<int> flags) {
         float f = static_cast<float>(obj_num(v));
-        const char* fmt = format && format->is<std::string>()
-                              ? format->as<std::string>().c_str() : "%.3f";
+        const char* fmt = format && format->is<string>()
+                              ? format->as<string>().c_str() : "%.3f";
         bool changed = ui_ready() && ImGui::DragFloat(
-            label.as<std::string>().c_str(), &f, static_cast<float>(speed.value_or(1)),
+            label.as<string>().c_str(), &f, static_cast<float>(speed.value_or(1)),
             static_cast<float>(vmin.value_or(0)), static_cast<float>(vmax.value_or(0)),
             fmt, static_cast<ImGuiSliderFlags>(flags.value_or(0)));
         return std::make_tuple(changed, static_cast<double>(f));
@@ -452,10 +454,10 @@ void register_all(sol::state& lua)
                                    sol::optional<sol::object> format,
                                    sol::optional<int> flags) {
         int i = obj_int(v);
-        const char* fmt = format && format->is<std::string>()
-                              ? format->as<std::string>().c_str() : "%d";
+        const char* fmt = format && format->is<string>()
+                              ? format->as<string>().c_str() : "%d";
         bool changed = ui_ready() && ImGui::DragInt(
-            label.as<std::string>().c_str(), &i, static_cast<float>(speed.value_or(1)),
+            label.as<string>().c_str(), &i, static_cast<float>(speed.value_or(1)),
             vmin.value_or(0), vmax.value_or(0), fmt,
             static_cast<ImGuiSliderFlags>(flags.value_or(0)));
         return std::make_tuple(changed, i);
@@ -466,10 +468,10 @@ void register_all(sol::state& lua)
                                       sol::optional<sol::object> format,
                                       sol::optional<int> flags) {
         float f = static_cast<float>(obj_num(v));
-        const char* fmt = format && format->is<std::string>()
-                              ? format->as<std::string>().c_str() : "%.3f";
+        const char* fmt = format && format->is<string>()
+                              ? format->as<string>().c_str() : "%.3f";
         bool changed = ui_ready() && ImGui::InputFloat(
-            label.as<std::string>().c_str(), &f, static_cast<float>(step.value_or(0)),
+            label.as<string>().c_str(), &f, static_cast<float>(step.value_or(0)),
             static_cast<float>(step_fast.value_or(0)), fmt,
             static_cast<ImGuiInputTextFlags>(flags.value_or(0)));
         return std::make_tuple(changed, static_cast<double>(f));
@@ -480,7 +482,7 @@ void register_all(sol::state& lua)
                                     sol::optional<int> flags) {
         int i = obj_int(v);
         bool changed = ui_ready() && ImGui::InputInt(
-            label.as<std::string>().c_str(), &i, step.value_or(1),
+            label.as<string>().c_str(), &i, step.value_or(1),
             step_fast.value_or(100), static_cast<ImGuiInputTextFlags>(flags.value_or(0)));
         return std::make_tuple(changed, i);
     });
@@ -488,18 +490,18 @@ void register_all(sol::state& lua)
     // input_text(label, value?, flags?) -> changed, text
     ui.set_function("input_text", [](sol::object label, sol::optional<sol::object> value,
                                      sol::optional<int> flags) {
-        std::string v;
-        return input_text_run(label.as<std::string>(), opt_str(value, v),
+        string v;
+        return input_text_run(label.as<string>(), opt_str(value, v),
                               flags.value_or(0), ImVec2(0, 0), nullptr, false);
     });
     // input_text_with_hint(label, hint, value?, flags?) -> changed, text
     ui.set_function("input_text_with_hint", [](sol::object label, sol::object hint,
                                                sol::optional<sol::object> value,
                                                sol::optional<int> flags) {
-        std::string v;
-        return input_text_run(label.as<std::string>(), opt_str(value, v),
+        string v;
+        return input_text_run(label.as<string>(), opt_str(value, v),
                               flags.value_or(0), ImVec2(0, 0),
-                              hint.as<std::string>().c_str(), false);
+                              hint.as<string>().c_str(), false);
     });
     // input_text_multiline(label, value?, w, h, flags?) -> changed, text
     ui.set_function("input_text_multiline", [](sol::object label,
@@ -507,10 +509,10 @@ void register_all(sol::state& lua)
                                                sol::optional<double> w,
                                                sol::optional<double> h,
                                                sol::optional<int> flags) {
-        std::string v;
+        string v;
         ImVec2 size(static_cast<float>(w.value_or(0)),
                     static_cast<float>(h.value_or(0)));
-        return input_text_run(label.as<std::string>(), opt_str(value, v),
+        return input_text_run(label.as<string>(), opt_str(value, v),
                               flags.value_or(0), size, nullptr, true);
     });
 
@@ -518,20 +520,20 @@ void register_all(sol::state& lua)
     ui.set_function("combo", [](sol::object label, sol::object current,
                                 sol::object items, sol::optional<double> popup_h) {
         if (!ui_ready() || !items.is<sol::table>()) return obj_int(current);
-        sol::table t = items.as<sol::table>();
+        auto t = items.as<sol::table>();
         int cur = obj_int(current);
-        std::string preview;
-        if (sol::object pv = t[cur]; pv.is<std::string>()) preview = pv.as<std::string>();
+        string preview;
+        if (sol::object pv = t[cur]; pv.is<string>()) preview = pv.as<string>();
         if (popup_h.has_value())
             ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0),
                                                 ImVec2(FLT_MAX, static_cast<float>(*popup_h)));
-        if (!ImGui::BeginCombo(label.as<std::string>().c_str(), preview.c_str()))
+        if (!ImGui::BeginCombo(label.as<string>().c_str(), preview.c_str()))
             return cur;
         int picked = cur;
         for (int i = 1;; ++i) {
             sol::object it = t[i];
             if (it.get_type() == sol::type::nil) break;
-            std::string s = it.is<std::string>() ? it.as<std::string>()
+            auto s = it.is<string>() ? it.as<string>()
                                                  : std::to_string(obj_num(it));
             if (ImGui::Selectable(s.c_str(), i == cur))
                 picked = i;
@@ -546,9 +548,9 @@ void register_all(sol::state& lua)
         float col[4] = { static_cast<float>(obj_num(r)), static_cast<float>(obj_num(g)),
                          static_cast<float>(obj_num(b)), static_cast<float>(obj_num(a, 1)) };
         bool edited = ui_ready() && ImGui::ColorEdit4(
-            label.as<std::string>().c_str(), col,
+            label.as<string>().c_str(), col,
             static_cast<ImGuiColorEditFlags>(flags.value_or(0)));
-        sol::table out = lua.create_table();
+        auto out = lua.create_table();
         out["r"] = static_cast<double>(col[0]);
         out["g"] = static_cast<double>(col[1]);
         out["b"] = static_cast<double>(col[2]);
@@ -702,7 +704,7 @@ void register_all(sol::state& lua)
     ui.set_function("calc_text_size", [](sol::object text, sol::optional<bool> hide_hash,
                                          sol::optional<double> wrap) {
         ImVec2 p = ui_ready()
-                       ? ImGui::CalcTextSize(text.as<std::string>().c_str(), nullptr,
+                       ? ImGui::CalcTextSize(text.as<string>().c_str(), nullptr,
                                              hide_hash.value_or(true),
                                              static_cast<float>(wrap.value_or(-1)))
                        : ImVec2(0, 0);
@@ -744,7 +746,7 @@ void register_all(sol::state& lua)
     ui.set_function("columns", [](sol::optional<int> count, sol::optional<sol::object> id,
                                   sol::optional<bool> borders) {
         if (!ui_ready()) return;
-        const char* sid = id && id->is<std::string>() ? id->as<std::string>().c_str() : nullptr;
+        const char* sid = id && id->is<string>() ? id->as<string>().c_str() : nullptr;
         ImGui::Columns(count.value_or(1), sid, borders.value_or(true));
     });
     ui.set_function("next_column", [] { if (ui_ready()) ImGui::NextColumn(); });
@@ -763,22 +765,22 @@ void register_all(sol::state& lua)
         if (ui_ready()) ImGui::EndMainMenuBar();
     });
     ui.set_function("begin_menu", [](sol::object label, sol::optional<bool> enabled) {
-        return ui_ready() && ImGui::BeginMenu(label.as<std::string>().c_str(),
+        return ui_ready() && ImGui::BeginMenu(label.as<string>().c_str(),
                                               enabled.value_or(true));
     });
     ui.set_function("end_menu", [] { if (ui_ready()) ImGui::EndMenu(); });
 
     ui.set_function("open_popup", [](sol::object id) {
-        if (ui_ready()) ImGui::OpenPopup(id.as<std::string>().c_str());
+        if (ui_ready()) ImGui::OpenPopup(id.as<string>().c_str());
     });
     ui.set_function("open_popup_on_item_click", [](sol::object id,
                                                    sol::optional<int> popup_flags) {
         if (ui_ready()) ImGui::OpenPopupOnItemClick(
-            id.as<std::string>().c_str(),
+            id.as<string>().c_str(),
             static_cast<ImGuiPopupFlags>(popup_flags.value_or(1)));  // 1 = right mouse button
     });
     ui.set_function("begin_popup", [](sol::object id, sol::optional<int> flags) {
-        return ui_ready() && ImGui::BeginPopup(id.as<std::string>().c_str(),
+        return ui_ready() && ImGui::BeginPopup(id.as<string>().c_str(),
                                                static_cast<ImGuiWindowFlags>(flags.value_or(0)));
     });
     ui.set_function("end_popup", [] { if (ui_ready()) ImGui::EndPopup(); });
@@ -786,7 +788,7 @@ void register_all(sol::state& lua)
         if (ui_ready()) ImGui::CloseCurrentPopup();
     });
     ui.set_function("is_popup_open", [](sol::object id, sol::optional<int> flags) {
-        return ui_ready() && ImGui::IsPopupOpen(id.as<std::string>().c_str(),
+        return ui_ready() && ImGui::IsPopupOpen(id.as<string>().c_str(),
                                                 static_cast<ImGuiPopupFlags>(flags.value_or(0)));
     });
 
@@ -795,17 +797,17 @@ void register_all(sol::state& lua)
     });
     ui.set_function("end_tooltip", [] { if (ui_ready()) ImGui::EndTooltip(); });
     ui.set_function("set_item_tooltip", [](sol::object s) {
-        if (ui_ready()) ImGui::SetItemTooltip("%s", s.as<std::string>().c_str());
+        if (ui_ready()) ImGui::SetItemTooltip("%s", s.as<string>().c_str());
     });
 
     // -- tab bar -----------------------------------------------------------------------
     ui.set_function("begin_tab_bar", [](sol::object id, sol::optional<int> flags) {
-        return ui_ready() && ImGui::BeginTabBar(id.as<std::string>().c_str(),
+        return ui_ready() && ImGui::BeginTabBar(id.as<string>().c_str(),
                                                 static_cast<ImGuiTabBarFlags>(flags.value_or(0)));
     });
     ui.set_function("end_tab_bar", [] { if (ui_ready()) ImGui::EndTabBar(); });
     ui.set_function("begin_tab_item", [](sol::object label, sol::optional<int> flags) {
-        return ui_ready() && ImGui::BeginTabItem(label.as<std::string>().c_str(), nullptr,
+        return ui_ready() && ImGui::BeginTabItem(label.as<string>().c_str(), nullptr,
                                                  static_cast<ImGuiTabItemFlags>(flags.value_or(0)));
     });
     ui.set_function("end_tab_item", [] { if (ui_ready()) ImGui::EndTabItem(); });
@@ -816,7 +818,7 @@ void register_all(sol::state& lua)
                                       sol::optional<double> outer_h,
                                       sol::optional<int> flags) {
         if (!ui_ready()) return false;
-        return ImGui::BeginTable(id.as<std::string>().c_str(), obj_int(columns),
+        return ImGui::BeginTable(id.as<string>().c_str(), obj_int(columns),
                                  static_cast<ImGuiTableFlags>(flags.value_or(0)),
                                  ImVec2(static_cast<float>(outer_w.value_or(0)),
                                         static_cast<float>(outer_h.value_or(0))));
@@ -839,7 +841,7 @@ void register_all(sol::state& lua)
     });
 
     // -- io / clipboard ---------------------------------------------------------------------
-    sol::table io = lua.create_table();
+    auto io = lua.create_table();
     io.set_function("delta_time", [] {
         return ui_ready() ? static_cast<double>(ImGui::GetIO().DeltaTime) : 0.0;
     });
@@ -873,20 +875,20 @@ void register_all(sol::state& lua)
     ui["io"] = io;
 
     ui.set_function("set_clipboard_text", [](sol::object s) {
-        if (ui_ready()) ImGui::SetClipboardText(s.as<std::string>().c_str());
+        if (ui_ready()) ImGui::SetClipboardText(s.as<string>().c_str());
     });
     ui.set_function("get_clipboard_text", [] {
-        return ui_ready() ? std::string(ImGui::GetClipboardText() ? ImGui::GetClipboardText() : "")
-                          : std::string();
+        return ui_ready() ? string(ImGui::GetClipboardText() ? ImGui::GetClipboardText() : "")
+                          : string();
     });
 
     // -- constant tables ---------------------------------------------------------------
-    sol::table key = lua.create_table();
+    auto key = lua.create_table();
     for (const auto& [name, k] : key_names())
         key[name] = static_cast<int>(k);
     ui["key"] = key;
 
-    sol::table col = lua.create_table();
+    auto col = lua.create_table();
     col["text"] = ImGuiCol_Text;                    col["text_disabled"] = ImGuiCol_TextDisabled;
     col["text_link"] = ImGuiCol_TextLink;           col["text_selected_bg"] = ImGuiCol_TextSelectedBg;
     col["window_bg"] = ImGuiCol_WindowBg;           col["child_bg"] = ImGuiCol_ChildBg;
@@ -925,7 +927,7 @@ void register_all(sol::state& lua)
     col["dock_space_bg"] = ImGuiCol_DockingEmptyBg; col["dock_space_preview"] = ImGuiCol_DockingPreview;
     ui["col"] = col;
 
-    sol::table sv = lua.create_table();
+    auto sv = lua.create_table();
     sv["alpha"] = ImGuiStyleVar_Alpha;                    sv["disabled_alpha"] = ImGuiStyleVar_DisabledAlpha;
     sv["window_padding"] = ImGuiStyleVar_WindowPadding;   sv["window_rounding"] = ImGuiStyleVar_WindowRounding;
     sv["window_border_size"] = ImGuiStyleVar_WindowBorderSize;
@@ -955,7 +957,7 @@ void register_all(sol::state& lua)
     sv["tree_lines_rounding"] = ImGuiStyleVar_TreeLinesRounding;
     ui["style_var"] = sv;
 
-    sol::table wf = lua.create_table();
+    auto wf = lua.create_table();
     wf["none"] = ImGuiWindowFlags_None;
     wf["no_title_bar"] = ImGuiWindowFlags_NoTitleBar;
     wf["no_resize"] = ImGuiWindowFlags_NoResize;
@@ -980,7 +982,7 @@ void register_all(sol::state& lua)
     wf["modal"] = ImGuiWindowFlags_Modal;
     ui["window_flags"] = wf;
 
-    sol::table cf = lua.create_table();
+    auto cf = lua.create_table();
     cf["none"] = ImGuiChildFlags_None;
     cf["border"] = ImGuiChildFlags_Border;
     cf["borders"] = ImGuiChildFlags_Borders;
@@ -994,7 +996,7 @@ void register_all(sol::state& lua)
     cf["nav_flattened"] = ImGuiChildFlags_NavFlattened;
     ui["child_flags"] = cf;
 
-    sol::table itf = lua.create_table();
+    auto itf = lua.create_table();
     itf["chars_decimal"] = ImGuiInputTextFlags_CharsDecimal;
     itf["chars_hexadecimal"] = ImGuiInputTextFlags_CharsHexadecimal;
     itf["chars_uppercase"] = ImGuiInputTextFlags_CharsUppercase;
@@ -1017,19 +1019,19 @@ void register_all(sol::state& lua)
     itf["callback_edit"] = ImGuiInputTextFlags_CallbackEdit;
     ui["input_text_flags"] = itf;
 
-    sol::table cond = lua.create_table();
+    auto cond = lua.create_table();
     cond["none"] = ImGuiCond_None;             cond["always"] = ImGuiCond_Always;
     cond["once"] = ImGuiCond_Once;             cond["first_use_ever"] = ImGuiCond_FirstUseEver;
     cond["appearing"] = ImGuiCond_Appearing;
     ui["cond"] = cond;
 
-    sol::table dir = lua.create_table();
+    auto dir = lua.create_table();
     dir["none"] = ImGuiDir_None;   dir["left"] = ImGuiDir_Left;
     dir["right"] = ImGuiDir_Right; dir["up"] = ImGuiDir_Up;
     dir["down"] = ImGuiDir_Down;
     ui["dir"] = dir;
 
-    sol::table tnf = lua.create_table();
+    auto tnf = lua.create_table();
     tnf["leaf"] = ImGuiTreeNodeFlags_Leaf;        tnf["framed"] = ImGuiTreeNodeFlags_Framed;
     tnf["allow_item_overlap"] = ImGuiTreeNodeFlags_AllowItemOverlap;
     tnf["no_tree_push_on_open"] = ImGuiTreeNodeFlags_NoTreePushOnOpen;

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Generate wmtk.d.lua — EmmyLua/LuaLS annotations for the wmtk Lua API.
 
-Parses the sol2 registration calls in wmtk/bind.cpp and wmtk/imgui_bind.cpp
+Parses the sol2 registration calls in src/bind.cpp, src/patch_asm.cpp and
+src/imgui_bind.cpp
 (set_function / create_table_with / table aliases / constant tables) and emits
 a .lua stub file that lua-language-server can index for completion, hover and
 diagnostics.
@@ -17,7 +18,11 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CPP_FILES = [ROOT / "wmtk" / "bind.cpp", ROOT / "wmtk" / "imgui_bind.cpp"]
+CPP_FILES = [
+    ROOT / "src" / "bind.cpp",
+    ROOT / "src" / "patch_asm.cpp",
+    ROOT / "src" / "imgui_bind.cpp",
+]
 IMGUI_H = ROOT / "dependencies" / "imgui" / "imgui" / "imgui.h"
 DEFAULT_OUT = ROOT / "wmtk.d.lua"
 
@@ -147,7 +152,13 @@ def map_cpp_type(t):
     if m:
         opt = True
         t = m.group(1).strip()
-    if "std::string" in t or "const char*" in t or "char *" in t or "const char *" in t:
+    if (
+        "std::string" in t
+        or re.search(r"\bstring\b", t)
+        or "const char*" in t
+        or "char *" in t
+        or "const char *" in t
+    ):
         ty = "string"
     elif re.search(r"\bbool\b", t):
         ty = "boolean"
@@ -419,6 +430,7 @@ def infer_expr_type(expr):
         return ["boolean"]
     if (
         "std::string" in e
+        or re.search(r"\bstring\b", e)
         or "hex_bytes" in e
         or ".c_str()" in e
         or "pack_u32" in e

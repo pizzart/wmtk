@@ -50,6 +50,9 @@
 #include "addr.h"
 #include "backward.hpp"
 #include "bind.h"
+#include "hooks.h"
+
+using std::string;
 
 // Forward declare message handler from imgui_impl_win32.cpp
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd,
@@ -116,12 +119,12 @@ void wmtk_dump_stack(HANDLE hThread, DWORD tid, CONTEXT *ctx, int max_frames) {
     sym->SizeOfStruct = sizeof(SYMBOL_INFO);
     sym->MaxNameLen = 255;
     DWORD64 disp = 0;
-    std::string name;
+    string name;
     if (SymFromAddr(GetCurrentProcess(), pc, &disp, sym))
       name = sym->Name;
     IMAGEHLP_MODULE64 mod{};
     mod.SizeOfStruct = sizeof(mod);
-    std::string modname;
+    string modname;
     uintptr_t rva = 0;
     if (SymGetModuleInfo64(GetCurrentProcess(), pc, &mod)) {
       modname = mod.ModuleName;
@@ -148,7 +151,7 @@ LONG WINAPI wmtk_unhandled_filter(EXCEPTION_POINTERS *ep) {
 
   IMAGEHLP_MODULE64 mod{};
   mod.SizeOfStruct = sizeof(mod);
-  std::string where;
+  string where;
   if (SymGetModuleInfo64(GetCurrentProcess(), (DWORD64)er->ExceptionAddress,
                          &mod)) {
     char buf[128];
@@ -194,8 +197,8 @@ sol::state &theLua() {
   return lua;
 }
 
-std::string lua_stack_args_to_string(lua_State *L, int first) {
-  std::string message;
+string lua_stack_args_to_string(lua_State *L, int first) {
+  string message;
   int n = lua_gettop(L);
   for (int i = first; i <= n; ++i) {
     if (i > first)
@@ -294,13 +297,13 @@ void wmtk_init_logging_and_lua() {
 // Script loading (mods/*.lua)
 // ---------------------------------------------------------------------------
 
-std::string wide_to_utf8(const wchar_t *w) {
+string wide_to_utf8(const wchar_t *w) {
   if (w == nullptr)
     return {};
   int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
   if (n <= 1)
     return {};
-  std::string s(static_cast<size_t>(n - 1), '\0');
+  auto s = string(static_cast<size_t>(n - 1), '\0');
   WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
   return s;
 }
@@ -313,8 +316,8 @@ std::wstring join_path(const std::wstring &dir, const wchar_t *name) {
   return dir + L"\\" + name;
 }
 
-std::vector<std::string> command_line_args() {
-  std::vector<std::string> args;
+std::vector<string> command_line_args() {
+  std::vector<string> args;
   int wargc = 0;
   LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
   if (wargv != nullptr) {
@@ -325,9 +328,9 @@ std::vector<std::string> command_line_args() {
   return args;
 }
 
-bool run_lua_file(const std::string &path) {
+bool run_lua_file(const string &path) {
   sol::state &lua = theLua();
-  sol::protected_function_result result = lua.safe_script_file(path);
+  auto result = lua.safe_script_file(path);
   if (!result.valid()) {
     sol::error err = result;
     SPDLOG_ERROR("wmtk: {}: {}", path, err.what());
@@ -348,10 +351,10 @@ bool run_lua_file(const std::string &path) {
 // and cycles only warn — the mod still loads.
 // ---------------------------------------------------------------------------
 
-std::string mod_stem_of(const std::string &filename) {
+string mod_stem_of(const string &filename) {
   // strip a trailing ".lua" (any case) if present
   if (filename.size() > 4) {
-    std::string tail = filename.substr(filename.size() - 4);
+    auto tail = filename.substr(filename.size() - 4);
     for (auto &c : tail)
       c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     if (tail == ".lua")
@@ -362,9 +365,9 @@ std::string mod_stem_of(const std::string &filename) {
 
 // Run `path` in a sandbox env (__index = real globals) purely to read the
 // global _META.deps list. Returns dep names (normalized, deduped).
-std::vector<std::string> read_mod_deps(const std::string &path,
-                                       const std::string &name) {
-  std::vector<std::string> deps;
+std::vector<string> read_mod_deps(const string &path,
+                                       const string &name) {
+  std::vector<string> deps;
   lua_State *L = theLua().lua_state();
 
   if (luaL_loadfile(L, path.c_str()) != LUA_OK) {
@@ -410,7 +413,7 @@ std::vector<std::string> read_mod_deps(const std::string &path,
       for (lua_Integer i = 1; i <= n; ++i) {
         lua_rawgeti(L, -1, static_cast<int>(i));
         if (lua_isstring(L, -1)) {
-          std::string dep = mod_stem_of(lua_tostring(L, -1));
+          auto dep = mod_stem_of(lua_tostring(L, -1));
           if (std::find(deps.begin(), deps.end(), dep) == deps.end())
             deps.push_back(dep);
         } else {
@@ -428,13 +431,13 @@ std::vector<std::string> read_mod_deps(const std::string &path,
 }
 
 struct mod_node {
-  std::string name; // file stem
-  std::string path; // full utf8 path
+  string name; // file stem
+  string path; // full utf8 path
   std::vector<int> deps; // indices into the nodes vector (resolved deps only)
 };
 
 void load_mods_directory(const std::wstring &mods_dir_w) {
-  std::string mods_dir = wide_to_utf8(mods_dir_w.c_str());
+  auto mods_dir = wide_to_utf8(mods_dir_w.c_str());
 
   WIN32_FIND_DATAW fd;
   std::wstring pattern = join_path(mods_dir_w, L"*");
@@ -465,15 +468,15 @@ void load_mods_directory(const std::wstring &mods_dir_w) {
 
   // Build the mod list (alphabetical base order) and resolve _META deps.
   std::vector<mod_node> nodes;
-  std::unordered_map<std::string, int> by_name;
+  std::unordered_map<string, int> by_name;
   for (const auto &f : files) {
-    const std::string full = wide_to_utf8(join_path(mods_dir_w, f.c_str()).c_str());
-    const std::string name = mod_stem_of(wide_to_utf8(f.c_str()));
+    const auto full = wide_to_utf8(join_path(mods_dir_w, f.c_str()).c_str());
+    const auto name = mod_stem_of(wide_to_utf8(f.c_str()));
     by_name[name] = static_cast<int>(nodes.size());
     nodes.push_back({name, full, {}});
   }
   for (size_t i = 0; i < nodes.size(); ++i) {
-    for (const std::string &dep : read_mod_deps(nodes[i].path, nodes[i].name)) {
+    for (const auto &dep : read_mod_deps(nodes[i].path, nodes[i].name)) {
       auto it = by_name.find(dep);
       if (it == by_name.end()) {
         SPDLOG_WARN("wmtk: mod '{}' depends on '{}', which is not installed; "
@@ -488,14 +491,14 @@ void load_mods_directory(const std::wstring &mods_dir_w) {
   // Topological sort (deps first). A dependency cycle warns and the
   // back-edge is ignored so every mod still loads.
   std::vector<int> order;
-  std::vector<int> state(nodes.size(), 0); // 0 unvisited, 1 on stack, 2 done
+  auto state = std::vector<int>(nodes.size(), 0); // 0 unvisited, 1 on stack, 2 done
   std::vector<int> stack;
   std::function<void(int)> visit = [&](int i) {
     state[i] = 1;
     stack.push_back(i);
     for (int d : nodes[i].deps) {
       if (state[d] == 1) {
-        std::string cycle;
+        string cycle;
         for (auto it = std::find(stack.begin(), stack.end(), d);
              it != stack.end(); ++it) {
           if (!cycle.empty())
@@ -518,7 +521,7 @@ void load_mods_directory(const std::wstring &mods_dir_w) {
       visit(static_cast<int>(i));
 
   {
-    std::string names;
+    string names;
     for (int i : order) {
       if (!names.empty())
         names += ", ";
@@ -544,8 +547,8 @@ void ensure_scripts_loaded() {
   sol::state &lua = theLua();
 
   // Pass command-line args to a Lua global (scripts may inspect it).
-  std::vector<std::string> args = command_line_args();
-  sol::table argt = lua.create_table();
+  auto args = command_line_args();
+  auto argt = lua.create_table();
   for (size_t i = 0; i < args.size(); ++i)
     argt[i + 1] = args[i];
   lua["arg"] = argt;
@@ -948,7 +951,7 @@ static const char *const kTscCommands[] = {"ACtivateGamePlayer",
                                            "VOID",
                                            "WinCurrentMission"};
 
-static bool prefix_match_ci(const char *s, const std::string &prefix) {
+static bool prefix_match_ci(const char *s, const string &prefix) {
   size_t i = 0;
   for (; i < prefix.size() && s[i]; ++i) {
     char a = s[i], b = prefix[i];
@@ -974,15 +977,16 @@ struct Console {
   ImGuiTextFilter Filter;
   bool AutoScroll;
   bool ScrollToBottom;
+  int LogLevel = spdlog::level::info; // spdlog::level::level_enum value
   int CompletionKind; // 0 none, 1 TSC, 2 Lua
-  std::vector<std::string> CandidateStore;
+  std::vector<string> CandidateStore;
   bool CompletionPopupOpen = false;
   int CompletionTarget = 0; // 1 TSC, 2 Lua
   int CompletionClicked = -1;
   int CompletionActiveIdx = -1;
   bool CompletionSelectionChanged = false;
-  std::string CompletionPrefix;
-  std::string CompletionSuffix;
+  string CompletionPrefix;
+  string CompletionSuffix;
   ImVec2 CompletionPos = ImVec2(0, 0);
   bool CompletionHasPos = false;
   bool CompletionRefocus = false;
@@ -1015,11 +1019,12 @@ struct Console {
   }
 
   // Collect Lua global/table member names matching `word` (dotted path).
-  void CollectLuaCandidates(const std::string &word) {
+  void CollectLuaCandidates(const string &word) {
     CandidateStore.clear();
-    std::string base, prefix = word;
+    string base;
+    auto prefix = word;
     size_t dot = word.rfind('.');
-    if (dot != std::string::npos) {
+    if (dot != string::npos) {
       base = word.substr(0, dot);
       prefix = word.substr(dot + 1);
     }
@@ -1028,25 +1033,24 @@ struct Console {
       size_t pos = 0;
       while (true) {
         size_t d = base.find('.', pos);
-        std::string seg =
-            base.substr(pos, d == std::string::npos ? d : d - pos);
+        auto seg = base.substr(pos, d == string::npos ? d : d - pos);
         if (!scope.is<sol::table>())
           return;
         scope = scope.as<sol::table>()[seg.c_str()];
         if (!scope.valid() || scope.get_type() == sol::type::nil)
           return;
-        if (d == std::string::npos)
+        if (d == string::npos)
           break;
         pos = d + 1;
       }
     }
     if (!scope.is<sol::table>())
       return;
-    sol::table t = scope.as<sol::table>();
+    auto t = scope.as<sol::table>();
     for (auto &kv : t) {
-      if (!kv.first.is<std::string>())
+      if (!kv.first.is<string>())
         continue;
-      std::string key = kv.first.as<std::string>();
+      auto key = kv.first.as<string>();
       if (!prefix_match_ci(key.c_str(), prefix))
         continue;
       CandidateStore.push_back(base.empty() ? key : base + "." + key);
@@ -1054,38 +1058,38 @@ struct Console {
   }
 
   // Resolve a dotted Lua name against the globals (invalid object on miss).
-  sol::object LuaResolveName(const std::string &name) {
+  sol::object LuaResolveName(const string &name) {
     sol::object scope = theLua().globals();
     size_t pos = 0;
     while (true) {
       size_t d = name.find('.', pos);
-      std::string seg = name.substr(pos, d == std::string::npos ? d : d - pos);
+      auto seg = name.substr(pos, d == string::npos ? d : d - pos);
       if (!scope.is<sol::table>())
         return sol::object();
       scope = scope.as<sol::table>()[seg.c_str()];
       if (!scope.valid() || scope.get_type() == sol::type::nil)
         return sol::object();
-      if (d == std::string::npos)
+      if (d == string::npos)
         return scope;
       pos = d + 1;
     }
   }
 
   // Completion suffix decides: table -> ".", function -> "()", else " ".
-  bool LuaNameIsTable(const std::string &name) {
-    sol::object o = LuaResolveName(name);
+  bool LuaNameIsTable(const string &name) {
+    auto o = LuaResolveName(name);
     return o.valid() && o.is<sol::table>();
   }
 
-  bool LuaNameIsFunction(const std::string &name) {
-    sol::object o = LuaResolveName(name);
+  bool LuaNameIsFunction(const string &name) {
+    auto o = LuaResolveName(name);
     return o.valid() && o.is<sol::function>();
   }
 
   void ApplyCompletionCandidate(int idx) {
     if (idx < 0 || idx >= static_cast<int>(CandidateStore.size()))
       return;
-    const std::string &cand = CandidateStore[idx];
+    const auto &cand = CandidateStore[idx];
     const char *sep = " ";
     CompletionCursorPos = -1;
     if (CompletionTarget == 2 && LuaNameIsFunction(cand)) {
@@ -1097,7 +1101,7 @@ struct Console {
     } else if (CompletionTarget == 2 && LuaNameIsTable(cand)) {
       sep = ".";
     }
-    const std::string text = CompletionPrefix + cand + sep + CompletionSuffix;
+    const auto text = CompletionPrefix + cand + sep + CompletionSuffix;
     char *buf = (CompletionTarget == 1) ? TSCInputBuf : LuaInputBuf;
     const size_t cap =
         (CompletionTarget == 1) ? sizeof(TSCInputBuf) : sizeof(LuaInputBuf);
@@ -1111,11 +1115,11 @@ struct Console {
     CompletionRefocus = true;
   }
 
-  std::string GatherCompletionCandidates(const char *buf_begin,
+  string GatherCompletionCandidates(const char *buf_begin,
                                          const char *word_start,
                                          const char *word_end) {
     CandidateStore.clear();
-    std::string word(word_start, word_end);
+    auto word = string(word_start, word_end);
     if (CompletionKind == 1) {
       // TSC: only complete the first word (command name)
       if (word_start == buf_begin)
@@ -1190,6 +1194,19 @@ struct Console {
     if (ImGui::BeginPopup("Options")) {
       ImGui::Checkbox("Auto-scroll", &AutoScroll);
       ImGui::Checkbox("Log TSC Commands", &g_log_tsc_commands);
+      static const char *kLogLevelNames[] = {"trace",   "debug", "info",
+                                             "warn",    "err",   "critical",
+                                             "off"};
+      ImGui::Text("Log level");
+      ImGui::PushItemWidth(180.0f);
+      if (ImGui::SliderInt("##LogLevel", &LogLevel, 0, 6)) {
+        if (auto logger = spdlog::get("wmtk_logger"))
+          logger->set_level(
+              static_cast<spdlog::level::level_enum>(LogLevel));
+      }
+      ImGui::PopItemWidth();
+      ImGui::SameLine();
+      ImGui::TextUnformatted(kLogLevelNames[LogLevel]);
       ImGui::EndPopup();
     }
 
@@ -1356,12 +1373,12 @@ struct Console {
           } else {
             // Print each non-nil return value (function calls /
             // expressions); statements simply yield nothing.
-            for (sol::object obj : result) {
+            for (auto obj : result) {
               if (obj.get_type() == sol::type::nil)
                 continue;
               sol::object ts = lua["tostring"](obj);
               SPDLOG_INFO("{}",
-                          ts.is<std::string>() ? ts.as<std::string>() : "?");
+                          ts.is<string>() ? ts.as<string>() : "?");
             }
           }
         }
@@ -1492,7 +1509,7 @@ struct Console {
       if (CompletionPopupOpen && CompletionTarget == CompletionKind &&
           CompletionActiveIdx >= 0 &&
           CompletionActiveIdx < static_cast<int>(CandidateStore.size())) {
-        const std::string &cand = CandidateStore[CompletionActiveIdx];
+        const auto &cand = CandidateStore[CompletionActiveIdx];
         data->DeleteChars((int)(word_start - data->Buf),
                           (int)(word_end - word_start));
         data->InsertChars(data->CursorPos, cand.c_str());
@@ -1517,11 +1534,10 @@ struct Console {
       CompletionPopupOpen = false;
       CompletionHasPos = false;
       CompletionRefocus = false;
-      std::string word_str =
-          GatherCompletionCandidates(data->Buf, word_start, word_end);
+      auto word_str = GatherCompletionCandidates(data->Buf, word_start, word_end);
 
       ImVector<const char *> candidates;
-      for (const std::string &s : CandidateStore)
+      for (const auto &s : CandidateStore)
         candidates.push_back(s.c_str());
 
       if (candidates.Size == 0) {
@@ -1704,8 +1720,8 @@ void lua_frame_tick(double dt) {
   // so a command burst can't stall the frame; the rest drain on subsequent
   // frames. Each command is logged to the console when "Log TSC Commands"
   // is enabled and also delivered to wmtk.hooks.on_command(cmd) for mods.
-  std::string cmd;
-  for (int i = 0; i < 256 && wmtk_bind::pop_tsc_command(cmd); ++i) {
+  string cmd;
+  for (int i = 0; i < 256 && wmtk_hooks::pop_tsc_command(cmd); ++i) {
     if (g_log_tsc_commands)
       SPDLOG_INFO("tsc> {}", cmd);
     call_lua("on_command", cmd.c_str());

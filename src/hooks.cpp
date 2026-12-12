@@ -18,8 +18,19 @@
 
 #include <spdlog/spdlog.h>
 
+#include <deque>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <tlhelp32.h>
+
 #include "addr.h"
 #include "hooks.h"
+#include "mem.h"
+#include "patch_asm.h"
+
+using std::string;
 
 // Implemented in wmtk.cpp
 void wmtk_frame();                    // called from the Present hook
@@ -361,11 +372,181 @@ DWORD WINAPI init_thread_proc(LPVOID)
 
 } // namespace
 
+
+// ---------------------------------------------------------------------------
+// TSC command hook — observes EVERY command line that reaches the engine's
+// script-command parser sub_476580 (see install_tsc_command_hook below).
+// Moved here from bind.cpp: like the DX9 hooks, it patches the game process
+// and feeds the frame loop (wmtk.cpp drains pop_tsc_command()).
+// ---------------------------------------------------------------------------
+
+namespace wmtk_hooks {
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// TSC command hook — observes EVERY command line that reaches the engine's
+// script-command parser sub_476580 (VA 0x476580, thiscall:
+// ecx = tsc_state, [esp+4] = cmd string, [esp+8] = flags).
+//
+// Both wmtk.exec (exec_script) and wmtk.exec_console (ConsoleInterp ->
+// sub_4e1000 -> sub_476ac0 -> sub_476580) funnel through this one function,
+// along with every mission/TSC script emitter, so a single site covers all
+// command sources.
+//
+// A JMP inside sub_476580 redirects through a code cave that calls
+// tsc_observe_cmd(edi) — edi is the cmd pointer the engine itself just
+// loaded. The string is queued; wmtk.cpp drains it into the console log
+// ("tsc> ...", gated by the "Log TSC Commands" option) and into
+// wmtk.hooks.on_command(cmd) for mods.
+// ---------------------------------------------------------------------------
+
+std::deque<string> g_tsc_cmd_queue;
+std::mutex g_tsc_cmd_mutex;
+bool g_tsc_cmd_hook_installed = false;
+
+void tsc_observe_cmd(const char *cmd) {
+  if (cmd == nullptr || *cmd == '\0')
+    return;
+  std::lock_guard<std::mutex> lock(g_tsc_cmd_mutex);
+  if (g_tsc_cmd_queue.size() >= 4096)
+    g_tsc_cmd_queue.pop_front();
+  g_tsc_cmd_queue.emplace_back(cmd);
+}
+
+
+} // namespace
+
+void install_tsc_command_hook() {
+  if (g_tsc_cmd_hook_installed)
+    return;
+  we::resolve_exe_module();
+  if (we::g_exe_module == nullptr)
+    return;
+
+  // Hook INSIDE sub_476580 at 0x4765b4 — right after the function itself has
+  // loaded EDI = cmd pointer (MOV EDI,[ESP+0x4018] at 0x4765ad). At this
+  // point EDI is guaranteed to be the command string and the 16KB stack
+  // frame is established, so the stub never depends on caller arg layout.
+  //
+  // Patched bytes (exactly 5, one JMP):
+  //   8B C7    MOV EAX,EDI
+  //   8D 50 01 LEA EDX,[EAX+1]        ; strlen-loop setup
+  // Resume at 0x4765b9 (LEA ESP,[ESP] alignment nop).
+  const uintptr_t site = reinterpret_cast<uintptr_t>(we::at(0x4765b4));
+
+  // Already patched (e.g. a previous install attempt succeeded).
+  uint8_t b0 = 0;
+  if (mem_read<uint8_t>(site, b0) && b0 == 0xE9) {
+    g_tsc_cmd_hook_installed = true;
+    return;
+  }
+
+  uint32_t w0 = 0;
+  if (!mem_read<uint32_t>(site, w0) || w0 != 0x508DC78B ||
+      !mem_read<uint8_t>(site + 4, b0) || b0 != 0x01) {
+    SPDLOG_WARN("wmtk: tsc hook site bytes unexpected at 0x{:08X}", site);
+    return;
+  }
+
+  const uintptr_t cave = patch_asm::find_code_cave(64);
+  if (cave == 0) {
+    SPDLOG_WARN("wmtk: tsc hook: no code cave");
+    return;
+  }
+
+  // Cave stub — calls tsc_observe_cmd(edi) with a realigned stack, then
+  // replays the two relocated instructions and jumps back.
+  //
+  //   55                push ebp
+  //   8B EC             mov ebp,esp
+  //   83 E4 F0          and esp,-16        ; dynamic realign (4-byte ABI)
+  //   83 EC 0C          sub esp,0xC
+  //   57                push edi            ; arg = cmd
+  //   B8 <observe>      mov eax,imm32
+  //   FF D0             call eax            ; callee sees esp%16==12
+  //   C9                leave               ; esp/ebp restored exactly
+  //   8B C7             mov eax,edi         ; replay relocated insns
+  //   8D 50 01          lea edx,[eax+1]
+  //   E9 <rel32>        jmp site+5
+  const uintptr_t observe = reinterpret_cast<uintptr_t>(&tsc_observe_cmd);
+  string code;
+  code += "\x55";                                            // push ebp
+  code += "\x8B\xEC";                                        // mov ebp,esp
+  code += "\x83\xE4\xF0";                                    // and esp,-16
+  code += "\x83\xEC\x0C";                                    // sub esp,0xC
+  code += "\x57";                                            // push edi (arg)
+  code += patch_asm::encode_mov_imm(0, static_cast<uint32_t>(observe)); // mov eax,imm32
+  code += "\xFF\xD0";                                        // call eax
+  code += "\xC9";                                            // leave
+  code += "\x8B\xC7";                                        // mov eax,edi
+  code += "\x8D\x50\x01";                                    // lea edx,[eax+1]
+  code += patch_asm::encode_jmp(cave + code.size(), site + 5);          // jmp back
+
+  if (!patch_asm::protect_write(cave, code.data(), code.size())) {
+    SPDLOG_WARN("wmtk: tsc hook: cave write failed");
+    return;
+  }
+
+  // The site patch is a non-atomic 5-byte write — suspend the other threads
+  // briefly so none can execute a half-written JMP.
+  std::vector<HANDLE> held;
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+  if (snap != INVALID_HANDLE_VALUE) {
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    const DWORD self = GetCurrentThreadId();
+    const DWORD pid = GetCurrentProcessId();
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+      if (te.th32OwnerProcessID == pid && te.th32ThreadID != self) {
+        HANDLE h = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+        if (h != nullptr) {
+          if (SuspendThread(h) != static_cast<DWORD>(-1))
+            held.push_back(h);
+          else
+            CloseHandle(h);
+        }
+      }
+    }
+    CloseHandle(snap);
+  }
+
+  const bool ok = patch_asm::protect_write(site, patch_asm::encode_jmp(site, cave).data(), 5);
+
+  for (HANDLE h : held) {
+    ResumeThread(h);
+    CloseHandle(h);
+  }
+
+  if (!ok) {
+    SPDLOG_WARN("wmtk: tsc hook: site write failed");
+    return;
+  }
+
+  g_tsc_cmd_hook_installed = true;
+  SPDLOG_DEBUG("wmtk: tsc command hook installed site=0x{:08X} cave=0x{:08X}",
+               site, cave);
+}
+
+// Pop the next command observed by the cave stub (main thread only).
+// Returns false when nothing new arrived since the last call.
+bool pop_tsc_command(string &out) {
+  std::lock_guard<std::mutex> lock(g_tsc_cmd_mutex);
+  if (g_tsc_cmd_queue.empty())
+    return false;
+  out = std::move(g_tsc_cmd_queue.front());
+  g_tsc_cmd_queue.pop_front();
+  return true;
+}
+
+
+} // namespace wmtk_hooks
+
 // ---------------------------------------------------------------------------
 // dllmain / exports
 // ---------------------------------------------------------------------------
 
-// Exported via wmtk/dinput8.def (undecorated name for the game's import).
+// Exported via src/dinput8.def (undecorated name for the game's import).
 extern "C" HRESULT WINAPI DirectInput8Create(
     HINSTANCE hinst, DWORD dwVersion, REFIID riidltf, LPVOID* ppvOut, LPUNKNOWN punkOuter)
 {

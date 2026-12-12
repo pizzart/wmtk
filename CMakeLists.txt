@@ -53,14 +53,15 @@ add_subdirectory(dependencies)
 # DirectInput8Create to the real System32 dinput8.dll, then installs the
 # DX9/Lua hooks. Drop it next to WALL-E.exe.
 add_library(wmtk SHARED
-  wmtk/wmtk.cpp
-  wmtk/hooks.cpp
-  wmtk/bind.cpp
-  wmtk/imgui_bind.cpp
-  wmtk/dinput8.def
+  src/wmtk.cpp
+  src/hooks.cpp
+  src/bind.cpp
+  src/patch_asm.cpp
+  src/imgui_bind.cpp
+  src/dinput8.def
 )
 set_target_properties(wmtk PROPERTIES OUTPUT_NAME "dinput8" PREFIX "")
-target_include_directories(wmtk PRIVATE wmtk)
+target_include_directories(wmtk PRIVATE src)
 target_link_libraries(wmtk PUBLIC imgui spdlog libluajit sol2 DXSDK d3d9 dinput8 xinput dbghelp dwmapi)
 
 # Regenerate wmtk.d.lua (EmmyLua/LuaLS annotations) whenever the binding
@@ -71,7 +72,7 @@ if(Python3_Interpreter_FOUND)
 		OUTPUT ${CMAKE_SOURCE_DIR}/wmtk.d.lua
 		COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/gen_wmtk_d.py
 			-o ${CMAKE_SOURCE_DIR}/wmtk.d.lua
-		DEPENDS wmtk/bind.cpp wmtk/imgui_bind.cpp tools/gen_wmtk_d.py
+		DEPENDS src/bind.cpp src/patch_asm.cpp src/imgui_bind.cpp tools/gen_wmtk_d.py
 		COMMENT "Generating wmtk.d.lua (LuaLS annotations)"
 		VERBATIM)
 	add_custom_target(wmtk_lua_ls ALL DEPENDS ${CMAKE_SOURCE_DIR}/wmtk.d.lua)

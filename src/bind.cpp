@@ -45,41 +45,15 @@
 #include "addr.h"
 #include "bind.h"
 #include "imgui_bind.h"
+#include "hooks.h"
+#include "mem.h"
+#include "patch_asm.h"
 
 #include <tlhelp32.h>
 
+using std::string;
+
 namespace {
-
-uintptr_t as_addr(sol::object obj) {
-  // Accept integer or number; Lua numbers are doubles, addresses < 2^53.
-  if (obj.is<double>())
-    return static_cast<uintptr_t>(obj.as<double>());
-  if (obj.is<int64_t>())
-    return static_cast<uintptr_t>(obj.as<int64_t>());
-  return 0;
-}
-
-template <typename T> bool mem_read(uintptr_t addr, T &out) {
-  if (addr == 0)
-    return false;
-  MEMORY_BASIC_INFORMATION mbi{};
-  if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0 ||
-      mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-    return false;
-  memcpy(&out, reinterpret_cast<const void *>(addr), sizeof(T));
-  return true;
-}
-
-template <typename T> bool mem_write(uintptr_t addr, T value) {
-  if (addr == 0)
-    return false;
-  MEMORY_BASIC_INFORMATION mbi{};
-  if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0 ||
-      mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-    return false;
-  memcpy(reinterpret_cast<void *>(addr), &value, sizeof(T));
-  return true;
-}
 
 struct NamedAddress {
   const char *name;
@@ -151,18 +125,6 @@ uintptr_t named_addr(const char *name) {
 // pointer is validated with VirtualQuery before use.
 // ---------------------------------------------------------------------------
 
-bool region_ok(const void *p, size_t n) {
-  MEMORY_BASIC_INFORMATION mbi{};
-  if (VirtualQuery(p, &mbi, sizeof(mbi)) == 0)
-    return false;
-  if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-    return false;
-  const uintptr_t start = reinterpret_cast<uintptr_t>(p);
-  const uintptr_t end =
-      reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-  return start + n <= end;
-}
-
 constexpr uintptr_t kDialogAgentVfuncs[] = {
     0x632430, // BaseInGameDatas_G::vfunc_19
     0x6384d0, // FrontGlobalInGameData_G::vfunc_19 (resGIGD.tsc)
@@ -219,21 +181,6 @@ int clear_dialog_agents() {
   return cleared;
 }
 
-bool starts_with_ci(const std::string &s, const char *prefix) {
-  const size_t n = strlen(prefix);
-  if (s.size() < n)
-    return false;
-  for (size_t i = 0; i < n; ++i) {
-    const unsigned char a = static_cast<unsigned char>(s[i]);
-    const unsigned char b = static_cast<unsigned char>(prefix[i]);
-    const unsigned char la = (a >= 'A' && a <= 'Z') ? a + 32 : a;
-    const unsigned char lb = (b >= 'A' && b <= 'Z') ? b + 32 : b;
-    if (la != lb)
-      return false;
-  }
-  return true;
-}
-
 // ---------------------------------------------------------------------------
 // World detection — the engine's own way, no scanning, no caching.
 //
@@ -244,19 +191,6 @@ bool starts_with_ci(const std::string &s, const char *prefix) {
 //   name   = inline string at world + 0x2A
 // The menu is a world too: its name reads "MENU".
 // ---------------------------------------------------------------------------
-
-bool read_cstr(uintptr_t addr, size_t maxlen, std::string &out) {
-  if (addr == 0 || maxlen == 0)
-    return false;
-  out.clear();
-  for (size_t i = 0; i < maxlen; ++i) {
-    char c = 0;
-    if (!mem_read<char>(addr + i, c) || c == '\0')
-      return !out.empty();
-    out.push_back(c);
-  }
-  return !out.empty();
-}
 
 // The live world object (resolve of game_data+0x4d4), or 0 when no level is
 // loaded / the engine isn't up yet.
@@ -271,9 +205,9 @@ uintptr_t current_world_obj() {
   return we::resolve_handle(we::level(), &handle);
 }
 
-std::string current_world_impl() {
+string current_world_impl() {
   const uintptr_t obj = current_world_obj();
-  std::string nm;
+  string nm;
   if (obj != 0 && read_cstr(obj + 0x2a, 64, nm))
     return nm;
   return "";
@@ -500,7 +434,7 @@ void restore_spawn(const spawn_restore &r) {
 
 // Returns the number of player slots requested, or -1 on bad args/state.
 int teleport_impl(double x, double y, double z, sol::optional<int> slot,
-                         sol::optional<bool> set_spawn) {
+                  sol::optional<bool> set_spawn) {
   const int count = player_count_impl();
   if (count <= 0)
     return -1;
@@ -585,8 +519,8 @@ void tick_teleports() {
 // `world` is the streamed-world object that holds the per-slot player handle
 // array; `mid` is the player object for this slot inside it.
 sol::table debug_player_impl(sol::this_state ts, int slot0) {
-  sol::state_view lua(ts);
-  sol::table t = lua.create_table();
+  auto lua = sol::state_view(ts);
+  auto t = lua.create_table();
   t["ok"] = false;
   uintptr_t player = 0, mid = 0, agent = 0, entity = 0;
   if (!player_chain(slot0, player, mid, agent, entity))
@@ -603,7 +537,7 @@ sol::table debug_player_impl(sol::this_state ts, int slot0) {
   t["p4a4"] = static_cast<double>(p4a4);
 
   // "Current position" mirror globals used by camera/LOD/AI code.
-  sol::table mirror = lua.create_table();
+  auto mirror = lua.create_table();
   const uintptr_t posbase = reinterpret_cast<uintptr_t>(we::at(0x8f4968));
   for (int i = 0; i < 3; ++i) {
     float f = 0;
@@ -617,7 +551,7 @@ sol::table debug_player_impl(sol::this_state ts, int slot0) {
     // (the pattern used for dummy/spawn position reads in sub_613354).
     uint32_t t78 = 0;
     if (mem_read<uint32_t>(entity + 0x78, t78) && t78 != 0) {
-      sol::table tp = lua.create_table();
+      auto tp = lua.create_table();
       for (int i = 0; i < 3; ++i) {
         float f = 0;
         mem_read<float>(t78 + 0x30 + i * 4, f);
@@ -627,7 +561,7 @@ sol::table debug_player_impl(sol::this_state ts, int slot0) {
       t["ent_t_ptr"] = static_cast<double>(t78);
     }
     // Candidate B: floats directly at entity+0x30/0x34/0x38.
-    sol::table dp = lua.create_table();
+    auto dp = lua.create_table();
     for (int i = 0; i < 3; ++i) {
       float f = 0;
       mem_read<float>(entity + 0x30 + i * 4, f);
@@ -642,7 +576,7 @@ sol::table debug_player_impl(sol::this_state ts, int slot0) {
   uint32_t p4a8 = 0, node = 0;
   if (mem_read<uint32_t>(agent + 0x4a8, p4a8) && p4a8 != 0 &&
       mem_read<uint32_t>(p4a8 + 0x78, node) && node != 0) {
-    sol::table tp = lua.create_table();
+    auto tp = lua.create_table();
     for (int i = 0; i < 3; ++i) {
       float f = 0;
       mem_read<float>(node + 0x30 + i * 4, f);
@@ -651,7 +585,7 @@ sol::table debug_player_impl(sol::this_state ts, int slot0) {
     t["auth"] = tp;
     t["auth_node"] = static_cast<double>(node);
     // dump 0x60 bytes around the position for velocity/neighbor analysis
-    sol::table around = lua.create_table();
+    auto around = lua.create_table();
     for (int i = -8; i < 16; ++i) {
       float f = 0;
       mem_read<float>(node + 0x30 + i * 4, f);
@@ -663,186 +597,15 @@ sol::table debug_player_impl(sol::this_state ts, int slot0) {
   return t;
 }
 
-// ---------------------------------------------------------------------------
-// TSC command hook — observes EVERY command line that reaches the engine's
-// script-command parser sub_476580 (VA 0x476580, thiscall:
-// ecx = tsc_state, [esp+4] = cmd string, [esp+8] = flags).
-//
-// Both wmtk.exec (exec_script) and wmtk.exec_console (ConsoleInterp ->
-// sub_4e1000 -> sub_476ac0 -> sub_476580) funnel through this one function,
-// along with every mission/TSC script emitter, so a single site covers all
-// command sources.
-//
-// A JMP inside sub_476580 redirects through a code cave that calls
-// tsc_observe_cmd(edi) — edi is the cmd pointer the engine itself just
-// loaded. The string is queued; wmtk.cpp drains it into the console log
-// ("tsc> ...", gated by the "Log TSC Commands" option) and into
-// wmtk.hooks.on_command(cmd) for mods.
-// ---------------------------------------------------------------------------
-
-std::deque<std::string> g_tsc_cmd_queue;
-std::mutex g_tsc_cmd_mutex;
-bool g_tsc_cmd_hook_installed = false;
-
-void tsc_observe_cmd(const char *cmd) {
-  if (cmd == nullptr || *cmd == '\0')
-    return;
-  std::lock_guard<std::mutex> lock(g_tsc_cmd_mutex);
-  if (g_tsc_cmd_queue.size() >= 4096)
-    g_tsc_cmd_queue.pop_front();
-  g_tsc_cmd_queue.emplace_back(cmd);
-}
-
 } // namespace
 
-namespace {
-
-// ---------------------------------------------------------------------------
-// x86 patch encoding helpers (used by mods/patches.lua).
-// ---------------------------------------------------------------------------
-
-std::string pack_u32(int64_t n) {
-  const uint32_t v = static_cast<uint32_t>(n);
-  char b[4] = {static_cast<char>(v & 0xFF), static_cast<char>((v >> 8) & 0xFF),
-               static_cast<char>((v >> 16) & 0xFF),
-               static_cast<char>((v >> 24) & 0xFF)};
-  return std::string(b, 4);
-}
-
-std::string encode_jmp(uintptr_t site, uintptr_t target) {
-  return std::string(1, '\xE9') + pack_u32(static_cast<int64_t>(target) -
-                                           static_cast<int64_t>(site + 5));
-}
-
-std::string encode_jz(uintptr_t site, uintptr_t target) {
-  return std::string("\x0F\x84", 2) + pack_u32(static_cast<int64_t>(target) -
-                                               static_cast<int64_t>(site + 6));
-}
-
-std::string encode_jb(uintptr_t site, uintptr_t target) {
-  return std::string("\x0F\x82", 2) + pack_u32(static_cast<int64_t>(target) -
-                                                static_cast<int64_t>(site + 6));
-}
-
-// Register name -> encoding (eax=0, ecx=1, edx=2, ebx=3, esp=4, ebp=5,
-// esi=6, edi=7). Throws on an unknown name (surfaces as a Lua error).
-int reg_code(const std::string &name) {
-  static const char *kRegs[] = {"eax", "ecx", "edx", "ebx",
-                                "esp", "ebp", "esi", "edi"};
-  for (int i = 0; i < 8; ++i)
-    if (name == kRegs[i])
-      return i;
-  throw std::invalid_argument("wmtk.patch: unknown register '" + name + "'");
-}
-
-// ModRM (+ SIB/displacement) for [base+disp] with `reg` in the reg field.
-// esp base needs a SIB byte; ebp with disp 0 needs a disp8 of 0.
-std::string encode_modrm_mem(int reg, int base, int64_t disp) {
-  const bool needs_sib = (base == 4); // esp
-  int mod = 0;
-  std::string disp_bytes;
-  if (disp != 0 || base == 5) { // ebp cannot use mod=0
-    if (disp >= -128 && disp <= 127) {
-      mod = 1;
-      disp_bytes = std::string(1, static_cast<char>(disp));
-    } else {
-      mod = 2;
-      disp_bytes = pack_u32(disp);
-    }
-  }
-  std::string out(1, static_cast<char>((mod << 6) | (reg << 3) |
-                                       (needs_sib ? 4 : base)));
-  if (needs_sib)
-    out.push_back(char(0x24)); // scale=0, index=none, base=esp
-  out += disp_bytes;
-  return out;
-}
-
-// TEST r/m32, r32: reg field holds the source, r/m the destination.
-std::string encode_test_rr(int dst, int src) {
-  return std::string(1, '\x85') +
-         std::string(1, static_cast<char>(0xC0 | (src << 3) | dst));
-}
-
-// MOV r32, r/m32: reg field holds the destination, r/m the source.
-std::string encode_mov_rr(int dst, int src) {
-  return std::string(1, '\x8B') +
-         std::string(1, static_cast<char>(0xC0 | (dst << 3) | src));
-}
-
-std::string encode_mov_rm(int dst, int base, int64_t disp) {
-  return std::string(1, '\x8B') + encode_modrm_mem(dst, base, disp);
-}
-
-std::string encode_mov_mi(int base, int64_t disp, uint32_t imm) {
-  return std::string(1, '\xC7') + encode_modrm_mem(0, base, disp) +
-         pack_u32(static_cast<int64_t>(imm));
-}
-
-std::string encode_mov_imm(int reg, uint32_t imm) {
-  return std::string(1, static_cast<char>(0xB8 + reg)) +
-         pack_u32(static_cast<int64_t>(imm));
-}
-
-std::string encode_lea(int dst, int base, int64_t disp) {
-  return std::string(1, '\x8D') + encode_modrm_mem(dst, base, disp);
-}
-
-std::string encode_push(int reg) {
-  return std::string(1, static_cast<char>(0x50 + reg));
-}
-
-// add reg,imm — imm8 (83 /0) when it fits, imm32 (81 /0) otherwise.
-std::string encode_add_imm(int reg, int64_t imm) {
-  const std::string modrm(
-      1, static_cast<char>(0xC0 | reg)); // /0: reg field stays 0
-  if (imm >= -128 && imm <= 127)
-    return std::string(1, '\x83') + modrm +
-           std::string(1, static_cast<char>(imm));
-  return std::string(1, '\x81') + modrm + pack_u32(imm);
-}
-
-// cmp reg,imm32 — eax has a dedicated opcode (3D), others use 81 /7.
-std::string encode_cmp_imm(int reg, int64_t imm) {
-  if (reg == 0) // eax
-    return std::string(1, '=') + pack_u32(imm);
-  return std::string(1, '\x81') +
-         std::string(1, static_cast<char>(0xC0 | (7 << 3) | reg)) +
-         pack_u32(imm);
-}
-
-std::string encode_ret(sol::optional<int> imm16) {
-  if (!imm16.has_value())
-    return std::string(1, '\xC3');
-  const uint16_t v = static_cast<uint16_t>(imm16.value());
-  std::string out(1, '\xC2');
-  out.push_back(static_cast<char>(v & 0xFF));
-  out.push_back(static_cast<char>((v >> 8) & 0xFF));
-  return out;
-}
-
-std::string hex_bytes(const std::string &s) {
-  static const char *digits = "0123456789ABCDEF";
-  std::string out;
-  out.reserve(s.size() * 3);
-  for (size_t i = 0; i < s.size(); ++i) {
-    const unsigned char c = static_cast<unsigned char>(s[i]);
-    if (i != 0)
-      out.push_back(' ');
-    out.push_back(digits[c >> 4]);
-    out.push_back(digits[c & 0xF]);
-  }
-  return out;
-}
-
-} // namespace
 
 namespace wmtk_bind {
 
 namespace {
 
 struct ExecJob {
-  std::string cmd;
+  string cmd;
   bool console;
 };
 
@@ -901,103 +664,6 @@ void run_exec(const ExecJob &job) {
 bool exec_command(const char *cmd) { return queue_exec(cmd, false); }
 bool exec_console_command(const char *cmd) { return queue_exec(cmd, true); }
 
-// ---------------------------------------------------------------------------
-// Engine crash fix — SoundManager_Z::vfunc_6 (VA 0x4798b0).
-//
-// The sound thread resolves voice handles through the level handle table and
-// dereferences the result without a null check. World/split switches leave
-// stale voice handles -> AV at 0x4799e9 (MOV EDX,[ESI+0x130], ESI=0).
-//
-// Fix: redirect the 10-byte tail at 0x4799e5 (MOV ECX,[ESP+0xC] +
-// MOV EDX,[ESI+0x130]) through a code cave that treats ESI==0 like the
-// designed "not found" path at 0x479a03 (writes -1, continues the loop).
-// ---------------------------------------------------------------------------
-
-static uintptr_t find_code_cave(size_t need) {
-  if (!we::resolve_exe_module() || we::g_exe_module == nullptr)
-    return 0;
-  auto *dos = reinterpret_cast<IMAGE_DOS_HEADER *>(we::g_exe_module);
-  auto *nt = reinterpret_cast<IMAGE_NT_HEADERS *>(
-      reinterpret_cast<uint8_t *>(we::g_exe_module) + dos->e_lfanew);
-  auto *sec = IMAGE_FIRST_SECTION(nt);
-  for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
-    if (!(sec->Characteristics & IMAGE_SCN_CNT_CODE))
-      continue;
-    const uint8_t *p = reinterpret_cast<const uint8_t *>(we::g_exe_module) +
-                       sec->VirtualAddress;
-    size_t run = 0;
-    for (DWORD j = 0; j < sec->Misc.VirtualSize; ++j) {
-      if (p[j] == 0xCC) {
-        if (++run >= need)
-          return reinterpret_cast<uintptr_t>(
-              const_cast<uint8_t *>(p + j - run + 1));
-      } else {
-        run = 0;
-      }
-    }
-  }
-
-  // No 0xCC padding to reuse: the Steam .text has no long int3 runs (the
-  // old SecuROM build did, which is where the 0x4034xx caves came from).
-  // Fall back to a private executable page so the patches still apply.
-  static uintptr_t page = 0;
-  static size_t used = 0;
-  static size_t size = 0;
-  if (page == 0) {
-    SYSTEM_INFO si{};
-    GetSystemInfo(&si);
-    size = si.dwPageSize ? si.dwPageSize : 0x1000;
-    if (size < need)
-      size = (need + 0xFFF) & ~static_cast<size_t>(0xFFF);
-    // The patch sites JMP here with a rel32, so the page must be within
-    // +-2GB of the exe.  Ask for low, definitely-free hints first so we
-    // never end up above 0x80000000..
-    const uintptr_t image = reinterpret_cast<uintptr_t>(we::g_exe_module);
-    const uintptr_t hints[] = {0x10000000, 0x20000000, 0x30000000, 0x0};
-    for (uintptr_t hint : hints) {
-      page = reinterpret_cast<uintptr_t>(
-          VirtualAlloc(reinterpret_cast<LPVOID>(hint), size,
-                       MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-      if (page == 0)
-        continue;
-      const int64_t delta =
-          static_cast<int64_t>(page) - static_cast<int64_t>(image);
-      if (delta > -0x7FFF0000LL && delta < 0x7FFF0000LL)
-        break;
-      VirtualFree(reinterpret_cast<LPVOID>(page), 0, MEM_RELEASE);
-      page = 0;
-    }
-    if (page == 0)
-      return 0;
-    SPDLOG_INFO(
-        "wmtk: no in-image code cave, allocated 0x{:X} bytes at 0x{:08X}", size,
-        page);
-  }
-  need = (need + 0xF) & ~static_cast<size_t>(0xF); // 16-byte align helpers
-  if (used + need > size)
-    return 0;
-  const uintptr_t p = page + used;
-  used += need;
-  return p;
-}
-
-// Write arbitrary bytes to (possibly read-only/executable) memory:
-// temporarily makes the pages RWX, copies, restores protection, flushes
-// i-cache.
-static bool protect_write(uintptr_t addr, const void *data, size_t size) {
-  const uintptr_t base = addr & ~static_cast<uintptr_t>(0xfff);
-  const uintptr_t end = (addr + size + 0xfff) & ~static_cast<uintptr_t>(0xfff);
-  DWORD old = 0;
-  if (!VirtualProtect(reinterpret_cast<LPVOID>(base), end - base,
-                      PAGE_EXECUTE_READWRITE, &old))
-    return false;
-  memcpy(reinterpret_cast<void *>(addr), data, size);
-  VirtualProtect(reinterpret_cast<LPVOID>(base), end - base, old, &old);
-  FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr),
-                        size);
-  return true;
-}
-
 int flush_exec_queue() {
   std::deque<ExecJob> jobs;
   {
@@ -1033,128 +699,6 @@ double steady_now() {
       .count();
 }
 
-void install_tsc_command_hook() {
-  if (g_tsc_cmd_hook_installed)
-    return;
-  we::resolve_exe_module();
-  if (we::g_exe_module == nullptr)
-    return;
-
-  // Hook INSIDE sub_476580 at 0x4765b4 — right after the function itself has
-  // loaded EDI = cmd pointer (MOV EDI,[ESP+0x4018] at 0x4765ad). At this
-  // point EDI is guaranteed to be the command string and the 16KB stack
-  // frame is established, so the stub never depends on caller arg layout.
-  //
-  // Patched bytes (exactly 5, one JMP):
-  //   8B C7    MOV EAX,EDI
-  //   8D 50 01 LEA EDX,[EAX+1]        ; strlen-loop setup
-  // Resume at 0x4765b9 (LEA ESP,[ESP] alignment nop).
-  const uintptr_t site = reinterpret_cast<uintptr_t>(we::at(0x4765b4));
-
-  // Already patched (e.g. a previous install attempt succeeded).
-  uint8_t b0 = 0;
-  if (mem_read<uint8_t>(site, b0) && b0 == 0xE9) {
-    g_tsc_cmd_hook_installed = true;
-    return;
-  }
-
-  uint32_t w0 = 0;
-  if (!mem_read<uint32_t>(site, w0) || w0 != 0x508DC78B ||
-      !mem_read<uint8_t>(site + 4, b0) || b0 != 0x01) {
-    SPDLOG_WARN("wmtk: tsc hook site bytes unexpected at 0x{:08X}", site);
-    return;
-  }
-
-  const uintptr_t cave = find_code_cave(64);
-  if (cave == 0) {
-    SPDLOG_WARN("wmtk: tsc hook: no code cave");
-    return;
-  }
-
-  // Cave stub — calls tsc_observe_cmd(edi) with a realigned stack, then
-  // replays the two relocated instructions and jumps back.
-  //
-  //   55                push ebp
-  //   8B EC             mov ebp,esp
-  //   83 E4 F0          and esp,-16        ; dynamic realign (4-byte ABI)
-  //   83 EC 0C          sub esp,0xC
-  //   57                push edi            ; arg = cmd
-  //   B8 <observe>      mov eax,imm32
-  //   FF D0             call eax            ; callee sees esp%16==12
-  //   C9                leave               ; esp/ebp restored exactly
-  //   8B C7             mov eax,edi         ; replay relocated insns
-  //   8D 50 01          lea edx,[eax+1]
-  //   E9 <rel32>        jmp site+5
-  const uintptr_t observe = reinterpret_cast<uintptr_t>(&tsc_observe_cmd);
-  std::string code;
-  code += "\x55";                                           // push ebp
-  code += "\x8B\xEC";                                       // mov ebp,esp
-  code += "\x83\xE4\xF0";                                   // and esp,-16
-  code += "\x83\xEC\x0C";                                   // sub esp,0xC
-  code += "\x57";                                           // push edi (arg)
-  code += encode_mov_imm(0, static_cast<uint32_t>(observe)); // mov eax,imm32
-  code += "\xFF\xD0";                                       // call eax
-  code += "\xC9";                                           // leave
-  code += "\x8B\xC7";                                       // mov eax,edi
-  code += "\x8D\x50\x01";                                   // lea edx,[eax+1]
-  code += encode_jmp(cave + code.size(), site + 5);         // jmp back
-
-  if (!protect_write(cave, code.data(), code.size())) {
-    SPDLOG_WARN("wmtk: tsc hook: cave write failed");
-    return;
-  }
-
-  // The site patch is a non-atomic 5-byte write — suspend the other threads
-  // briefly so none can execute a half-written JMP.
-  std::vector<HANDLE> held;
-  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-  if (snap != INVALID_HANDLE_VALUE) {
-    THREADENTRY32 te{};
-    te.dwSize = sizeof(te);
-    const DWORD self = GetCurrentThreadId();
-    const DWORD pid = GetCurrentProcessId();
-    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
-      if (te.th32OwnerProcessID == pid && te.th32ThreadID != self) {
-        HANDLE h = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
-        if (h != nullptr) {
-          if (SuspendThread(h) != static_cast<DWORD>(-1))
-            held.push_back(h);
-          else
-            CloseHandle(h);
-        }
-      }
-    }
-    CloseHandle(snap);
-  }
-
-  const bool ok = protect_write(site, encode_jmp(site, cave).data(), 5);
-
-  for (HANDLE h : held) {
-    ResumeThread(h);
-    CloseHandle(h);
-  }
-
-  if (!ok) {
-    SPDLOG_WARN("wmtk: tsc hook: site write failed");
-    return;
-  }
-
-  g_tsc_cmd_hook_installed = true;
-  SPDLOG_DEBUG("wmtk: tsc command hook installed site=0x{:08X} cave=0x{:08X}",
-               site, cave);
-}
-
-// Pop the next command observed by the cave stub (main thread only).
-// Returns false when nothing new arrived since the last call.
-bool pop_tsc_command(std::string &out) {
-  std::lock_guard<std::mutex> lock(g_tsc_cmd_mutex);
-  if (g_tsc_cmd_queue.empty())
-    return false;
-  out = std::move(g_tsc_cmd_queue.front());
-  g_tsc_cmd_queue.pop_front();
-  return true;
-}
-
 } // namespace wmtk_bind
 
 namespace wmtk_bind {
@@ -1181,7 +725,7 @@ void tick_deferred(sol::state &lua) {
 
     auto r = resume(dc.co);
     if (!r.valid()) {
-      sol::error err = r.get<sol::error>();
+      auto err = r.get<sol::error>();
       SPDLOG_ERROR("wmtk.defer: resume crashed: {}", err.what());
       g_deferred.erase(g_deferred.begin() + static_cast<long>(i));
       continue;
@@ -1192,8 +736,8 @@ void tick_deferred(sol::state &lua) {
     int idx = 0;
     bool okv = false;
     double delay = 0.0;
-    std::string errmsg;
-    for (sol::object obj : r) {
+    string errmsg;
+    for (auto obj : r) {
       if (idx == 0) {
         okv = obj.is<bool>() && obj.as<bool>();
       } else if (idx == 1) {
@@ -1202,7 +746,7 @@ void tick_deferred(sol::state &lua) {
         } else {
           sol::protected_function tostring = lua["tostring"];
           auto tr = tostring(obj);
-          errmsg = tr.valid() ? tr.get<std::string>() : std::string("?");
+          errmsg = tr.valid() ? tr.get<string>() : string("?");
         }
       }
       ++idx;
@@ -1215,7 +759,7 @@ void tick_deferred(sol::state &lua) {
     }
 
     sol::object st = status(dc.co);
-    if (st.is<std::string>() && st.as<std::string>() == "dead") {
+    if (st.is<string>() && st.as<string>() == "dead") {
       g_deferred.erase(g_deferred.begin() + static_cast<long>(i));
       continue;
     }
@@ -1230,7 +774,7 @@ void register_all(sol::state &lua) {
   // mods/patches.lua crash fixes apply) rather than in the init thread —
   // .text is settled and a stray early command can't hit a half-patched
   // site. Idempotent; no-ops if the site bytes don't match.
-  install_tsc_command_hook();
+  wmtk_hooks::install_tsc_command_hook();
 
   sol::object existing = lua["wmtk"];
   sol::table wmtk;
@@ -1360,7 +904,7 @@ void register_all(sol::state &lua) {
 
   // -- memory --------------------------------------------------------------
 
-  sol::table mem = lua.create_table();
+  auto mem = lua.create_table();
 
   mem.set_function("read_u8", [](sol::object a) {
     uint8_t v = 0;
@@ -1394,10 +938,10 @@ void register_all(sol::state &lua) {
     uintptr_t addr = as_addr(a);
     int max = maxlen.value_or(256);
     if (addr == 0 || max <= 0)
-      return std::string();
+      return string();
     if (max > 4096)
       max = 4096;
-    std::string s;
+    string s;
     s.reserve(64);
     for (int i = 0; i < max; ++i) {
       char c = 0;
@@ -1410,20 +954,20 @@ void register_all(sol::state &lua) {
   mem.set_function("read_bytes", [](sol::object a, int n) {
     uintptr_t addr = as_addr(a);
     if (addr == 0 || n <= 0)
-      return std::string();
+      return string();
     if (n > 65536)
       n = 65536;
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0 ||
         mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-      return std::string();
+      return string();
     uintptr_t region_end =
         reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
     if (addr + static_cast<uintptr_t>(n) > region_end)
       n = static_cast<int>(region_end - addr);
     if (n <= 0)
-      return std::string();
-    std::string s(static_cast<size_t>(n), '\0');
+      return string();
+    auto s = string(static_cast<size_t>(n), '\0');
     memcpy(s.data(), reinterpret_cast<const void *>(addr),
            static_cast<size_t>(n));
     return s;
@@ -1433,8 +977,8 @@ void register_all(sol::state &lua) {
   // (x,y,z). kind: "f32" or "f64". Returns {addrs={...}, count=N, capped=bool}.
   auto scan_pattern = [&](double x, double y, double z, double tol,
                           const char *kind) {
-    sol::table t = lua.create_table();
-    sol::table addrs = lua.create_table();
+    auto t = lua.create_table();
+    auto addrs = lua.create_table();
     const bool is_f64 = std::strcmp(kind, "f64") == 0;
     const size_t esz = is_f64 ? 8 : 4;
     const double lo_x = x - tol, hi_x = x + tol;
@@ -1520,20 +1064,20 @@ void register_all(sol::state &lua) {
   mem.set_function("write_ptr", [](sol::object a, sol::object v) {
     return mem_write<uintptr_t>(as_addr(a), as_addr(v));
   });
-  mem.set_function("write_bytes", [](sol::object a, const std::string &s) {
+  mem.set_function("write_bytes", [](sol::object a, const string &s) {
     uintptr_t addr = as_addr(a);
     if (addr == 0 || s.empty())
       return false;
-    return protect_write(addr, s.data(), s.size());
+    return patch_asm::protect_write(addr, s.data(), s.size());
   });
   wmtk["mem"] = mem;
 
   // -- world detection ----------------------------------------------------
   //
   // returns currently loaded world or nil
-  sol::table world = lua.create_table();
-  world.set_function("get_current", []() -> sol::optional<std::string> {
-    std::string w = current_world_impl();
+  auto world = lua.create_table();
+  world.set_function("get_current", []() -> sol::optional<string> {
+    auto w = current_world_impl();
     if (w.empty())
       return sol::nullopt;
     return w;
@@ -1542,92 +1086,22 @@ void register_all(sol::state &lua) {
   world.set_function("is_active", []() { return world_is_active(); });
   wmtk["world"] = world;
 
-  // -- patch encoders -----------------------------------------------------
-
-  sol::table patch = lua.create_table();
-  patch.set_function("jmp", [](sol::object site, sol::object target) {
-    return encode_jmp(as_addr(site), as_addr(target));
-  });
-  patch.set_function("jz", [](sol::object site, sol::object target) {
-    return encode_jz(as_addr(site), as_addr(target));
-  });
-  // jb rel32 to target (mirror of jz)
-  patch.set_function("jb", [](sol::object site, sol::object target) {
-    return encode_jb(as_addr(site), as_addr(target));
-  });
-  // test dst,src (register-register)
-  patch.set_function("test", [](const std::string &dst, const std::string &src) {
-    return encode_test_rr(reg_code(dst), reg_code(src));
-  });
-  // mov dst,[base+disp] (disp omitted = mov dst,src register-register)
-  patch.set_function(
-      "mov", [](const std::string &dst, const std::string &src,
-                sol::optional<int64_t> disp) {
-        if (disp.has_value())
-          return encode_mov_rm(reg_code(dst), reg_code(src), disp.value());
-        return encode_mov_rr(reg_code(dst), reg_code(src));
-      });
-  // mov dword [base+disp],imm32
-  patch.set_function(
-      "mov_mem", [](const std::string &base, int64_t disp, sol::object imm) {
-        return encode_mov_mi(reg_code(base), disp,
-                             static_cast<uint32_t>(as_addr(imm)));
-      });
-  // mov reg,imm32
-  patch.set_function("mov_imm", [](const std::string &dst, sol::object imm) {
-    return encode_mov_imm(reg_code(dst),
-                          static_cast<uint32_t>(as_addr(imm)));
-  });
-  // lea dst,[base+disp]
-  patch.set_function(
-      "lea", [](const std::string &dst, const std::string &base, int64_t disp) {
-        return encode_lea(reg_code(dst), reg_code(base), disp);
-      });
-  // push reg
-  patch.set_function("push", [](const std::string &reg) {
-    return encode_push(reg_code(reg));
-  });
-  // cmp reg,imm32
-  patch.set_function("cmp", [](const std::string &reg, int64_t imm) {
-    return encode_cmp_imm(reg_code(reg), imm);
-  });
-  // add reg,imm (imm8 form when it fits, imm32 otherwise)
-  patch.set_function("add", [](const std::string &reg, int64_t imm) {
-    return encode_add_imm(reg_code(reg), imm);
-  });
-  // ret [imm16]
-  patch.set_function("ret", [](sol::optional<int> imm16) {
-    return encode_ret(imm16);
-  });
-  patch.set_function("nop", [](int n) {
-    if (n <= 0)
-      return std::string();
-    return std::string(static_cast<size_t>(n), '\x90');
-  });
-  patch.set_function("u32", [](sol::object n) {
-    return pack_u32(static_cast<int64_t>(as_addr(n)));
-  });
-  patch.set_function("hex", [](const std::string &s) { return hex_bytes(s); });
-  patch.set_function("code_cave", [](int n) {
-    if (n <= 0)
-      return 0.0;
-    return static_cast<double>(find_code_cave(static_cast<size_t>(n)));
-  });
-  wmtk["patch"] = patch;
+  // -- patch encoders (patch_asm.cpp) ------------------------------------
+  patch_asm::register_all(lua);
 
   // -- deferred coroutines ---------------------------------------------------
-  sol::table thr = lua.create_table();
+  auto thr = lua.create_table();
 
   // wmtk.defer(fn|"code") -> coroutine. Resumed once per frame by
   // wmtk_bind::tick_deferred; coroutine.yield(number) sleeps that many
   // seconds (see wmtk.wait). Non-blocking: work spreads across frames.
   thr.set_function("defer", [](sol::this_state ts, sol::object fn) {
-    sol::state_view lua(ts);
+    auto lua = sol::state_view(ts);
     sol::object co;
-    if (fn.is<std::string>()) {
-      auto lr = lua.load(fn.as<std::string>());
+    if (fn.is<string>()) {
+      auto lr = lua.load(fn.as<string>());
       if (!lr.valid()) {
-        sol::error err = lr.get<sol::error>();
+        auto err = lr.get<sol::error>();
         SPDLOG_WARN("wmtk.defer: load failed: {}", err.what());
         return sol::object();
       }
