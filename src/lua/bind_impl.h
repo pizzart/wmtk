@@ -23,6 +23,6 @@ get_position_impl(sol::optional<int> slot);
 sol::table debug_player_impl(sol::this_state ts, int slot0);
 sol::table scan_pattern_impl(sol::state_view lua, double x, double y, double z,
                              double tol, const char *kind);
-sol::object defer_impl(sol::this_state ts, sol::object fn);
+sol::object defer_impl(sol::this_state ts, const sol::object &fn);
 
 } // namespace wmtk_bind

@@ -19,8 +19,10 @@
 #include <string>
 #include <type_traits>
 
+#include "addr.h"
+
 // Accept integer or number; Lua numbers are doubles, addresses < 2^53
-inline uintptr_t as_addr(sol::object obj) {
+inline uintptr_t as_addr(const sol::object &obj) {
   if (obj.is<double>())
     return static_cast<uintptr_t>(obj.as<double>());
   if (obj.is<int64_t>())
@@ -38,10 +40,10 @@ template <typename T> bool mem_read(uintptr_t addr, T &out) {
   if (addr == 0)
     return false;
   MEMORY_BASIC_INFORMATION mbi{};
-  if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0 ||
+  if (VirtualQuery(ptr_at<const void>(addr), &mbi, sizeof(mbi)) == 0 ||
       mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
     return false;
-  memcpy(&out, reinterpret_cast<const void *>(addr), sizeof(T));
+  memcpy(&out, ptr_at<const void>(addr), sizeof(T));
   return true;
 }
 
@@ -49,16 +51,18 @@ template <typename T> bool mem_write(uintptr_t addr, T value) {
   if (addr == 0)
     return false;
   MEMORY_BASIC_INFORMATION mbi{};
-  if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0 ||
+  if (VirtualQuery(ptr_at<const void>(addr), &mbi, sizeof(mbi)) == 0 ||
       mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
     return false;
-  memcpy(reinterpret_cast<void *>(addr), &value, sizeof(T));
+  memcpy(ptr_at<void>(addr), &value, sizeof(T));
   return true;
 }
 
 // Generic readable/writable base (CRTP): derived structs gain checked
 // mem_read/mem_write member functions over the whole object
 template <typename Derived> struct MemReadable {
+  MemReadable() = default;
+
   bool mem_read(uintptr_t addr) {
     static_assert(std::is_trivially_copyable_v<Derived>,
                   "MemReadable requires a trivially copyable struct");

@@ -1,0 +1,15 @@
+# clang-tidy config for ./check.sh (run before ./deploy.sh)
+# Conservative set: bugprone + analyzer + performance. modernize-*/
+# readability-* are intentionally off (hundreds of style warnings, noise).
+# Tune the '-' exclusions as findings get fixed.
+Checks: >
+  bugprone-*,
+  clang-analyzer-*,
+  performance-*,
+  -bugprone-crtp-constructor-accessibility,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-signed-bitwise,
+  -clang-diagnostic-unused-command-line-argument
+WarningsAsErrors: ''
+HeaderFilterRegex: '.*/src/.*'
+FormatStyle: file

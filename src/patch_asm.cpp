@@ -9,6 +9,7 @@
 #include <spdlog/spdlog.h>
 
 #include <stdexcept>
+#include <utility>
 
 #include "addr.h"
 #include "mem.h"
@@ -188,7 +189,7 @@ uintptr_t find_code_cave(size_t need) {
     const uintptr_t image = addr_of(we::g_exe_module);
     const uintptr_t hints[] = {0x10000000, 0x20000000, 0x30000000, 0x0};
     for (uintptr_t hint : hints) {
-      page = addr_of(VirtualAlloc(reinterpret_cast<LPVOID>(hint), size,
+      page = addr_of(VirtualAlloc(ptr_at<void>(hint), size,
                                   MEM_COMMIT | MEM_RESERVE,
                                   PAGE_EXECUTE_READWRITE));
       if (page == 0)
@@ -197,7 +198,7 @@ uintptr_t find_code_cave(size_t need) {
           static_cast<int64_t>(page) - static_cast<int64_t>(image);
       if (delta > -0x7FFF0000LL && delta < 0x7FFF0000LL)
         break;
-      VirtualFree(reinterpret_cast<LPVOID>(page), 0, MEM_RELEASE);
+      VirtualFree(ptr_at<void>(page), 0, MEM_RELEASE);
       page = 0;
     }
     if (page == 0)
@@ -219,29 +220,31 @@ bool protect_write(uintptr_t addr, const void *data, size_t size) {
   const uintptr_t base = addr & ~static_cast<uintptr_t>(0xfff);
   const uintptr_t end = (addr + size + 0xfff) & ~static_cast<uintptr_t>(0xfff);
   DWORD old = 0;
-  if (!VirtualProtect(reinterpret_cast<LPVOID>(base), end - base,
-                      PAGE_EXECUTE_READWRITE, &old))
+  if (!VirtualProtect(ptr_at<void>(base), end - base, PAGE_EXECUTE_READWRITE,
+                      &old))
     return false;
-  memcpy(reinterpret_cast<void *>(addr), data, size);
-  VirtualProtect(reinterpret_cast<LPVOID>(base), end - base, old, &old);
-  FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr),
-                        size);
+  memcpy(ptr_at<void>(addr), data, size);
+  VirtualProtect(ptr_at<void>(base), end - base, old, &old);
+  FlushInstructionCache(GetCurrentProcess(), ptr_at<const void>(addr), size);
   return true;
 }
 
 void register_all(sol::state &lua) {
   sol::table wmtk = lua["wmtk"];
   auto patch = lua.create_table();
-  patch.set_function("jmp", [](sol::object site, sol::object target) {
-    return encode_jmp(as_addr(site), as_addr(target));
-  });
-  patch.set_function("jz", [](sol::object site, sol::object target) {
-    return encode_jz(as_addr(site), as_addr(target));
-  });
+  patch.set_function("jmp",
+                     [](const sol::object &site, const sol::object &target) {
+                       return encode_jmp(as_addr(site), as_addr(target));
+                     });
+  patch.set_function("jz",
+                     [](const sol::object &site, const sol::object &target) {
+                       return encode_jz(as_addr(site), as_addr(target));
+                     });
   // jb rel32 to target (mirror of jz)
-  patch.set_function("jb", [](sol::object site, sol::object target) {
-    return encode_jb(as_addr(site), as_addr(target));
-  });
+  patch.set_function("jb",
+                     [](const sol::object &site, const sol::object &target) {
+                       return encode_jb(as_addr(site), as_addr(target));
+                     });
   // test dst,src (register-register)
   patch.set_function("test", [](const string &dst, const string &src) {
     return encode_test_rr(reg_code(dst), reg_code(src));
@@ -255,12 +258,12 @@ void register_all(sol::state &lua) {
   });
   // mov dword [base+disp],imm32
   patch.set_function(
-      "mov_mem", [](const string &base, int64_t disp, sol::object imm) {
+      "mov_mem", [](const string &base, int64_t disp, const sol::object &imm) {
         return encode_mov_mi(reg_code(base), disp,
                              static_cast<uint32_t>(as_addr(imm)));
       });
   // mov reg,imm32
-  patch.set_function("mov_imm", [](const string &dst, sol::object imm) {
+  patch.set_function("mov_imm", [](const string &dst, const sol::object &imm) {
     return encode_mov_imm(reg_code(dst), static_cast<uint32_t>(as_addr(imm)));
   });
   // lea dst,[base+disp]
@@ -287,7 +290,7 @@ void register_all(sol::state &lua) {
       return string();
     return string(static_cast<size_t>(n), '\x90');
   });
-  patch.set_function("u32", [](sol::object n) {
+  patch.set_function("u32", [](const sol::object &n) {
     return pack_u32(static_cast<int64_t>(as_addr(n)));
   });
   patch.set_function("hex", [](const string &s) { return hex_bytes(s); });

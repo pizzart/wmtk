@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <d3d9.h>
+#include <dinput.h>
 
 #include <cctype>
 #include <cstdint>
@@ -17,6 +18,8 @@
 
 #include <deque>
 #include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <vector>
 
@@ -24,13 +27,16 @@
 
 #include "addr.h"
 #include "hooks.h"
+#include "hooks_internal.h"
 #include "mem.h"
 #include "patch_asm.h"
 
 using std::string;
 
 // Implemented in wmtk.cpp
-void wmtk_frame(); // called from the Present hook
+void wmtk_frame();                // called from the Present hook
+void wmtk_init_logging_and_lua(); // also called from init_thread (early, so
+                                  // startup hook logs reach the ringbuffer)
 namespace wmtk_bind {
 int flush_exec_queue();
 } // namespace wmtk_bind
@@ -40,32 +46,7 @@ bool wmtk_handle_wndproc(HWND hWnd, UINT msg, WPARAM wParam,
                          LPARAM lParam); // true = handled
 void wmtk_set_module_path(const wchar_t *dir);
 void wmtk_shutdown();
-
-namespace {
-
-// --- dinput8 proxy export
-
-using DirectInput8Create_t = HRESULT(WINAPI *)(HINSTANCE, DWORD, REFIID,
-                                               LPVOID *, LPUNKNOWN);
-DirectInput8Create_t g_real_direct_input8_create = nullptr;
-
-HRESULT WINAPI DirectInput8Create_proxy(HINSTANCE hinst, DWORD dwVersion,
-                                        REFIID riidltf, LPVOID *ppvOut,
-                                        LPUNKNOWN punkOuter) {
-  if (g_real_direct_input8_create == nullptr) {
-    wchar_t sysdir[MAX_PATH];
-    GetSystemDirectoryW(sysdir, MAX_PATH);
-    wcscat_s(sysdir, L"\\dinput8.dll");
-    HMODULE real = LoadLibraryW(sysdir);
-    if (real != nullptr)
-      g_real_direct_input8_create = reinterpret_cast<DirectInput8Create_t>(
-          GetProcAddress(real, "DirectInput8Create"));
-  }
-  if (g_real_direct_input8_create == nullptr)
-    return E_FAIL;
-  return g_real_direct_input8_create(hinst, dwVersion, riidltf, ppvOut,
-                                     punkOuter);
-}
+extern bool g_show_overlay; // console.cpp; consume gate needs visibility
 
 // --- Generic IAT hook on WALL-E.exe
 
@@ -133,12 +114,14 @@ bool iat_hook(HMODULE module, const char *dll_name, const char *func_name,
 
       void **slot = reinterpret_cast<void **>(&ft[i].u1.Function);
       DWORD old_protect = 0;
-      if (!VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old_protect))
+      if (!VirtualProtect(static_cast<void *>(slot), sizeof(void *),
+                          PAGE_READWRITE, &old_protect))
         return false;
       if (orig_out != nullptr)
         *orig_out = *slot;
       *slot = new_fn;
-      VirtualProtect(slot, sizeof(void *), old_protect, &old_protect);
+      VirtualProtect(static_cast<void *>(slot), sizeof(void *), old_protect,
+                     &old_protect);
       return true;
     }
     return false; // dll found but function not in its thunk list
@@ -146,160 +129,62 @@ bool iat_hook(HMODULE module, const char *dll_name, const char *func_name,
   return false;
 }
 
-// --- COM vtable swap helper
-
-// Copy a COM object's vtable and replace selected slots
-// `object` is the COM interface pointer; we patch its vptr in place
-template <size_t N> void **vtable_clone(void *object) {
-  void **vtbl = *reinterpret_cast<void ***>(object);
-  void **copy = static_cast<void **>(malloc(N * sizeof(void *)));
-  memcpy(copy, vtbl, N * sizeof(void *));
-  *reinterpret_cast<void ***>(object) = copy;
-  return copy;
+// Like iat_hook but matches an ordinal-only import (XINPUT1_3 has no
+// named imports in WALL-E.exe; XInputGetState is ordinal 2)
+bool iat_hook_ordinal(HMODULE module, const char *dll_name, WORD ordinal,
+                      void *new_fn, void **orig_out) {
+  if (module == nullptr || new_fn == nullptr)
+    return false;
+  auto *dos = reinterpret_cast<IMAGE_DOS_HEADER *>(module);
+  if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+    return false;
+  auto *nt = reinterpret_cast<IMAGE_NT_HEADERS *>(
+      reinterpret_cast<uint8_t *>(module) + dos->e_lfanew);
+  if (nt->Signature != IMAGE_NT_SIGNATURE)
+    return false;
+  auto &dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+  if (dir.VirtualAddress == 0)
+    return false;
+  auto *desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR *>(
+      reinterpret_cast<uint8_t *>(module) + dir.VirtualAddress);
+  for (; desc->Name != 0; ++desc) {
+    const char *name = reinterpret_cast<const char *>(
+        reinterpret_cast<uint8_t *>(module) + desc->Name);
+    if (_stricmp(name, dll_name) != 0)
+      continue;
+    auto *oft = reinterpret_cast<IMAGE_THUNK_DATA32 *>(
+        reinterpret_cast<uint8_t *>(module) + (desc->OriginalFirstThunk
+                                                   ? desc->OriginalFirstThunk
+                                                   : desc->FirstThunk));
+    auto *ft = reinterpret_cast<IMAGE_THUNK_DATA32 *>(
+        reinterpret_cast<uint8_t *>(module) + desc->FirstThunk);
+    for (size_t i = 0; oft[i].u1.AddressOfData != 0; ++i) {
+      if (!(oft[i].u1.Ordinal & IMAGE_ORDINAL_FLAG32) ||
+          LOWORD(oft[i].u1.Ordinal) != ordinal)
+        continue;
+      void **slot = reinterpret_cast<void **>(&ft[i].u1.Function);
+      DWORD old_protect = 0;
+      if (!VirtualProtect(static_cast<void *>(slot), sizeof(void *),
+                          PAGE_READWRITE, &old_protect))
+        return false;
+      if (orig_out != nullptr)
+        *orig_out = *slot;
+      *slot = new_fn;
+      VirtualProtect(static_cast<void *>(slot), sizeof(void *), old_protect,
+                     &old_protect);
+      return true;
+    }
+    return false;
+  }
+  return false;
 }
 
-// IDirect3D9 vtable indices (d3d9.h order)
-constexpr int kVtbl_CreateDevice = 16;
+// --- COM vtable swap helper
 
-// IDirect3DDevice9 vtable indices
-constexpr int kVtbl_Reset = 16;
-constexpr int kVtbl_Present = 17;
-
-// IDirect3D9::CreateDevice
-using CreateDevice_t = HRESULT(WINAPI *)(IDirect3D9 *, UINT, D3DDEVTYPE, HWND,
-                                         DWORD, D3DPRESENT_PARAMETERS *,
-                                         IDirect3DDevice9 **);
-CreateDevice_t g_orig_create_device = nullptr;
-void **g_d3d9_vtbl_copy = nullptr;
-
-// IDirect3DDevice9::Present / Reset
-using Present_t = HRESULT(WINAPI *)(IDirect3DDevice9 *, CONST RECT *,
-                                    CONST RECT *, HWND, CONST RGNDATA *);
-using Reset_t = HRESULT(WINAPI *)(IDirect3DDevice9 *, D3DPRESENT_PARAMETERS *);
-Present_t g_orig_present = nullptr;
-Reset_t g_orig_reset = nullptr;
-void **g_device_vtbl_copy = nullptr;
+namespace {
 
 HWND g_orig_wndproc_owner = nullptr;
 WNDPROC g_orig_wndproc = nullptr;
-
-// Forward declarations (defined below)
-HRESULT WINAPI Present_hook(IDirect3DDevice9 *, CONST RECT *, CONST RECT *,
-                            HWND, CONST RGNDATA *);
-HRESULT WINAPI Reset_hook(IDirect3DDevice9 *, D3DPRESENT_PARAMETERS *);
-LRESULT WINAPI WndProc_hook(HWND, UINT, WPARAM, LPARAM);
-
-// Subclass the game window so ImGui gets input and ~ toggles the overlay
-// Safe to call every frame; no-ops once installed
-void wmtk_ensure_input_hook() {
-  if (g_orig_wndproc != nullptr || we::g_hwnd == nullptr)
-    return;
-  g_orig_wndproc_owner = we::g_hwnd;
-  g_orig_wndproc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
-      we::g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&WndProc_hook)));
-  if (g_orig_wndproc != nullptr)
-    SPDLOG_INFO("wmtk: WndProc subclassed on hwnd=0x{:X}",
-                static_cast<unsigned>(addr_of(we::g_hwnd)));
-  else
-    SPDLOG_WARN("wmtk: SetWindowLongPtrW failed (err={})", GetLastError());
-}
-
-HRESULT WINAPI CreateDevice_hook(IDirect3D9 *self, UINT adapter,
-                                 D3DDEVTYPE devtype, HWND hwnd, DWORD flags,
-                                 D3DPRESENT_PARAMETERS *pp,
-                                 IDirect3DDevice9 **out) {
-  // Games often pass a NULL focus window; the real render window lives in
-  // the present parameters
-  HWND effective_hwnd = hwnd;
-  if (effective_hwnd == nullptr && pp != nullptr)
-    effective_hwnd = pp->hDeviceWindow;
-
-  HRESULT hr =
-      g_orig_create_device(self, adapter, devtype, hwnd, flags, pp, out);
-  if (SUCCEEDED(hr) && out != nullptr && *out != nullptr) {
-    we::g_hwnd = effective_hwnd;
-    we::g_d3d_device = *out;
-    we::g_device_lost = false;
-
-    SPDLOG_INFO(
-        "wmtk: D3D9 device created hwnd=0x{:X} (focus=0x{:X}) dev=0x{:X}",
-        static_cast<unsigned>(addr_of(effective_hwnd)),
-        static_cast<unsigned>(addr_of(hwnd)),
-        static_cast<unsigned>(addr_of(*out)));
-
-    // Swap the device vtable (every device object; same class -> same
-    // original function pointers)
-    void **copy = vtable_clone<130>(*out);
-    if (g_orig_present == nullptr)
-      g_orig_present = reinterpret_cast<Present_t>(copy[kVtbl_Present]);
-    if (g_orig_reset == nullptr)
-      g_orig_reset = reinterpret_cast<Reset_t>(copy[kVtbl_Reset]);
-    copy[kVtbl_Present] = reinterpret_cast<void *>(&Present_hook);
-    copy[kVtbl_Reset] = reinterpret_cast<void *>(&Reset_hook);
-    g_device_vtbl_copy = copy;
-
-    wmtk_ensure_input_hook();
-  }
-  return hr;
-}
-
-static bool g_present_logged = false;
-
-HRESULT WINAPI Present_hook(IDirect3DDevice9 *self, CONST RECT *src,
-                            CONST RECT *dst, HWND dst_wnd,
-                            CONST RGNDATA *dirty) {
-  if (!g_present_logged) {
-    g_present_logged = true;
-    SPDLOG_INFO("wmtk: first Present (dev=0x{:X})",
-                static_cast<unsigned>(addr_of(self)));
-  }
-  wmtk_frame();
-  HRESULT hr = g_orig_present(self, src, dst, dst_wnd, dirty);
-  // Run queued engine commands here - after Present returns, outside any
-  // D3D call. Executing split/world commands from inside Present deadlocks
-  wmtk_bind::flush_exec_queue();
-  return hr;
-}
-
-HRESULT WINAPI Reset_hook(IDirect3DDevice9 *self, D3DPRESENT_PARAMETERS *pp) {
-  wmtk_reset_pre();
-  HRESULT hr = g_orig_reset(self, pp);
-  wmtk_reset_post();
-  we::g_device_lost = FAILED(hr);
-  return hr;
-}
-
-// --- D3D9 creation hooks
-
-using Direct3DCreate9_t = IDirect3D9 *(WINAPI *)(UINT);
-Direct3DCreate9_t g_orig_d3d_create9 = nullptr;
-
-void hook_d3d9_object(IDirect3D9 *obj) {
-  if (obj == nullptr || g_d3d9_vtbl_copy != nullptr)
-    return;
-  g_d3d9_vtbl_copy = vtable_clone<32>(obj);
-  g_orig_create_device =
-      reinterpret_cast<CreateDevice_t>(g_d3d9_vtbl_copy[kVtbl_CreateDevice]);
-  g_d3d9_vtbl_copy[kVtbl_CreateDevice] =
-      reinterpret_cast<void *>(&CreateDevice_hook);
-}
-
-IDirect3D9 *WINAPI Direct3DCreate9_hook(UINT sdk) {
-  IDirect3D9 *obj = g_orig_d3d_create9(sdk);
-  hook_d3d9_object(obj);
-  return obj;
-}
-
-using Direct3DCreate9Ex_t = HRESULT(WINAPI *)(UINT, IDirect3D9Ex **);
-Direct3DCreate9Ex_t g_orig_d3d_create9ex = nullptr;
-
-HRESULT WINAPI Direct3DCreate9Ex_hook(UINT sdk, IDirect3D9Ex **out) {
-  HRESULT hr = g_orig_d3d_create9ex(sdk, out);
-  if (SUCCEEDED(hr))
-    hook_d3d9_object(reinterpret_cast<IDirect3D9 *>(
-        *out)); // IDirect3D9Ex extends IDirect3D9
-  return hr;
-}
 
 // --- WndProc subclass
 
@@ -337,30 +222,23 @@ void init_thread() {
     wmtk_set_module_path(path);
   }
 
+  // Create logger + Lua state now (idempotent; wmtk_frame calls it too):
+  // engine init creates DirectInput devices before the first Present, and
+  // hook-install logs made before the logger existed went to spdlog's
+  // default stdout logger and were lost from the file/view
+  wmtk_init_logging_and_lua();
+
   HMODULE exe = GetModuleHandleW(L"WALL-E.exe");
   if (exe == nullptr) {
     SPDLOG_ERROR("wmtk: WALL-E.exe module not found");
     return;
   }
 
-  void *orig = nullptr;
-  if (iat_hook(exe, "d3d9.dll", "Direct3DCreate9",
-               reinterpret_cast<void *>(&Direct3DCreate9_hook), &orig)) {
-    g_orig_d3d_create9 = reinterpret_cast<Direct3DCreate9_t>(orig);
-    SPDLOG_INFO("wmtk: hooked d3d9!Direct3DCreate9");
-  } else {
-    SPDLOG_WARN("wmtk: IAT hook for Direct3DCreate9 failed");
-  }
+  install_d3d_hooks(exe);
+  install_di_hooks(exe);
 
-  orig = nullptr;
-  if (iat_hook(exe, "d3d9.dll", "Direct3DCreate9Ex",
-               reinterpret_cast<void *>(&Direct3DCreate9Ex_hook), &orig)) {
-    g_orig_d3d_create9ex = reinterpret_cast<Direct3DCreate9Ex_t>(orig);
-    SPDLOG_INFO("wmtk: hooked d3d9!Direct3DCreate9Ex");
-  }
-
-  SPDLOG_INFO("wmtk: hooks installed (tsc_state=0x{:08X})",
-              static_cast<unsigned>(addr_of(we::tsc_state())));
+  SPDLOG_DEBUG("wmtk: hooks installed (tsc_state=0x{:08X})",
+               static_cast<unsigned>(addr_of(we::tsc_state())));
 }
 
 DWORD WINAPI init_thread_proc(LPVOID) {
@@ -379,7 +257,10 @@ namespace {
 // (both exec paths funnel through it). The cave stub queues the line; wmtk.cpp
 // drains it to the log + wmtk.hooks.on_command
 
-std::deque<string> g_tsc_cmd_queue;
+std::deque<string> &tsc_cmd_queue() {
+  static std::deque<string> q;
+  return q;
+}
 std::mutex g_tsc_cmd_mutex;
 bool g_tsc_cmd_hook_installed = false;
 
@@ -387,9 +268,9 @@ void tsc_observe_cmd(const char *cmd) {
   if (cmd == nullptr || *cmd == '\0')
     return;
   std::lock_guard<std::mutex> lock(g_tsc_cmd_mutex);
-  if (g_tsc_cmd_queue.size() >= 4096)
-    g_tsc_cmd_queue.pop_front();
-  g_tsc_cmd_queue.emplace_back(cmd);
+  if (tsc_cmd_queue().size() >= 4096)
+    tsc_cmd_queue().pop_front();
+  tsc_cmd_queue().emplace_back(cmd);
 }
 
 } // namespace
@@ -430,15 +311,15 @@ void install_tsc_command_hook() {
   // relocated insns, jump back
   const uintptr_t observe = addr_of(&tsc_observe_cmd);
   string code;
-  code += "\x55";
+  code += 'U';
   code += "\x8B\xEC";
   code += "\x83\xE4\xF0"; // and esp,-16
   code += "\x83\xEC\x0C";
-  code += "\x57"; // arg = cmd
+  code += 'W'; // arg = cmd
   code += patch_asm::encode_mov_imm(
       0, static_cast<uint32_t>(observe)); // mov eax,imm32
   code += "\xFF\xD0";
-  code += "\xC9";
+  code += '\311';
   code += "\x8B\xC7";
   code += "\x8D\x50\x01";
   code += patch_asm::encode_jmp(cave + code.size(), site + 5); // jmp back
@@ -493,23 +374,32 @@ void install_tsc_command_hook() {
 // Returns false when nothing new arrived since the last call
 bool pop_tsc_command(string &out) {
   std::lock_guard<std::mutex> lock(g_tsc_cmd_mutex);
-  if (g_tsc_cmd_queue.empty())
+  if (tsc_cmd_queue().empty())
     return false;
-  out = std::move(g_tsc_cmd_queue.front());
-  g_tsc_cmd_queue.pop_front();
+  out = std::move(tsc_cmd_queue().front());
+  tsc_cmd_queue().pop_front();
   return true;
 }
 
 } // namespace wmtk_hooks
 
-// --- dllmain / exports
-
-// Exported via src/dinput8.def (undecorated name for the game's import)
-extern "C" HRESULT WINAPI DirectInput8Create(HINSTANCE hinst, DWORD dwVersion,
-                                             REFIID riidltf, LPVOID *ppvOut,
-                                             LPUNKNOWN punkOuter) {
-  return DirectInput8Create_proxy(hinst, dwVersion, riidltf, ppvOut, punkOuter);
+// Subclass the game window so ImGui gets input and ~ toggles the overlay
+// Safe to call every frame; no-ops once installed
+void wmtk_ensure_input_hook() {
+  if (g_orig_wndproc != nullptr || we::g_hwnd == nullptr)
+    return;
+  g_orig_wndproc_owner = we::g_hwnd;
+  g_orig_wndproc = fn_from_addr<WNDPROC>(static_cast<uintptr_t>(
+      SetWindowLongPtrW(we::g_hwnd, GWLP_WNDPROC,
+                        static_cast<LONG_PTR>(addr_of(&WndProc_hook)))));
+  if (g_orig_wndproc != nullptr)
+    SPDLOG_DEBUG("wmtk: WndProc subclassed on hwnd=0x{:X}",
+                 static_cast<unsigned>(addr_of(we::g_hwnd)));
+  else
+    SPDLOG_WARN("wmtk: SetWindowLongPtrW failed (err={})", GetLastError());
 }
+
+// --- dllmain / exports
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
   if (reason == DLL_PROCESS_ATTACH) {
@@ -537,13 +427,7 @@ void shutdown() {
                       reinterpret_cast<LONG_PTR>(g_orig_wndproc));
     g_orig_wndproc = nullptr;
   }
-  if (g_device_vtbl_copy != nullptr && we::g_d3d_device != nullptr) {
-    // Restore original Present/Reset entries (object may be gone; this is
-    // only safe while the process is still up)
-    g_device_vtbl_copy[kVtbl_Present] =
-        reinterpret_cast<void *>(g_orig_present);
-    g_device_vtbl_copy[kVtbl_Reset] = reinterpret_cast<void *>(g_orig_reset);
-  }
+  wmtk_d3d_restore_vtable();
 }
 
 } // namespace wmtk_hooks

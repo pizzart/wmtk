@@ -22,13 +22,14 @@ _META = {
 
 local log = wmtk.log.info
 local warn = wmtk.log.warn
+local ui = wmtk.ui
 
 coop = coop or {}
 
 local S = {
 	state = "idle", -- idle | spawn | settle | splitting | verify | active
-	players = 1,
-	chars = { "P_WALLE", "P_EVE", "P_WCLEAN", "P_W_BUTT" },
+	players = 2,
+	char_ids = { 1, 2, 4, 9 },
 	frames = 0, -- frame counter for staged commands
 	spawned = {},
 	world = nil,
@@ -169,9 +170,9 @@ function coop.enable(n, chars)
 	end
 	S.players = n
 	S.world = w
-	for i = 1, n do
-		S.chars[i] = (type(chars) == "table" and chars[i]) or S.chars[i] or PERSONAS[i]
-	end
+	-- for i = 1, n do
+	-- 	S.char_ids[i] = (type(chars) == "table" and table.) or S.chars[i] or PERSONAS[i]
+	-- end
 	begin_coop()
 end
 
@@ -181,7 +182,7 @@ function coop.disable()
 		wmtk.exec_console(string.format("SwitchGameToMono %s", w))
 	end
 	S.state = "idle"
-	S.players = 1
+	S.players = 2
 	S.world = nil
 	log("wmtk: co-op disabled")
 end
@@ -272,7 +273,7 @@ function wmtk.hooks.on_frame(_)
 		-- remove any stale slot, add with char, activate. All ConsoleInterp
 		for i = 2, S.players do
 			wmtk.exec_console(string.format("ReMoveGamePlayer %s %d", S.world, i))
-			wmtk.exec_console(string.format("AddGamePlayer %s %d %s", S.world, i, S.chars[i] or PERSONAS[i]))
+			wmtk.exec_console(string.format("AddGamePlayer %s %d %s", S.world, i, PERSONAS[S.char_ids[i]]))
 			wmtk.exec_console(string.format("ActivateGamePlayer %s %d", S.world, i))
 		end
 		log(string.format("wmtk: spawned players 2..%d on %s", S.players, S.world))
@@ -316,18 +317,30 @@ function wmtk.hooks.on_imgui()
 	if not wmtk.overlay_open() then
 		return
 	end
-	local ui = wmtk.ui
+
 	ui.begin("multiplayer mod")
-	local _, val = ui.slider_int("Players", 2, 2, 4)
+	local changed, players = ui.slider_int("Players", S.players, 2, 4, nil, ui.slider_flags.always_clamp)
+	if changed then
+		S.players = players
+	end
 	if S.state == "idle" then
 		if ui.button("Enable") then
-			coop.enable(val)
+			coop.enable(S.players)
 		end
 	else
 		if ui.button("Disable") then
 			coop.disable()
 		end
 	end
+
+	local x_avail, _ = ui.get_content_region_avail()
+	for i = 1, S.players do
+		local _, s = ui.calc_text_size(tostring(i))
+		ui.set_next_item_width(x_avail / S.players - s)
+		S.char_ids[i] = ui.combo(string.format("%d", i), S.char_ids[i], PERSONAS)
+		ui.same_line()
+	end
+
 	ui.text(coop.status())
 	ui.text(
 		string.format(

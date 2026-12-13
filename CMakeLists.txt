@@ -38,6 +38,11 @@ endif()
 
 add_compile_definitions("_CRT_SECURE_NO_DEPRECATE" "_CRT_SECURE_NO_WARNINGS" "_WINSOCK_DEPRECATED_NO_WARNINGS") # Disable CRT/Winsock warnings
 
+# Compile in SPDLOG_TRACE/DEBUG call sites (default active level is INFO,
+# which compiles them out entirely - they could never reach the ringbuffer
+# sink no matter what level is selected at runtime)
+add_compile_definitions(SPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_TRACE)
+
 option(WMTK_DOCS        "Build the documentation." OFF)
 
 set(CMAKE_CXX_STANDARD 23 CACHE INTERNAL "")
@@ -54,30 +59,33 @@ add_subdirectory(lib)
 # DX9/Lua hooks. Drop it next to WALL-E.exe.
 add_library(wmtk SHARED
   src/wmtk.cpp
-  src/hooks.cpp
-  src/bind.cpp
-  src/bind_impl.cpp
+  src/console.cpp
+  src/hooks/hooks.cpp
+  src/hooks/d3d9.cpp
+  src/hooks/dinput8.cpp
+  src/lua/bind.cpp
+  src/lua/bind_impl.cpp
   src/patch_asm.cpp
-  src/imgui_bind.cpp
+  src/lua/imgui_bind.cpp
   src/dinput8.def
 )
 set_target_properties(wmtk PROPERTIES OUTPUT_NAME "dinput8" PREFIX "")
 target_include_directories(wmtk PRIVATE src)
-target_link_libraries(wmtk PUBLIC imgui spdlog libluajit sol2 DXSDK d3d9 dinput8 xinput dbghelp dwmapi)
+target_link_libraries(wmtk PUBLIC imgui spdlog libluajit sol2 DXSDK backward d3d9 dinput8 xinput dbghelp dwmapi)
 
 # Regenerate wmtk.d.lua (EmmyLua/LuaLS annotations) whenever the binding
 # sources or the generator change.
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
 	add_custom_command(
-		OUTPUT ${CMAKE_SOURCE_DIR}/wmtk.d.lua ${CMAKE_SOURCE_DIR}/src/lua_signatures.h
+		OUTPUT ${CMAKE_SOURCE_DIR}/wmtk.d.lua ${CMAKE_SOURCE_DIR}/src/lua/lua_signatures.h
 		COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/gen_wmtk_d.py
 			-o ${CMAKE_SOURCE_DIR}/wmtk.d.lua
-		DEPENDS src/bind.cpp src/patch_asm.cpp src/imgui_bind.cpp tools/gen_wmtk_d.py
+		DEPENDS src/lua/bind.cpp src/patch_asm.cpp src/lua/imgui_bind.cpp tools/gen_wmtk_d.py
 			mods/coop.lua mods/dbg.lua mods/patches.lua
 		COMMENT "Generating wmtk.d.lua (LuaLS annotations) + lua_signatures.h"
 		VERBATIM)
-	add_custom_target(wmtk_lua_ls ALL DEPENDS ${CMAKE_SOURCE_DIR}/wmtk.d.lua ${CMAKE_SOURCE_DIR}/src/lua_signatures.h)
+	add_custom_target(wmtk_lua_ls ALL DEPENDS ${CMAKE_SOURCE_DIR}/wmtk.d.lua ${CMAKE_SOURCE_DIR}/src/lua/lua_signatures.h)
 	# lua_signatures.h is included by wmtk.cpp - generate it before compiling
 	add_dependencies(wmtk wmtk_lua_ls)
 

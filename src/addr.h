@@ -11,6 +11,21 @@
 #include <cstdint>
 #include <cstring>
 
+// Integer engine address to typed pointer (the one sanctioned int-to-ptr
+// cast; engine objects are addressed by uintptr_t throughout). Global
+// scope like addr_of (mem.h) so every TU finds it unqualified
+template <typename T> T *ptr_at(uintptr_t addr) {
+  // NOLINTNEXTLINE(performance-no-int-to-ptr)
+  return reinterpret_cast<T *>(addr);
+}
+
+// Integer address to function pointer (WinAPI returns LONG_PTR where a
+// WNDPROC is wanted, e.g. SetWindowLongPtrW)
+template <typename F> F fn_from_addr(uintptr_t addr) {
+  // NOLINTNEXTLINE(performance-no-int-to-ptr)
+  return reinterpret_cast<F>(addr);
+}
+
 namespace we {
 
 inline HMODULE g_exe_module = nullptr;
@@ -22,9 +37,7 @@ constexpr uintptr_t rva_of(uintptr_t va) { return va - g_exe_base; }
 constexpr uintptr_t va_of(uintptr_t rva) { return g_exe_base + rva; }
 
 // Resolve an absolute preferred-base VA to a runtime pointer
-inline void *at(uintptr_t va) {
-  return reinterpret_cast<void *>(g_exe_base + rva_of(va));
-}
+inline void *at(uintptr_t va) { return ptr_at<void>(g_exe_base + rva_of(va)); }
 
 // Locate WALL-E.exe's module base/size from its own headers (not the loader
 // base, which may differ if the image was relocated)

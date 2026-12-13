@@ -26,6 +26,19 @@ MD_PATH = ROOT / "tsc_commands.md"
 HEADER_PATH = ROOT / "src" / "tsc_commands.h"
 
 FIELDS = ["command", "handler", "exec", "usage", "desc"]
+
+
+def write_if_changed(path, text):
+    # Avoid bumping mtime when content is unchanged: the outputs are
+    # compile inputs (tsc_commands.h), so a rewrite alone would force
+    # dependents to rebuild even though nothing actually changed
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return False
+    except OSError:
+        pass
+    path.write_text(text, encoding="utf-8")
+    return True
 EXEC_TSC = "wmtk.exec_tsc"
 EXEC_CONSOLE = "wmtk.exec_console"
 NO_EXEC = "—"
@@ -110,7 +123,7 @@ def write_header(rows, path):
     for r in usages:
         out += usage_entry_lines(r["command"], r["usage"])
     out += ["};", "", "} // namespace wmtk_tsc", ""]
-    path.write_text("\n".join(out), encoding="utf-8")
+    write_if_changed(path, "\n".join(out))
     return len(console)
 
 
@@ -137,7 +150,7 @@ def write_md(rows, path):
             f"| `{r['command']}` | {md_escape(r['handler'])} | {ex} "
             f"| {md_escape(r['usage'])} | {md_escape(r['desc'])} |"
         )
-    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    write_if_changed(path, "\n".join(out) + "\n")
 
 
 def split_md_row(line):

@@ -5,6 +5,11 @@ add_library(DXSDK INTERFACE)
 target_include_directories(DXSDK INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/d3d9_headers")
 set_target_properties(DXSDK PROPERTIES SYSTEM TRUE)
 
+# backward-cpp: vendored single-header stack trace printer
+add_library(backward INTERFACE)
+target_include_directories(backward INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/backward")
+set_target_properties(backward PROPERTIES SYSTEM TRUE)
+
 # ImGui
 add_subdirectory(imgui EXCLUDE_FROM_ALL SYSTEM)
 

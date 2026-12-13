@@ -18,7 +18,7 @@
 #include "addr.h"
 #include "bind.h"
 #include "bind_impl.h"
-#include "hooks.h"
+#include "hooks/hooks.h"
 #include "imgui_bind.h"
 #include "mem.h"
 #include "patch_asm.h"
@@ -95,7 +95,7 @@ void register_all(sol::state &lua) {
   // Engine handle -> object resolution via HandleManager_Z::GetPtr (level()
   // manager) Returns the object pointer or 0. Handles the engine's slow-resolve
   // path, unlike a hand-rolled table walk
-  wmtk.set_function("resolve_handle", [](sol::object h) {
+  wmtk.set_function("resolve_handle", [](const sol::object &h) {
     we::resolve_exe_module();
     void *lvl = we::level();
     if (lvl == nullptr || we::resolve_handle == nullptr)
@@ -137,59 +137,60 @@ void register_all(sol::state &lua) {
   // --- memory
   auto mem = lua.create_table();
 
-  mem.set_function("read_u8", [](sol::object a) {
+  mem.set_function("read_u8", [](const sol::object &a) {
     uint8_t v = 0;
     return mem_read(as_addr(a), v) ? to_num(v) : 0.0;
   });
-  mem.set_function("read_u16", [](sol::object a) {
+  mem.set_function("read_u16", [](const sol::object &a) {
     uint16_t v = 0;
     return mem_read(as_addr(a), v) ? to_num(v) : 0.0;
   });
-  mem.set_function("read_u32", [](sol::object a) {
+  mem.set_function("read_u32", [](const sol::object &a) {
     uint32_t v = 0;
     return mem_read(as_addr(a), v) ? to_num(v) : 0.0;
   });
-  mem.set_function("read_i32", [](sol::object a) {
+  mem.set_function("read_i32", [](const sol::object &a) {
     int32_t v = 0;
     return mem_read(as_addr(a), v) ? to_num(v) : 0.0;
   });
-  mem.set_function("read_f32", [](sol::object a) {
+  mem.set_function("read_f32", [](const sol::object &a) {
     float v = 0;
     return mem_read(as_addr(a), v) ? to_num(v) : 0.0;
   });
-  mem.set_function("read_f64", [](sol::object a) {
+  mem.set_function("read_f64", [](const sol::object &a) {
     double v = 0;
     return mem_read(as_addr(a), v) ? v : 0.0;
   });
-  mem.set_function("read_ptr", [](sol::object a) {
+  mem.set_function("read_ptr", [](const sol::object &a) {
     uintptr_t v = 0;
     return mem_read(as_addr(a), v) ? to_num(v) : 0.0;
   });
-  mem.set_function("read_str", [](sol::object a, sol::optional<int> maxlen) {
-    uintptr_t addr = as_addr(a);
-    int max = maxlen.value_or(256);
-    if (addr == 0 || max <= 0)
-      return string();
-    if (max > 4096)
-      max = 4096;
-    string s;
-    s.reserve(64);
-    for (int i = 0; i < max; ++i) {
-      char c = 0;
-      if (!mem_read<char>(addr + i, c) || c == '\0')
-        break;
-      s.push_back(c);
-    }
-    return s;
-  });
-  mem.set_function("read_bytes", [](sol::object a, int n) {
+  mem.set_function("read_str",
+                   [](const sol::object &a, sol::optional<int> maxlen) {
+                     uintptr_t addr = as_addr(a);
+                     int max = maxlen.value_or(256);
+                     if (addr == 0 || max <= 0)
+                       return string();
+                     if (max > 4096)
+                       max = 4096;
+                     string s;
+                     s.reserve(64);
+                     for (int i = 0; i < max; ++i) {
+                       char c = 0;
+                       if (!mem_read<char>(addr + i, c) || c == '\0')
+                         break;
+                       s.push_back(c);
+                     }
+                     return s;
+                   });
+  mem.set_function("read_bytes", [](const sol::object &a, int n) {
     uintptr_t addr = as_addr(a);
     if (addr == 0 || n <= 0)
       return string();
     if (n > 65536)
       n = 65536;
     MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0 ||
+    if (VirtualQuery(ptr_at<const void>(addr), &mbi, sizeof(mbi)) == 0 ||
         mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
       return string();
     uintptr_t region_end = addr_of(mbi.BaseAddress) + mbi.RegionSize;
@@ -198,8 +199,7 @@ void register_all(sol::state &lua) {
     if (n <= 0)
       return string();
     auto s = string(static_cast<size_t>(n), '\0');
-    memcpy(s.data(), reinterpret_cast<const void *>(addr),
-           static_cast<size_t>(n));
+    memcpy(s.data(), ptr_at<const void>(addr), static_cast<size_t>(n));
     return s;
   });
 
@@ -215,28 +215,28 @@ void register_all(sol::state &lua) {
     return scan_pattern_impl(sol::state_view(ts), x, y, z, tol.value_or(0.5),
                              "f64");
   });
-  mem.set_function("write_u8", [](sol::object a, sol::object v) {
+  mem.set_function("write_u8", [](const sol::object &a, const sol::object &v) {
     return mem_write<uint8_t>(as_addr(a), static_cast<uint8_t>(as_addr(v)));
   });
-  mem.set_function("write_u16", [](sol::object a, sol::object v) {
+  mem.set_function("write_u16", [](const sol::object &a, const sol::object &v) {
     return mem_write<uint16_t>(as_addr(a), static_cast<uint16_t>(as_addr(v)));
   });
-  mem.set_function("write_u32", [](sol::object a, sol::object v) {
+  mem.set_function("write_u32", [](const sol::object &a, const sol::object &v) {
     return mem_write<uint32_t>(as_addr(a), static_cast<uint32_t>(as_addr(v)));
   });
-  mem.set_function("write_i32", [](sol::object a, sol::object v) {
+  mem.set_function("write_i32", [](const sol::object &a, const sol::object &v) {
     return mem_write<int32_t>(as_addr(a), static_cast<int32_t>(as_addr(v)));
   });
-  mem.set_function("write_f32", [](sol::object a, double v) {
+  mem.set_function("write_f32", [](const sol::object &a, double v) {
     return mem_write<float>(as_addr(a), static_cast<float>(v));
   });
-  mem.set_function("write_f64", [](sol::object a, double v) {
+  mem.set_function("write_f64", [](const sol::object &a, double v) {
     return mem_write<double>(as_addr(a), v);
   });
-  mem.set_function("write_ptr", [](sol::object a, sol::object v) {
+  mem.set_function("write_ptr", [](const sol::object &a, const sol::object &v) {
     return mem_write<uintptr_t>(as_addr(a), as_addr(v));
   });
-  mem.set_function("write_bytes", [](sol::object a, const string &s) {
+  mem.set_function("write_bytes", [](const sol::object &a, const string &s) {
     uintptr_t addr = as_addr(a);
     if (addr == 0 || s.empty())
       return false;
@@ -267,7 +267,7 @@ void register_all(sol::state &lua) {
   // wmtk.defer(fn|"code") -> coroutine. Resumed once per frame by
   // wmtk_bind::tick_deferred; coroutine.yield(number) sleeps that many
   // seconds (see wmtk.wait). Non-blocking: work spreads across frames
-  thr.set_function("defer", [](sol::this_state ts, sol::object fn) {
+  thr.set_function("defer", [](sol::this_state ts, const sol::object &fn) {
     return defer_impl(ts, fn);
   });
 

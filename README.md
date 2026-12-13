@@ -16,7 +16,7 @@ Asobo/Zouna) as a `dinput8.dll` proxy and provides:
 
 ```
 wmtk/           C++ sources (wmtk.cpp UI core, hooks.cpp injection,
-                bind.cpp Lua primitives, addr.h versioned addresses)
+                lua/bind.cpp Lua primitives, addr.h versioned addresses)
 mods/           Lua mods loaded at startup: coop.lua (co-op logic),
                 patches.lua (engine crash fixes), plus any user mods
 lib/            imgui, LuaJIT, sol2, spdlog, d3d9_headers
@@ -66,6 +66,8 @@ Notes:
   or the 387 FPU path; this build takes the 387 path).
 - mingw-w64 ships `libd3d9.a`, `libdinput8.a`, `libxinput.a`, `libdbghelp.a`
   and `libdwmapi.a` import libs — all linked automatically.
+- `./check.sh` runs clang-format + clang-tidy `--fix` over `src/` before
+  building (`--dry-run` writes nothing; `--format-only`/`--tidy-only` to split)
 
 #### Option B — clang-cl cross-compile (closest to upstream)
 

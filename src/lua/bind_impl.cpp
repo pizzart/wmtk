@@ -146,8 +146,8 @@ uint32_t find_player_mid(int slot0, uintptr_t *world_out) {
     return 0;
   const int worlds = static_cast<int>(worlds_u);
   for (int w = 0; w < worlds; ++w) {
-    const uint32_t world = we::resolve_handle(
-        we::level(), reinterpret_cast<const uint32_t *>(arr + w * 4));
+    const uint32_t world =
+        we::resolve_handle(we::level(), ptr_at<const uint32_t>(arr + w * 4));
     if (world == 0)
       continue;
     uint32_t slots = 0;
@@ -157,8 +157,8 @@ uint32_t find_player_mid(int slot0, uintptr_t *world_out) {
     uint32_t handle = 0;
     if (!mem_read<uint32_t>(entry, handle) || handle == 0)
       continue;
-    const uint32_t mid = we::resolve_handle(
-        we::level(), reinterpret_cast<const uint32_t *>(entry));
+    const uint32_t mid =
+        we::resolve_handle(we::level(), ptr_at<const uint32_t>(entry));
     if (mid != 0) {
       if (world_out != nullptr)
         *world_out = world;
@@ -179,8 +179,8 @@ int player_count_impl() {
     if (SplitManager::read_world_count(sm, worlds_u) &&
         SplitManager::read_world_handles(sm, arr) && arr != 0 &&
         worlds_u != 0) {
-      const uint32_t world = we::resolve_handle(
-          we::level(), reinterpret_cast<const uint32_t *>(arr));
+      const uint32_t world =
+          we::resolve_handle(we::level(), ptr_at<const uint32_t>(arr));
       uint32_t n = 0;
       if (world != 0 && GameWorld::read_player_count(world, n) && n > 0 &&
           n <= static_cast<uint32_t>(k_max_players))
@@ -203,8 +203,8 @@ bool player_chain(int slot0, uintptr_t &player, uintptr_t &mid,
     return false;
   mid = mid_obj;
 
-  const uint32_t ag = we::resolve_handle(
-      we::level(), reinterpret_cast<const uint32_t *>(mid_obj + 0x70));
+  const uint32_t ag =
+      we::resolve_handle(we::level(), ptr_at<const uint32_t>(mid_obj + 0x70));
   if (ag == 0)
     return false;
   agent = ag;
@@ -214,8 +214,8 @@ bool player_chain(int slot0, uintptr_t &player, uintptr_t &mid,
   // object)
   uint32_t pawn = 0;
   if (PlayerAgent::read_pawn(agent, pawn) && pawn != 0) {
-    entity = we::resolve_handle(
-        we::level(), reinterpret_cast<const uint32_t *>(pawn + 0x58));
+    entity =
+        we::resolve_handle(we::level(), ptr_at<const uint32_t>(pawn + 0x58));
   }
   return true;
 }
@@ -468,7 +468,10 @@ struct ExecJob {
 };
 
 std::mutex g_exec_mutex;
-std::deque<ExecJob> g_exec_queue;
+std::deque<ExecJob> &exec_queue() {
+  static std::deque<ExecJob> q;
+  return q;
+}
 
 // First token of a command line (leading blanks and an optional I@
 // script prefix stripped) for interpreter routing
@@ -501,7 +504,7 @@ bool queue_exec(const char *cmd, bool console) {
     return false;
   }
   std::lock_guard<std::mutex> lock(g_exec_mutex);
-  g_exec_queue.push_back({cmd, console});
+  exec_queue().push_back({cmd, console});
   return true;
 }
 
@@ -548,7 +551,7 @@ int flush_exec_queue() {
   std::deque<ExecJob> jobs;
   {
     std::lock_guard<std::mutex> lock(g_exec_mutex);
-    jobs.swap(g_exec_queue);
+    jobs.swap(exec_queue());
   }
   for (const ExecJob &job : jobs)
     run_exec(job);
@@ -655,8 +658,8 @@ sol::table scan_pattern_impl(sol::state_view lua, double x, double y, double z,
 
   uintptr_t addr = 0x10000;
   MEMORY_BASIC_INFORMATION mbi{};
-  while (addr < 0x7FFE0000 && VirtualQuery(reinterpret_cast<LPCVOID>(addr),
-                                           &mbi, sizeof(mbi)) != 0) {
+  while (addr < 0x7FFE0000 &&
+         VirtualQuery(ptr_at<const void>(addr), &mbi, sizeof(mbi)) != 0) {
     uintptr_t next = addr_of(mbi.BaseAddress) + mbi.RegionSize;
     const bool readable =
         mbi.State == MEM_COMMIT &&
@@ -699,7 +702,7 @@ sol::table scan_pattern_impl(sol::state_view lua, double x, double y, double z,
   return t;
 }
 
-sol::object defer_impl(sol::this_state ts, sol::object fn) {
+sol::object defer_impl(sol::this_state ts, const sol::object &fn) {
   auto lua = sol::state_view(ts);
   sol::object co;
   if (fn.is<string>()) {

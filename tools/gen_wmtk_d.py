@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Generate wmtk.d.lua — EmmyLua/LuaLS annotations for the wmtk Lua API.
 
-Parses the sol2 registration calls in src/bind.cpp, src/patch_asm.cpp and
-src/imgui_bind.cpp
+Parses the sol2 registration calls in src/lua/bind.cpp, src/patch_asm.cpp and
+src/lua/imgui_bind.cpp
 (set_function / create_table_with / table aliases / constant tables) and emits
 a .lua stub file that lua-language-server can index for completion, hover and
 diagnostics.
 
 Usage:  python3 tools/gen_wmtk_d.py [-o wmtk.d.lua]
 
-The output is a *stub*: values in constant tables are placeholders (0) with
-the original C++ enum name in a comment. Regenerate after changing bindings.
+The output is a *stub*: constant table fields carry the real enum values
+parsed from imgui.h (0 when unparsable) with the original C++ enum name in
+a comment. Regenerate after changing bindings.
 """
 
 import re
@@ -19,14 +20,95 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CPP_FILES = [
-    ROOT / "src" / "bind.cpp",
+    ROOT / "src" / "lua" / "bind.cpp",
     ROOT / "src" / "patch_asm.cpp",
-    ROOT / "src" / "imgui_bind.cpp",
+    ROOT / "src" / "lua" / "imgui_bind.cpp",
 ]
 IMGUI_H = ROOT / "lib" / "imgui" / "imgui" / "imgui.h"
 DEFAULT_OUT = ROOT / "wmtk.d.lua"
 
 MAX_DOC_LINES = 14
+
+_ENUM_VALUES = None
+_ENUM_BITSHIFT = set()  # enumerators defined with a << in their expression
+
+
+def _eval_enum_expr(expr, values):
+    expr = expr.split("//")[0].strip()
+
+    def sub(mm):
+        n = mm.group(0)
+        if n not in values:
+            raise KeyError(n)
+        return str(values[n])
+
+    try:
+        e = re.sub(r"\bImGui\w+\b", sub, expr)
+    except KeyError:
+        return None
+    if not re.fullmatch(r"[0-9a-fA-FxX\s<<>>|&~()+\-*]+", e):
+        return None
+    try:
+        return int(eval(e, {}, {}))
+    except Exception:
+        return None
+
+
+def enum_values():
+    """Enumerator name -> int value, parsed from lib/imgui/imgui/imgui.h.
+
+    Sequential values are inferred; explicit expressions (shifts, ors,
+    references to earlier enumerators) are evaluated. Unknown -> absent.
+    """
+    global _ENUM_VALUES
+    if _ENUM_VALUES is not None:
+        return _ENUM_VALUES
+    values = {}
+    text = IMGUI_H.read_text(encoding="utf-8", errors="replace")
+    for m in re.finditer(r"enum\s+(ImGui\w+)(?:\s*:\s*\w+)?\s*\{", text):
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        if text[line_start : m.start()].strip().startswith("//"):
+            continue
+        body = text[m.end() : text.index("};", m.end())]
+        # Strip comments, then split enumerators on commas (several may
+        # share a line); value expressions contain no commas
+        joined = " ".join(ln.split("//")[0] for ln in body.splitlines())
+        prev = -1
+        for seg in joined.split(","):
+            lm = re.search(r"(ImGui\w+)\s*(?:=\s*(.+))?$", seg.strip())
+            if not lm:
+                continue
+            name, expr = lm.group(1), lm.group(2)
+            if expr is None:
+                val = prev + 1
+            else:
+                refs = re.findall(r"\bImGui\w+\b", expr)
+                if (
+                    "<<" in expr
+                    or re.fullmatch(r"\(?\s*0[xX][0-9a-fA-F]+\s*\)?", expr.strip())
+                    or (refs and all(r in _ENUM_BITSHIFT for r in refs))
+                ):
+                    _ENUM_BITSHIFT.add(name)
+                val = _eval_enum_expr(expr.strip(), values)
+                if val is None:
+                    val = prev + 1
+            values[name] = val
+            prev = val
+    _ENUM_VALUES = values
+    return values
+
+
+def write_if_changed(path, text):
+    # Avoid bumping mtime when content is unchanged: lua_signatures.h is
+    # a compile input, so a rewrite alone would force dependents (wmtk.cpp)
+    # to rebuild even though nothing actually changed
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return False
+    except OSError:
+        pass
+    path.write_text(text, encoding="utf-8")
+    return True
 
 
 def _clean_comment_line(line):
@@ -906,14 +988,25 @@ def emit(path_funcs, consts, out):
             emit_table(parent)
             if not info["consts"]:
                 a(f"wmtk.{path[len('wmtk.') :]} = {{}}")
-        # constants -> literal fields (values are placeholders)
+        # constants -> literal fields (real enum values where parsed)
         if info["consts"]:
             if path in TABLE_DOCS:
                 a(f"--- {TABLE_DOCS[path]}")
             a(f"wmtk.{path[len('wmtk.') :]} = {{")
             for key, rhs in sorted(info["consts"]):
                 k = f'["{key}"]' if key in LUA_KEYWORDS else key
-                a(f"    {k} = 0, -- {rhs}")
+                v = enum_values().get(rhs)
+                if v is None and rhs.startswith("spdlog::level::"):
+                    v = {"trace": 0, "debug": 1, "info": 2, "warn": 3,
+                         "err": 4, "critical": 5, "off": 6}.get(
+                        rhs.rsplit("::", 1)[1], 0)
+                if v is None:
+                    lit = "0"
+                elif rhs in _ENUM_BITSHIFT and v >= 0:
+                    lit = f"0b{v:b}"  # bitshift-defined flags read as binary
+                else:
+                    lit = str(v)
+                a(f"    {k} = {lit}, -- {rhs}")
             a("}")
         # hook fields -> typed nil assignments (mods provide implementations)
         for hname, (hparams, hrets) in sorted(info.get("hook_fields", {}).items()):
@@ -942,7 +1035,7 @@ def emit(path_funcs, consts, out):
 
     emit_table("wmtk")
 
-    Path(out).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_if_changed(Path(out), "\n".join(lines) + "\n")
     print(f"wrote {out} ({len(lines)} lines)")
 
 
@@ -1007,7 +1100,7 @@ def signature_entry_lines(name, sig):
 
 
 def emit_signatures_header(all_funcs, out_path):
-    """src/lua_signatures.h: {name, signature} table for the Lua console
+    """src/lua/lua_signatures.h: {name, signature} table for the Lua console
     input tooltip (deduped by path, first wins)."""
     lines = [
         "#pragma once",
@@ -1031,7 +1124,7 @@ def emit_signatures_header(all_funcs, out_path):
         seen.add(path)
         lines += signature_entry_lines(path, format_signature(path, params, rets))
     lines += ["};", "", "} // namespace wmtk_sig", ""]
-    out_path.write_text("\n".join(lines), encoding="utf-8")
+    write_if_changed(out_path, "\n".join(lines))
 
 
 def main():
@@ -1081,7 +1174,7 @@ def main():
     emit(all_funcs, all_consts, out)
 
     lua_funcs = parse_lua_mods()
-    emit_signatures_header(all_funcs + lua_funcs, ROOT / "src" / "lua_signatures.h")
+    emit_signatures_header(all_funcs + lua_funcs, ROOT / "src" / "lua" / "lua_signatures.h")
     print(f"lua_signatures.h: {len(all_funcs) + len(lua_funcs)} signatures")
 
 
