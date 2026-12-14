@@ -111,34 +111,41 @@ wmtk.hooks.on_imgui = nil
 wmtk.hooks.on_init = nil
 --- Logging to the wmtk log (spdlog backend).
 wmtk.log = {}
---- Write a message to the wmtk log (spdlog backend).
+--- Write a message to the wmtk log (string.format args).
+---@param format string
 ---@param ... any
-function wmtk.log.critical(...) end
+function wmtk.log.critical(format, ...) end
 
---- Write a message to the wmtk log (spdlog backend).
+--- Write a message to the wmtk log (string.format args).
+---@param format string
 ---@param ... any
-function wmtk.log.debug(...) end
+function wmtk.log.debug(format, ...) end
 
---- Write a message to the wmtk log (spdlog backend).
+--- Write a message to the wmtk log (string.format args).
+---@param format string
 ---@param ... any
-function wmtk.log.error(...) end
+function wmtk.log.error(format, ...) end
 
---- Write a message to the wmtk log (spdlog backend).
+--- Write a message to the wmtk log (string.format args).
+---@param format string
 ---@param ... any
-function wmtk.log.info(...) end
+function wmtk.log.info(format, ...) end
 
 --- Write a message at the given level (see wmtk.log.level).
 ---@param level number
+---@param format string
 ---@param ... any
-function wmtk.log.log(level, ...) end
+function wmtk.log.log(level, format, ...) end
 
---- Write a message to the wmtk log (spdlog backend).
+--- Write a message to the wmtk log (string.format args).
+---@param format string
 ---@param ... any
-function wmtk.log.trace(...) end
+function wmtk.log.trace(format, ...) end
 
---- Write a message to the wmtk log (spdlog backend).
+--- Write a message to the wmtk log (string.format args).
+---@param format string
 ---@param ... any
-function wmtk.log.warn(...) end
+function wmtk.log.warn(format, ...) end
 
 --- spdlog level constants for wmtk.log.log().
 --- spdlog level constants for wmtk.log.log().

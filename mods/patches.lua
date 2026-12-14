@@ -42,7 +42,7 @@ end
 local function site_matches(site, expect)
 	local actual = wmtk.mem.read_bytes(site, #expect)
 	if actual ~= expect then
-		warn(string.format("site bytes mismatch at 0x%X: got [%s] want [%s]", site, P.hex(actual), P.hex(expect)))
+		warn("site bytes mismatch at 0x%X: got [%s] want [%s]", site, P.hex(actual), P.hex(expect))
 		return false
 	end
 	return true
@@ -107,7 +107,7 @@ function M.sound()
 	end
 
 	mark("sound")
-	log(string.format("wmtk.soundfix: patched site=0x%X cave=0x%X", site, cave))
+	wmtk.log.debug("wmtk.soundfix: patched site=0x%X cave=0x%X", site, cave)
 	return true
 end
 
@@ -176,7 +176,7 @@ function M.camera()
 	end
 
 	mark("camera")
-	log(string.format("wmtk.camerafix: patched site=0x%X cave=0x%X", site, cave))
+	wmtk.log.debug("wmtk.camerafix: patched site=0x%X cave=0x%X", site, cave)
 	return true
 end
 
@@ -257,7 +257,7 @@ function M.gameclip()
 	end
 
 	mark("gameclip")
-	log(string.format("wmtk.gameclipfix: patched site=0x%X cave=0x%X", site, cave))
+	wmtk.log.debug("wmtk.gameclipfix: patched site=0x%X cave=0x%X", site, cave)
 	return true
 end
 
@@ -326,7 +326,7 @@ function M.mission()
 	end
 
 	mark("mission")
-	log(string.format("wmtk.missionfix: patched site=0x%X cave=0x%X", site, cave))
+	wmtk.log.debug("wmtk.missionfix: patched site=0x%X cave=0x%X", site, cave)
 	return true
 end
 
@@ -404,7 +404,7 @@ function M.copyblock()
 	end
 
 	mark("copyblock")
-	log(string.format("wmtk.copyblockfix: patched site=0x%X cave=0x%X", site, cave))
+	wmtk.log.debug("wmtk.copyblockfix: patched site=0x%X cave=0x%X", site, cave)
 	return true
 end
 
@@ -467,21 +467,200 @@ function M.handle130()
 	end
 
 	mark("handle130")
-	log(string.format("wmtk.handle130fix: patched site=0x%X cave=0x%X", site, cave))
+	wmtk.log.debug("wmtk.handle130fix: patched site=0x%X cave=0x%X", site, cave)
+	return true
+end
+
+-- ---------------------------------------------------------------------------
+-- fpv: CS_Class_DYNRUN::Update (0x5fe010) and CS_Class_DYNWAIT::Update
+-- (0x6085f0) enter dyn state 0xc (CS_Class_DYN1STVIEW, the binoculars/FPV
+-- state bound to V / FIRST_VIEW) only when ScriptManager_G::GetNbPlayer
+-- (0x6b2240) returns 1, so FPV never opens in multiplayer. The exit path
+-- in DYN1STVIEW::Update has no such gate. Fix: NOP the two jne
+-- instructions after the cmp eax,1 following each GetNbPlayer call
+--   0x5fe699  call GetNbPlayer ; 83 F8 01 cmp eax,1 ; 75 2C jne skip
+--   0x608818  call GetNbPlayer ; 83 F8 01 cmp eax,1 ; 75 2B jne skip
+-- ---------------------------------------------------------------------------
+
+function M.fpv()
+	if already("fpv") then
+		return true
+	end
+
+	local sites = {
+		{ va(0x1fe6a1), "\x75\x2C" }, -- VA 0x5fe6a1 (DYNRUN)
+		{ va(0x208820), "\x75\x2B" }, -- VA 0x608820 (DYNWAIT)
+	}
+	for _, s in ipairs(sites) do
+		local site = s[1]
+		if site == 0 then
+			warn("wmtk.fpvfix: exe base unresolved")
+			return false
+		end
+		if not site_matches(site, s[2]) then
+			warn("wmtk.fpvfix: bad site")
+			return false
+		end
+		if not wmtk.mem.write_bytes(site, P.nop(2)) then
+			warn("wmtk.fpvfix: site write failed")
+			return false
+		end
+		wmtk.log.debug("wmtk.fpvfix: patched site=0x%X", site)
+	end
+
+	mark("fpv")
+	return true
+end
+
+-- ---------------------------------------------------------------------------
+-- missiontemplates: MissionManager_G::sub_6d3ea0 (tail of the regbatch
+-- register-volume pass, sub_6c8660) loop1 resets every non-global mission
+-- template to state 0 when GetNbPlayer>=2 and template slot88 (+0x1c0,
+-- bare RET stub, AL=0) returns 0; its final loop then deletes all state-0
+-- templates from the manager array. Result: in multiplayer every level
+-- mission template (e.g. MISSION_SIMON1 panel) is unregistered right after
+-- loading, so MissionVolume slot40 finds no template and panel minigames
+-- never trigger. SP is unaffected (nb<=1 skips the reset for AL=0).
+-- Fix: make the AL=0 branch unconditional-skip (JLE -> JMP, same target)
+--   0x6d3eeb  7E 0D  jle skip_change_state   ->   EB 0D  jmp skip_change_state
+-- ---------------------------------------------------------------------------
+
+function M.missiontemplates()
+	if already("missiontemplates") then
+		return true
+	end
+
+	local site = va(0x2d3eeb) -- VA 0x6d3eeb (sub_6d3ea0 loop1, AL=0 branch)
+	if site == 0 then
+		warn("wmtk.missiontemplatesfix: exe base unresolved")
+		return false
+	end
+	if not site_matches(site, "\x7E\x0D") then
+		warn("wmtk.missiontemplatesfix: bad site")
+		return false
+	end
+	if not wmtk.mem.write_bytes(site, "\xEB\x0D") then
+		warn("wmtk.missiontemplatesfix: site write failed")
+		return false
+	end
+	wmtk.log.debug("wmtk.missiontemplatesfix: patched site=0x%X", site)
+
+	mark("missiontemplates")
+	return true
+end
+
+-- ---------------------------------------------------------------------------
+-- health: dyn-state damage entry sub_60d2a0 only calls
+-- ScriptManager_G::DecreaseHealth (0x6b9740) when GetNbPlayer()==1 or its
+-- char arg a1 is nonzero. Every gameplay caller (DYNIMPACT, DYNFALL,
+-- DYNEVEFLY, ...) passes a1=0, so in multiplayer damage is never applied:
+-- players take hit reactions but health never drops and they cannot die.
+-- Fix: NOP the a1==0 skip (JZ after cmp byte [esp+0x14],0)
+--   0x60d2ee  74 1A  jz skip_decrease_health   ->   90 90  nop nop
+-- ---------------------------------------------------------------------------
+
+function M.health()
+	if already("health") then
+		return true
+	end
+
+	local site = va(0x20d2ee) -- VA 0x60d2ee (sub_60d2a0 MP damage gate)
+	if site == 0 then
+		warn("wmtk.healthfix: exe base unresolved")
+		return false
+	end
+	if not site_matches(site, "\x74\x1A") then
+		warn("wmtk.healthfix: bad site")
+		return false
+	end
+	if not wmtk.mem.write_bytes(site, P.nop(2)) then
+		warn("wmtk.healthfix: site write failed")
+		return false
+	end
+	wmtk.log.debug("wmtk.healthfix: patched site=0x%X", site)
+
+	mark("health")
+	return true
+end
+
+-- ---------------------------------------------------------------------------
+-- allbreak: Mission_AllBreak::vfunc_84 (0x702160) is a 5-byte stub
+-- `call 0x701f10; ret 4`; 0x701f10 has no other caller. On death-respawn
+-- Teleport_G::StartTeleport broadcasts slot84 to every mission template,
+-- and 0x701f10 un-breaks every recorded broken crate (reset 0x679150 per
+-- object, clear list + broken count). SP design (checkpoint reload), but
+-- in coop any player's death resurrects crates in the shared world.
+-- Fix: cave gates the stub's call on GetNbPlayer (0x6b2240, global-based,
+-- plain ret): nb<2 calls 0x701f10 as before, nb>=2 skips to the ret 4.
+--   0x702160  E8 AB FD FF FF  call 0x701f10   ->   JMP cave
+-- Cave (40 bytes): push eax/ecx/edx; call GetNbPlayer; cmp eax,2; jb do_call;
+-- pop edx/ecx/eax; jmp back; do_call: pop edx/ecx/eax; call 0x701f10; jmp back
+-- ---------------------------------------------------------------------------
+
+function M.allbreak()
+	if already("allbreak") then
+		return true
+	end
+
+	local site = va(0x302160) -- VA 0x702160 (Mission_AllBreak::vfunc_84 stub)
+	local back = va(0x302165) -- VA 0x702165 (stub ret 4)
+	local getnb = va(0x2b2240) -- VA 0x6b2240 (ScriptManager_G::GetNbPlayer)
+	local unbreak = va(0x301f10) -- VA 0x701f10 (un-break all recorded crates)
+	if site == 0 or getnb == 0 then
+		warn("wmtk.allbreakfix: exe base unresolved")
+		return false
+	end
+	if not site_matches(site, "\xE8\xAB\xFD\xFF\xFF") then
+		warn("wmtk.allbreakfix: bad site")
+		return false
+	end
+
+	local cave = P.code_cave(48)
+	if cave == 0 then
+		warn("wmtk.allbreakfix: no code cave found")
+		return false
+	end
+
+	-- site patch: JMP cave (5 bytes, covers the whole CALL)
+	if not wmtk.mem.write_bytes(site, P.jmp(site, cave)) then
+		warn("wmtk.allbreakfix: site write failed")
+		return false
+	end
+
+	local docall = cave + 27
+	local code = P.push("eax") -- push eax            cave+0
+		.. P.push("ecx") -- push ecx                    cave+1
+		.. P.push("edx") -- push edx                    cave+2
+		.. "\xE8" .. P.u32(getnb - (cave + 3 + 5)) -- call GetNbPlayer, ends cave+8
+		.. P.cmp("eax", 2) -- cmp eax,2                  ends cave+13
+		.. P.jb(cave + 13, docall) -- jb do_call (nb<2)    ends cave+19
+		.. "\x5A\x59\x58" -- pop edx/ecx/eax            ends cave+22
+		.. P.jmp(cave + 22, back) -- jmp stub ret 4       ends cave+27
+		.. "\x5A\x59\x58" -- do_call: pop edx/ecx/eax   ends cave+30
+		.. "\xE8" .. P.u32(unbreak - (cave + 30 + 5)) -- call 0x701f10, ends cave+35
+		.. P.jmp(cave + 35, back) -- jmp stub ret 4       ends cave+40
+
+	if not wmtk.mem.write_bytes(cave, code) then
+		warn("wmtk.allbreakfix: cave write failed")
+		return false
+	end
+	wmtk.log.debug("wmtk.allbreakfix: patched site=0x%X cave=0x%X", site, cave)
+
+	mark("allbreak")
 	return true
 end
 
 function wmtk.hooks.on_init()
 	-- Engine crash patches are defined by mods/patches.lua and applied here
 	-- once the engine globals exist. Each patch verifies the site bytes first
-	for _, name in ipairs({ "sound", "camera", "gameclip", "mission", "copyblock", "handle130" }) do
+	for _, name in ipairs({ "sound", "camera", "gameclip", "mission", "copyblock", "handle130", "fpv", "missiontemplates", "health", "allbreak" }) do
 		local fn = M[name]
 		if type(fn) == "function" then
 			local ok, res = pcall(fn)
 			if ok and res then
-				log(string.format("wmtk: %s crash-fix applied", name))
+				log("wmtk: %s crash-fix applied", name)
 			else
-				warn(string.format("wmtk: %sfix failed: %s", name, tostring(res)))
+				warn("wmtk: %sfix failed: %s", name, tostring(res))
 			end
 		end
 	end

@@ -27,12 +27,8 @@ local ui = wmtk.ui
 coop = coop or {}
 
 local S = {
-	state = "idle", -- idle | spawn | settle | splitting | verify | active
-	players = 2,
-	char_ids = { 1, 2, 4, 9 },
-	frames = 0, -- frame counter for staged commands
-	spawned = {},
-	world = nil,
+	char_ids = { 1, 2 },
+	player_count_setup = 2,
 }
 
 local PERSONAS = {
@@ -65,158 +61,47 @@ local level_fixes = {
 	-- }
 }
 
-local tick_world = nil
-local function per_level_tick()
-	-- current_world() can trigger a memory scan; don't call it every frame
-	if S.frames % 120 ~= 0 then
-		if tick_world == nil then
-			return
-		end
-	else
-		tick_world = current_world()
-	end
-	local w = tick_world
-	if not w then
-		return
-	end
-	local fix = level_fixes[w]
-	if fix and fix.tick then
-		fix.tick(w)
-	end
-end
-
--- ---------------------------------------------------------------------------
--- co-op state machine
---
--- Command paths (verified against the binary)
---   SetSPLIT / PlayLevel / LAUNCHMission  -> game-side TSC commands
---     (RegisterUserCommand registrations; wmtk.exec routes these to exec_tsc).
---     SetSPLIT resolves the world itself and emits
---     "SwitchGameToMUlti <world> 2" through the console interpreter internally
---   SwitchGameToMUlti / SwitchGameToMono / AddGamePlayer / ActivateGamePlayer
---   / RemoveGamePlayer                     -> engine ConsoleInterp commands
---     (wmtk.exec routes these to exec_console, Console_Z::PushCommand).
---     They read the ConsoleInterp parser state at tsc_state+0x67c4 (argc) /
---     +0x67c8.. (argv) / +0x6820 (numeric args) - exec_tsc (InterpCommand)
---     alone silently no-ops for them
---   Player ids are 1-based (fn_AddGamePlayer validates id in [1,4] and uses
---   it as the split_mgr viewport index): P1=1, P2=2
---
--- Flow (verified in-game)
---   spawn:      exec_console AddGamePlayer/ActivateGamePlayer for slots
---               2..N - the same commands mission scripts issue through
---               Console_Z::PushCommand (see ScriptManager_G::ChangePerso). Spawns characters into the
---               LIVE level; no reload (PlayLevelMulti reload crashes when
---               the level is already loaded)
---   settle:     grace period for entities/cameras to come up
---   splitting:  exec_console SwitchGameToMUlti <world> N - splits viewports
---               and binds cameras to the spawned players
---   verify -> active
--- ---------------------------------------------------------------------------
-
-local VERIFY_FRAMES = 120 -- ~2s grace before declaring success
-local STAGE_DELAY = 30 -- frames between staged commands
-
--- Read argv[1] of the last ConsoleInterp command (the world-name arg of
--- "SwitchGameToMUlti <world> N" emitted by SetSPLIT). Returns nil unless it
--- looks like a world name
-local function world_from_tokens()
-	local ts = wmtk.g.tsc_state()
-	if ts == 0 then
-		return nil
-	end
-	if wmtk.mem.read_u32(ts + 0x67c4) < 3 then
-		return nil
-	end -- need >=3 tokens
-	local cmd = wmtk.mem.read_str(wmtk.mem.read_u32(ts + 0x67c8), 32)
-	if cmd:upper() ~= "SWITCHGAMETOMULTI" then
-		return nil
-	end
-	local p = wmtk.mem.read_u32(ts + 0x67cc)
-	if p == 0 then
-		return nil
-	end
-	local s = wmtk.mem.read_str(p, 48)
-	if s:match("^[A-Z][A-Z0-9_]*$") then
-		return s
-	end
-	return nil
-end
-
-local function any_world()
-	-- tokens are authoritative right after SetSPLIT; the handle path can
-	-- return a stale cached world from a previous level
-	return world_from_tokens() or current_world()
-end
-
-local function begin_coop()
-	S.state = "spawn"
-	S.frames = 0
-	S.spawned = {}
-	log(string.format("wmtk: enabling %dP co-op on %s", S.players, S.world))
-end
-
-function coop.enable(n, chars)
-	n = tonumber(n) or 2
-	if n < 2 or n > 4 then
-		warn("wmtk: player count must be 2..4")
-		return
-	end
-	-- world must be known BEFORE relaunch (PlayLevelMulti needs the name)
+function coop.start()
 	local w = current_world()
-	if not w or w == "MENU" or w == "GLOBAL" then
-		warn("wmtk: world unknown — get into a level first")
-		return
+	local chars = {}
+	for i, idx in ipairs(S.char_ids) do
+		chars[i] = PERSONAS[idx]
 	end
-	S.players = n
-	S.world = w
-	-- for i = 1, n do
-	-- 	S.char_ids[i] = (type(chars) == "table" and table.) or S.chars[i] or PERSONAS[i]
-	-- end
-	begin_coop()
-end
 
-function coop.disable()
-	local w = any_world()
-	if w then
-		wmtk.exec_console(string.format("SwitchGameToMono %s", w))
-	end
-	S.state = "idle"
-	S.players = 2
-	S.world = nil
-	log("wmtk: co-op disabled")
-end
-
--- Cold-boot path: restart the current level as a multi session
--- PlayLevelMulti only works from the MENU world - issuing it while a
--- level is live hangs the loader or hits a stale-state crash. So when
--- we're in-level, go BackToMenu first, then fire the command
--- Usage from the Lua console: coop.play_level_multi("TU_EARTH", "P_WALLE", "P_EVE")
-function coop.play_level_multi(world, ...)
-	if not world then
-		world = current_world()
-	end
-	local chars = { ... }
-	if #chars == 0 then
-		chars = { "P_WALLE", "P_EVE" }
-	end
-	local parts = { "PlayLevelMulti", world }
+	local parts = { "PlayLevelMulti", w }
 	for _, c in ipairs(chars) do
 		parts[#parts + 1] = c
 	end
 	local cmd = table.concat(parts, " ")
 
-	if world and world ~= "MENU" and world ~= "GLOBAL" then
-		exec("BackToMenu")
-		wmtk.thread.defer(function()
-			wmtk.thread.wait(1)
-			exec(cmd)
-			wmtk.thread.wait(1)
-			exec("SetSPLIT")
-		end)
-	else
+	wmtk.thread.defer(function()
+		-- load "chapter" instead of just "level"
+		local flag = wmtk.exe_base() + 0x4c05ff -- VA 0x8c05ff - 0x400000
+		wmtk.mem.write_u8(flag, 1)
+
 		exec(cmd)
+		wmtk.thread.wait(1)
+		exec("SetSPLIT")
+		local x, y, z = wmtk.get_position(0)
+		if x ~= nil then
+			for i, _ in ipairs(S.char_ids) do
+				coop.teleport(x, y, z, i - 1, true)
+			end
+		end
+		local gd = wmtk.g.game_data()
+		local sp = wmtk.mem.read_bytes(gd + 0x4e0, 0x1c)
+		for slot = 0, S.player_count_setup - 1 do
+			wmtk.mem.write_bytes(gd + 0x4fc + slot * 0x1c, sp)
+		end
+	end)
+end
+
+function coop.stop()
+	local w = current_world()
+	if w then
+		wmtk.exec_console(string.format("SwitchGameToMono %s", w))
 	end
+	log("wmtk: co-op disabled")
 end
 
 -- Teleport through the game's own teleport request (does not rubber-band)
@@ -237,76 +122,12 @@ function coop.teleport(x, y, z, slot, set_spawn)
 	return done
 end
 
--- Per-player helper for the coop mod: teleport player at `slot` (0-based)
-function coop.teleport_player(slot, x, y, z, set_spawn)
-	return coop.teleport(x, y, z, slot, set_spawn)
-end
-
--- Live position of the player at `slot` (0-based, default slot 0)
--- Returns x, y, z or nil when the slot has no live player
---   local x, y, z = coop.get_position(1)   -- second player
-function coop.get_position(slot)
-	local s = slot and tonumber(slot) or 0
-	return wmtk.get_position(s)
-end
-
 -- Debug/inspection helpers (tp_status, players, debug_player, scans, dumps
 -- hexdump, poke_*) live in mods/dbg.lua as dbg.*
 
 function coop.status()
 	local w = current_world() or "?"
-	return string.format("wmtk: state=%s players=%d world=%s", S.state, S.players, w)
-end
-
--- ---------------------------------------------------------------------------
--- frame tick
--- ---------------------------------------------------------------------------
-
-function wmtk.hooks.on_frame(_)
-	S.frames = S.frames + 1
-
-	if S.state == "spawn" then
-		if S.frames < STAGE_DELAY then
-			return
-		end
-		-- Native per-player spawn, same sequence missions use (ScriptManager_G::ChangePerso)
-		-- remove any stale slot, add with char, activate. All ConsoleInterp
-		for i = 2, S.players do
-			wmtk.exec_console(string.format("ReMoveGamePlayer %s %d", S.world, i))
-			wmtk.exec_console(string.format("AddGamePlayer %s %d %s", S.world, i, PERSONAS[S.char_ids[i]]))
-			wmtk.exec_console(string.format("ActivateGamePlayer %s %d", S.world, i))
-		end
-		log(string.format("wmtk: spawned players 2..%d on %s", S.players, S.world))
-		S.state = "settle"
-		S.frames = 0
-	elseif S.state == "settle" then
-		if S.frames < VERIFY_FRAMES then
-			return
-		end
-		S.state = "splitting"
-		S.frames = 0
-	elseif S.state == "splitting" then
-		if S.frames < STAGE_DELAY then
-			return
-		end
-		local w = current_world() or S.world
-		S.world = w
-		-- Split viewports now that all player characters exist
-		wmtk.exec_console(string.format("SwitchGameToMUlti %s %d", w, S.players))
-		log(string.format("wmtk: SwitchGameToMUlti %s %d sent", w, S.players))
-		S.state = "verify"
-		S.frames = 0
-	elseif S.state == "verify" then
-		-- TODO: poll split_mgr viewports / level player array to confirm
-		-- slots 2..N are live, then S.state = "active"
-		-- For now, assume success after a grace period
-		if S.frames > VERIFY_FRAMES then
-			log(string.format("wmtk: %dP co-op active on %s", S.players, current_world() or "?"))
-			S.state = "active"
-		end
-	elseif S.state == "active" then
-		per_level_tick()
-	end
+	return string.format("wmtk: players=%d world=%s", S.player_count_setup, w)
 end
 
 -- ---------------------------------------------------------------------------
@@ -319,27 +140,33 @@ function wmtk.hooks.on_imgui()
 	end
 
 	ui.begin("multiplayer mod")
-	local changed, players = ui.slider_int("Players", S.players, 2, 4, nil, ui.slider_flags.always_clamp)
+	local changed, players = ui.slider_int("Players", S.player_count_setup, 2, 4, nil, ui.slider_flags.always_clamp)
 	if changed then
-		S.players = players
+		S.player_count_setup = players
+		for i = #S.char_ids, 1, -1 do
+			if i > S.player_count_setup then
+				S.char_ids[i] = nil
+			end
+		end
 	end
-	if S.state == "idle" then
+	if wmtk.player_count() == 1 then
 		if ui.button("Enable") then
-			coop.enable(S.players)
+			coop.start()
 		end
 	else
 		if ui.button("Disable") then
-			coop.disable()
+			coop.stop()
 		end
 	end
 
 	local x_avail, _ = ui.get_content_region_avail()
-	for i = 1, S.players do
+	for i = 1, S.player_count_setup do
 		local _, s = ui.calc_text_size(tostring(i))
-		ui.set_next_item_width(x_avail / S.players - s)
-		S.char_ids[i] = ui.combo(string.format("%d", i), S.char_ids[i], PERSONAS)
+		ui.set_next_item_width(x_avail / S.player_count_setup - s * 2)
+		S.char_ids[i] = ui.combo(string.format("%d", i), S.char_ids[i] or 1, PERSONAS)
 		ui.same_line()
 	end
+	ui.new_line()
 
 	ui.text(coop.status())
 	ui.text(
@@ -354,5 +181,5 @@ function wmtk.hooks.on_imgui()
 end
 
 function wmtk.hooks.on_init()
-	log("coop.lua loaded - use the mod panel or coop.enable(2)")
+	log("coop.lua loaded - use the mod panel")
 end

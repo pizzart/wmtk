@@ -168,6 +168,9 @@ void wmtk_imgui_init() {
   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
   io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
   io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+  // Window moves from the title bar only: dragging on empty space (log
+  // text is not an item) must reach drag-selection, not window move
+  io.ConfigWindowsMoveFromTitleBarOnly = true;
 
   ImGui::StyleColorsDark();
 
@@ -957,8 +960,9 @@ struct Console {
   bool AutoScroll;
   bool ScrollToBottom;
   int LogLevel = spdlog::level::info; // spdlog::level::level_enum value
-  TextSelection LogSel; // char-range selection over the rendered log lines
-  string LogSelFilter;  // filter text the selection indices belong to
+  int ScrollbackSize = 8192; // ringbuffer capacity, lines (Options slider)
+  TextSelection LogSel;      // char-range selection over the rendered log lines
+  string LogSelFilter;       // filter text the selection indices belong to
 
   Console() {
     // No ClearLog() here: lines logged before the console existed (e.g.
@@ -968,7 +972,7 @@ struct Console {
 
     AutoScroll = true;
     ScrollToBottom = false;
-    SPDLOG_INFO("Welcome to wmtk!");
+    SPDLOG_INFO("wmtk loaded!");
   }
   ~Console() { ClearLog(); }
 
@@ -979,11 +983,32 @@ struct Console {
     if (auto logger = spdlog::get("wmtk_logger")) {
       auto &sinks = logger->sinks();
       if (sinks.size() > 2) {
-        auto fresh = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(8192);
+        auto fresh = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(
+            static_cast<size_t>(ScrollbackSize));
         fresh->set_level(spdlog::level::trace);
         sinks[2] = fresh;
       }
     }
+  }
+
+  // Resize the ringbuffer sink (index 2): capacity is fixed at
+  // construction, so swap in a fresh sink and replay the retained lines
+  // (the ring keeps the newest `lines` of them). Selection indices can
+  // shift when shrinking, so clear the selection
+  void SetScrollbackSize(int lines) {
+    ScrollbackSize = lines;
+    LogSel.Clear();
+    auto logger = spdlog::get("wmtk_logger");
+    if (logger == nullptr || logger->sinks().size() <= 2)
+      return;
+    auto fresh = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(
+        static_cast<size_t>(lines));
+    fresh->set_level(spdlog::level::trace);
+    if (auto *old = dynamic_cast<spdlog::sinks::ringbuffer_sink_mt *>(
+            logger->sinks()[2].get()))
+      for (const auto &msg : old->last_raw())
+        fresh->log(msg);
+    logger->sinks()[2] = fresh;
   }
 
   void Draw() {
@@ -1037,6 +1062,13 @@ struct Console {
             logger->sinks()[0]->set_level(lvl);
         }
       }
+      ImGui::Text("Scrollback");
+      ImGui::SetNextItemWidth(180.0f);
+      ImGui::SliderInt("##Scrollback", &ScrollbackSize, 256, 32768, "%d lines",
+                       ImGuiSliderFlags_AlwaysClamp |
+                           ImGuiSliderFlags_Logarithmic);
+      if (ImGui::IsItemDeactivatedAfterEdit())
+        SetScrollbackSize(ScrollbackSize);
       // ImGui::SameLine();
       // ImGui::TextUnformatted(kLogLevelNames[LogLevel]);
       ImGui::EndCombo();

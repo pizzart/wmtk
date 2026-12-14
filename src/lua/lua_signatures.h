@@ -845,68 +845,51 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.log.trace",
-        "wmtk.log.trace(...)",
+        "wmtk.log.trace(format: string, ...)",
     },
     {
         "wmtk.log.debug",
-        "wmtk.log.debug(...)",
+        "wmtk.log.debug(format: string, ...)",
     },
     {
         "wmtk.log.info",
-        "wmtk.log.info(...)",
+        "wmtk.log.info(format: string, ...)",
     },
     {
         "wmtk.log.warn",
-        "wmtk.log.warn(...)",
+        "wmtk.log.warn(format: string, ...)",
     },
     {
         "wmtk.log.error",
-        "wmtk.log.error(...)",
+        "wmtk.log.error(format: string, ...)",
     },
     {
         "wmtk.log.critical",
-        "wmtk.log.critical(...)",
+        "wmtk.log.critical(format: string, ...)",
     },
     {
         "wmtk.log.log",
-        "wmtk.log.log(level: number, ...)",
+        "wmtk.log.log(level: number, format: string, ...)",
     },
     {
         "wmtk.thread.wait",
         "wmtk.thread.wait(sec: number)",
     },
     {
-        "coop.enable",
-        "coop.enable(n: any, chars: any)",
+        "coop.start",
+        "coop.start()",
     },
     {
-        "coop.disable",
-        "coop.disable()",
-    },
-    {
-        "coop.play_level_multi",
-        "coop.play_level_multi(world: any, ...)",
+        "coop.stop",
+        "coop.stop()",
     },
     {
         "coop.teleport",
         "coop.teleport(x: any, y: any, z: any, slot: any, set_spawn: any)",
     },
     {
-        "coop.teleport_player",
-        "coop.teleport_player(slot: any, x: any, y: any, z: any, set_spawn: "
-        "any)",
-    },
-    {
-        "coop.get_position",
-        "coop.get_position(slot: any)",
-    },
-    {
         "coop.status",
         "coop.status()",
-    },
-    {
-        "wmtk.hooks.on_frame",
-        "wmtk.hooks.on_frame(_: any)",
     },
     {
         "wmtk.hooks.on_imgui",

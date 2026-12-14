@@ -365,7 +365,7 @@ void install_di_hooks(HMODULE exe) {
   if (iat_hook_ordinal(exe, "XINPUT1_3.dll", 2,
                        reinterpret_cast<void *>(&XInputGetState_hook), &orig)) {
     g_orig_xinput_get_state = reinterpret_cast<XInputGetState_t>(orig);
-    SPDLOG_INFO("wmtk: hooked XInputGetState (ordinal 2)");
+    SPDLOG_DEBUG("wmtk: hooked XInputGetState (ordinal 2)");
   } else {
     SPDLOG_WARN("wmtk: XInputGetState ordinal hook failed");
   }
@@ -374,7 +374,7 @@ void install_di_hooks(HMODULE exe) {
   if (iat_hook(exe, "user32.dll", "GetCursorPos",
                reinterpret_cast<void *>(&GetCursorPos_hook), &orig)) {
     g_orig_get_cursor_pos = reinterpret_cast<GetCursorPos_t>(orig);
-    SPDLOG_INFO("wmtk: hooked user32!GetCursorPos");
+    SPDLOG_DEBUG("wmtk: hooked user32!GetCursorPos");
   } else {
     SPDLOG_WARN("wmtk: GetCursorPos hook failed");
   }
@@ -384,7 +384,7 @@ void install_di_hooks(HMODULE exe) {
                reinterpret_cast<void *>(&DirectInput8Create_iat_hook), &orig)) {
     g_orig_direct_input8_create_iat =
         reinterpret_cast<DirectInput8Create_t>(orig);
-    SPDLOG_INFO("wmtk: hooked dinput8!DirectInput8Create (IAT)");
+    SPDLOG_DEBUG("wmtk: hooked dinput8!DirectInput8Create (IAT)");
   }
 }
 

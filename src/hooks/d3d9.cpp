@@ -102,8 +102,8 @@ HRESULT WINAPI Present_hook(IDirect3DDevice9 *self, CONST RECT *src,
                             CONST RGNDATA *dirty) {
   if (!g_present_logged) {
     g_present_logged = true;
-    SPDLOG_INFO("wmtk: first Present (dev=0x{:X})",
-                static_cast<unsigned>(addr_of(self)));
+    SPDLOG_DEBUG("wmtk: first Present (dev=0x{:X})",
+                 static_cast<unsigned>(addr_of(self)));
   }
   wmtk_frame();
   HRESULT hr = g_orig_present(self, src, dst, dst_wnd, dirty);
@@ -160,7 +160,7 @@ void install_d3d_hooks(HMODULE exe) {
   if (iat_hook(exe, "d3d9.dll", "Direct3DCreate9",
                reinterpret_cast<void *>(&Direct3DCreate9_hook), &orig)) {
     g_orig_d3d_create9 = reinterpret_cast<Direct3DCreate9_t>(orig);
-    SPDLOG_INFO("wmtk: hooked d3d9!Direct3DCreate9");
+    SPDLOG_DEBUG("wmtk: hooked d3d9!Direct3DCreate9");
   } else {
     SPDLOG_WARN("wmtk: IAT hook for Direct3DCreate9 failed");
   }
@@ -169,7 +169,7 @@ void install_d3d_hooks(HMODULE exe) {
   if (iat_hook(exe, "d3d9.dll", "Direct3DCreate9Ex",
                reinterpret_cast<void *>(&Direct3DCreate9Ex_hook), &orig)) {
     g_orig_d3d_create9ex = reinterpret_cast<Direct3DCreate9Ex_t>(orig);
-    SPDLOG_INFO("wmtk: hooked d3d9!Direct3DCreate9Ex");
+    SPDLOG_DEBUG("wmtk: hooked d3d9!Direct3DCreate9Ex");
   }
 }
 

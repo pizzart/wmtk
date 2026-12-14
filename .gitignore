@@ -54,6 +54,7 @@
 /build-*/
 
 /deploy.sh
+/check.sh
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

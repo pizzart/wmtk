@@ -1144,13 +1144,14 @@ def main():
     # wmtk.log is registered in wmtk.cpp via nested lua.create_table_with +
     # C function pointers — a shape the parser doesn't cover. Declared
     # manually here (signatures from lua_log_impl/lua_log_any).
-    log_doc = "Write a message to the wmtk log (spdlog backend)."
+    log_doc = "Write a message to the wmtk log (string.format args)."
+    fmt_params = [("format", "string", False), ("...", "any", False)]
     for n in ("trace", "debug", "info", "warn", "error", "critical"):
-        all_funcs.append((f"wmtk.log.{n}", [("...", "any", False)], [], log_doc))
+        all_funcs.append((f"wmtk.log.{n}", list(fmt_params), [], log_doc))
     all_funcs.append(
         (
             "wmtk.log.log",
-            [("level", "number", False), ("...", "any", False)],
+            [("level", "number", False)] + list(fmt_params),
             [],
             "Write a message at the given level (see wmtk.log.level).",
         )

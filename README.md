@@ -66,8 +66,9 @@ Notes:
   or the 387 FPU path; this build takes the 387 path).
 - mingw-w64 ships `libd3d9.a`, `libdinput8.a`, `libxinput.a`, `libdbghelp.a`
   and `libdwmapi.a` import libs — all linked automatically.
-- `./check.sh` runs clang-format + clang-tidy `--fix` over `src/` before
-  building (`--dry-run` writes nothing; `--format-only`/`--tidy-only` to split)
+- `./check.sh` runs clang-format over `src/` + clang-tidy (`tools/run_clang_tidy.py`,
+  changed `.cpp` files only, `--fix`) before building (`--dry-run` writes nothing;
+  `--format-only`/`--tidy-only` to split)
 
 #### Option B — clang-cl cross-compile (closest to upstream)
 

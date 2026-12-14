@@ -33,6 +33,7 @@
 #include <spdlog/sinks/ringbuffer_sink.h>
 #include <spdlog/sinks/rotating_file_sink.h>
 #include <spdlog/sinks/wincolor_sink.h>
+#include <spdlog/pattern_formatter.h>
 #include <spdlog/spdlog.h>
 
 #define SOL_ALL_SAFETIES_ON 1
@@ -183,24 +184,90 @@ sol::state &theLua() {
   return lua;
 }
 
+// --- Per-mod hook registry (see console.h): harvested after each mod
+// loads so every mod's on_init/on_frame/on_imgui/on_command runs, instead
+// of the last mod to assign wmtk.hooks.* winning
+std::vector<ModHookFns> g_mod_hooks;
+
+bool hook_fn_equal(const sol::object &a, const sol::object &b) {
+  if (!a.is<sol::function>() || !b.is<sol::function>())
+    return false;
+  lua_State *L = theLua().lua_state();
+  a.push();
+  b.push();
+  const int r = lua_rawequal(L, -1, -2);
+  lua_pop(L, 2);
+  return r != 0;
+}
+
+void harvest_mod_hooks() {
+  static const char *kHookNames[4] = {"on_init", "on_frame", "on_imgui",
+                                      "on_command"};
+  static sol::object last_seen[4];
+  sol::state &lua = theLua();
+  ModHookFns entry;
+  bool any = false;
+  for (int i = 0; i < 4; ++i) {
+    sol::object cur = lua["wmtk"]["hooks"][kHookNames[i]];
+    if (!cur.is<sol::function>())
+      cur = lua["wmtk"][kHookNames[i]];
+    if (cur.is<sol::function>() && !hook_fn_equal(cur, last_seen[i])) {
+      *hook_for(entry, kHookNames[i]) = cur.as<sol::function>();
+      last_seen[i] = cur;
+      any = true;
+    }
+  }
+  if (any)
+    g_mod_hooks.push_back(std::move(entry));
+}
+
 string lua_stack_args_to_string(lua_State *L, int first) {
   string message;
   int n = lua_gettop(L);
   for (int i = first; i <= n; ++i) {
     if (i > first)
       message += '\t';
+    // luaL_tolstring: tostring() semantics, respects __tostring metamethod
     size_t len = 0;
-    const char *s = lua_tolstring(L, i, &len);
-    if (s != nullptr)
-      message.append(s, len);
-    else
-      message += "(nil)";
+    const char *s = luaL_tolstring(L, i, &len);
+    message.append(s, len);
+    lua_pop(L, 1);
   }
   return message;
 }
 
 int lua_log_impl(lua_State *L, spdlog::level::level_enum level, int first) {
-  spdlog::log(level, "{}", lua_stack_args_to_string(L, first));
+  string message;
+  bool formatted = false;
+  // string.format semantics: first arg is the format string, rest substitute
+  const int top = lua_gettop(L);
+  lua_getglobal(L, "string");
+  lua_getfield(L, -1, "format");
+  lua_remove(L, -2);
+  if (lua_isfunction(L, -1) && top >= first) {
+    const int nargs = top - first + 1;
+    for (int i = first; i <= top; i++) {
+      // strings/numbers pass through raw (numbers stay numeric for
+      // %d/%f/%x); any other type is tostring()ed before formatting
+      if (lua_isstring(L, i) || lua_isnumber(L, i))
+        lua_pushvalue(L, i);
+      else
+        luaL_tolstring(L, i, nullptr);
+    }
+    if (lua_pcall(L, nargs, 1, 0) == 0) {
+      size_t len = 0;
+      if (const char *s = lua_tolstring(L, -1, &len)) {
+        message.assign(s, len);
+        formatted = true;
+      }
+    }
+    lua_pop(L, 1); // result or error message
+  } else {
+    lua_pop(L, 1);
+  }
+  if (!formatted)
+    message = lua_stack_args_to_string(L, first);
+  spdlog::log(level, "{}", message);
   return 0;
 }
 
@@ -229,6 +296,28 @@ int lua_log_any(lua_State *L) {
   return lua_log_impl(L, static_cast<spdlog::level::level_enum>(l), 2);
 }
 
+// --- elapsed-since-start log timestamp: %P = seconds since logger creation
+class elapsed_since_start_formatter final
+    : public spdlog::custom_flag_formatter {
+public:
+  std::unique_ptr<spdlog::custom_flag_formatter> clone() const override {
+    return std::make_unique<elapsed_since_start_formatter>(*this);
+  }
+
+  void format(const spdlog::details::log_msg &msg, const std::tm &,
+              spdlog::memory_buf_t &dest) {
+    const double secs =
+        std::chrono::duration<double>(msg.time - start_).count();
+    char buf[32];
+    const int n = std::snprintf(buf, sizeof(buf), "%9.3f", secs);
+    for (int i = 0; i < n; i++)
+      dest.push_back(buf[i]);
+  }
+
+private:
+  spdlog::log_clock::time_point start_ = spdlog::log_clock::now();
+};
+
 void wmtk_init_logging_and_lua() {
   static bool done = false;
   if (done)
@@ -245,6 +334,12 @@ void wmtk_init_logging_and_lua() {
 
   auto logger = std::make_shared<spdlog::logger>(spdlog::logger(
       "wmtk_logger", {console_sink, rotating_file_sink, ringbuffer_sink}));
+  // %+ pattern minus [%n] logger name, %P = seconds since logger creation
+  spdlog::pattern_formatter::custom_flags custom_flags;
+  custom_flags.emplace('P', std::make_unique<elapsed_since_start_formatter>());
+  logger->set_formatter(std::make_unique<spdlog::pattern_formatter>(
+      "[%P] [%l] [%s:%#] %v", spdlog::pattern_time_type::local,
+      spdlog::details::os::default_eol, std::move(custom_flags)));
   // Logger at trace so the ringbuffer sink captures every line; the
   // console sink carries the user level (Console LogLevel, default info),
   // the file sink is always debug+, and the log view filters by the user
@@ -257,6 +352,7 @@ void wmtk_init_logging_and_lua() {
   logger->flush_on(spdlog::level::trace); // real-time logs, even on hang
   spdlog::set_default_logger(logger);
   SPDLOG_DEBUG("wmtk: logging initialized");
+  SPDLOG_INFO("Welcome to wmtk!");
 
   theSignalHandling();
   // Replace backward's handler (it deadlocks under Wine) with ours, which
@@ -372,14 +468,36 @@ std::vector<string> read_mod_deps(const string &path, const string &name) {
   lua_pushvalue(L, -1);    // copy of env
   lua_setfenv(L, -3);      // chunk env = env (pops the copy), stack: chunk, env
   lua_insert(L, -2);       // chunk back on top for pcall, stack: env, chunk
+  // Snapshot hook slots: the pre-pass executes mod top-level code and
+  // `function wmtk.hooks.on_imgui()` writes through the sandbox __index
+  // into the real wmtk.hooks table; restoring stops harvest_mod_hooks
+  // (real loads only) from registering the stale pre-pass closure as the
+  // first-loaded mod's hook (double on_imgui when a later mod redefines it)
+  sol::state &lua = theLua();
+  static const char *kPrePassHookNames[4] = {"on_init", "on_frame", "on_imgui",
+                                             "on_command"};
+  sol::object saved_hooks[4];
+  sol::object saved_root[4];
+  for (int i = 0; i < 4; i++) {
+    saved_hooks[i] = lua["wmtk"]["hooks"][kPrePassHookNames[i]];
+    saved_root[i] = lua["wmtk"][kPrePassHookNames[i]];
+  }
+  auto restore_hooks = [&]() {
+    for (int i = 0; i < 4; i++) {
+      lua["wmtk"]["hooks"][kPrePassHookNames[i]] = saved_hooks[i];
+      lua["wmtk"][kPrePassHookNames[i]] = saved_root[i];
+    }
+  };
   if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
     const char *err = lua_tostring(L, -1);
     SPDLOG_WARN("wmtk: mod '{}' _META pre-pass error ({}); "
                 "treating as no dependencies",
                 name, err ? err : "?");
+    restore_hooks();
     lua_pop(L, 2); // error, env
     return deps;
   }
+  restore_hooks();
   // stack: env
   lua_getfield(L, -1, "_META"); // -> env, meta
   if (lua_isnil(L, -1)) {
@@ -517,8 +635,10 @@ void load_mods_directory(const std::wstring &mods_dir_w) {
   }
   for (int i : order) {
     SPDLOG_DEBUG("wmtk: loading mod {}", nodes[i].path);
-    if (run_lua_file(nodes[i].path))
-      SPDLOG_INFO("wmtk: mod {} loaded", nodes[i].path);
+    if (run_lua_file(nodes[i].path)) {
+      SPDLOG_INFO("wmtk: mod {} loaded", nodes[i].name);
+      harvest_mod_hooks();
+    }
   }
 }
 
@@ -554,20 +674,16 @@ void ensure_scripts_loaded() {
 
   g_scripts_loaded = true;
 
-  // Fire wmtk.hooks.on_init() if the script defined it
-  sol::object fn = lua["wmtk"]["hooks"]["on_init"];
-  if (!fn.is<sol::function>())
-    fn = lua["wmtk"]["on_init"];
-  SPDLOG_DEBUG("wmtk: on_init present={} type={}", fn.valid(),
-               fn.is<sol::function>() ? "function" : "other");
-  if (fn.is<sol::function>()) {
-    sol::protected_function pf = fn;
-    auto r = pf();
-    if (!r.valid()) {
-      sol::error err = r;
-      SPDLOG_ERROR("wmtk: on_init failed: {}", err.what());
-    }
+  // Fire every mod's wmtk.hooks.on_init() (registry harvested at load;
+  // call_lua also covers a hook defined outside mod loading)
+  {
+    int n_init = 0;
+    for (auto &mh : g_mod_hooks)
+      if (mh.on_init.is<sol::function>())
+        ++n_init;
+    SPDLOG_DEBUG("wmtk: {} mod on_init hook(s) registered", n_init);
   }
+  call_lua("on_init");
 }
 
 // --- Entry points called from hooks.cpp
