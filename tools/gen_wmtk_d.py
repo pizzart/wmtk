@@ -877,7 +877,7 @@ WRAPPER_DOCS = {
 TABLE_DOCS = {
     "wmtk": "wmtk toolkit Lua API.",
     "wmtk.mem": "Raw memory read/write primitives.",
-    "wmtk.patch": "Code patching helpers: jmp/jz/nop/u32 encode bytes, hex formats, code_cave finds space.",
+    "asm": "x86 asm encoders: jmp/jz/call/lea/mov forms encode bytes, hex formats, code_cave finds space. asm.build (mods/asm.lua) adds a label-resolving builder.",
     "wmtk.g": "Current global object pointers (call to get the address).",
     "wmtk.hooks": "Lifecycle hooks — assign functions here: on_init(), on_frame(dt), on_imgui().",
     "wmtk.log": "Logging to the wmtk log (spdlog backend).",
@@ -985,14 +985,15 @@ def emit(path_funcs, consts, out):
             a("wmtk = {}")
         else:
             parent, _, leaf = path.rpartition(".")
-            emit_table(parent)
+            if parent:
+                emit_table(parent)
             if not info["consts"]:
-                a(f"wmtk.{path[len('wmtk.') :]} = {{}}")
+                a(f"{path} = {{}}")
         # constants -> literal fields (real enum values where parsed)
         if info["consts"]:
             if path in TABLE_DOCS:
                 a(f"--- {TABLE_DOCS[path]}")
-            a(f"wmtk.{path[len('wmtk.') :]} = {{")
+            a(f"{path} = {{")
             for key, rhs in sorted(info["consts"]):
                 k = f'["{key}"]' if key in LUA_KEYWORDS else key
                 v = enum_values().get(rhs)
@@ -1013,12 +1014,11 @@ def emit(path_funcs, consts, out):
             sig = "fun(" + ", ".join(f"{sanitize(p[0])}: {p[1]}" for p in hparams) + ")"
             if hrets and hrets != ["any"]:
                 sig += ": " + ", ".join(hrets)
-            field = "wmtk." + path[len("wmtk.") :] + "." + hname
+            field = path + "." + hname
             a(f"---@type {sig}")
             a(f"{field} = nil")
         for name, params, rets, doc in sorted(info["funcs"]):
-            full = f"{path}.{name}"
-            lua_path = "wmtk." + full[len("wmtk.") :]
+            lua_path = f"{path}.{name}"
             sparams = [(sanitize(p[0]), p[1]) for p in params]
             if doc:
                 for dl in doc.split("\n"):
@@ -1034,6 +1034,10 @@ def emit(path_funcs, consts, out):
             emit_table(f"{path}.{sub}")
 
     emit_table("wmtk")
+    # top-level tables outside wmtk (e.g. asm from patch_asm.cpp)
+    for root in sorted(tables):
+        if "." not in root and root != "wmtk":
+            emit_table(root)
 
     write_if_changed(Path(out), "\n".join(lines) + "\n")
     print(f"wrote {out} ({len(lines)} lines)")

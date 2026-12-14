@@ -50,6 +50,26 @@ inline constexpr LuaSignature kLuaSignatures[] = {
         "wmtk.debug_player(slot: number) -> any",
     },
     {
+        "wmtk.snippet_dir",
+        "wmtk.snippet_dir() -> any",
+    },
+    {
+        "wmtk.write_snippet",
+        "wmtk.write_snippet(name: string, text: string) -> any",
+    },
+    {
+        "wmtk.read_snippet",
+        "wmtk.read_snippet(name: string) -> any",
+    },
+    {
+        "wmtk.ws",
+        "wmtk.ws(name: string, text: string) -> any",
+    },
+    {
+        "wmtk.rs",
+        "wmtk.rs(name: string) -> any",
+    },
+    {
         "wmtk.overlay_open",
         "wmtk.overlay_open() -> boolean",
     },
@@ -180,68 +200,201 @@ inline constexpr LuaSignature kLuaSignatures[] = {
         "wmtk.g.tsc_state() -> number",
     },
     {
-        "wmtk.patch.jmp",
-        "wmtk.patch.jmp(site: any, target: any) -> string",
+        "asm.jmp",
+        "asm.jmp(site: any, target: any) -> string",
     },
     {
-        "wmtk.patch.jz",
-        "wmtk.patch.jz(site: any, target: any) -> string",
+        "asm.jz",
+        "asm.jz(site: any, target: any) -> string",
     },
     {
-        "wmtk.patch.jb",
-        "wmtk.patch.jb(site: any, target: any) -> string",
+        "asm.jb",
+        "asm.jb(site: any, target: any) -> string",
     },
     {
-        "wmtk.patch.test",
-        "wmtk.patch.test(dst: string, src: string) -> string",
+        "asm.jnz",
+        "asm.jnz(site: any, target: any) -> string",
     },
     {
-        "wmtk.patch.mov",
-        "wmtk.patch.mov(dst: string, src: string, disp: number|nil) -> string",
+        "asm.jne",
+        "asm.jne(site: any, target: any) -> string",
     },
     {
-        "wmtk.patch.mov_mem",
-        "wmtk.patch.mov_mem(base: string, disp: number, imm: any) -> string",
+        "asm.jae",
+        "asm.jae(site: any, target: any) -> string",
     },
     {
-        "wmtk.patch.mov_imm",
-        "wmtk.patch.mov_imm(dst: string, imm: any) -> string",
+        "asm.ja",
+        "asm.ja(site: any, target: any) -> string",
     },
     {
-        "wmtk.patch.lea",
-        "wmtk.patch.lea(dst: string, base: string, disp: number) -> string",
+        "asm.jbe",
+        "asm.jbe(site: any, target: any) -> string",
     },
     {
-        "wmtk.patch.push",
-        "wmtk.patch.push(reg: string) -> string",
+        "asm.jl",
+        "asm.jl(site: any, target: any) -> string",
     },
     {
-        "wmtk.patch.cmp",
-        "wmtk.patch.cmp(reg: string, imm: number) -> string",
+        "asm.jge",
+        "asm.jge(site: any, target: any) -> string",
     },
     {
-        "wmtk.patch.add",
-        "wmtk.patch.add(reg: string, imm: number) -> string",
+        "asm.jle",
+        "asm.jle(site: any, target: any) -> string",
     },
     {
-        "wmtk.patch.ret",
-        "wmtk.patch.ret(imm16: number|nil) -> string",
+        "asm.jg",
+        "asm.jg(site: any, target: any) -> string",
     },
     {
-        "wmtk.patch.nop",
-        "wmtk.patch.nop(n: number) -> string",
+        "asm.call",
+        "asm.call(site: any, target: any) -> string",
     },
     {
-        "wmtk.patch.u32",
-        "wmtk.patch.u32(n: any) -> string",
+        "asm.test",
+        "asm.test(dst: string, src: string) -> string",
     },
     {
-        "wmtk.patch.hex",
-        "wmtk.patch.hex(s: string) -> string",
+        "asm.mov",
+        "asm.mov(dst: string, src: string, disp: number|nil) -> string",
     },
     {
-        "wmtk.patch.code_cave",
-        "wmtk.patch.code_cave(n: number) -> number",
+        "asm.mov_mem",
+        "asm.mov_mem(base: string, disp: number, imm: any) -> string",
+    },
+    {
+        "asm.mov_imm",
+        "asm.mov_imm(dst: string, imm: any) -> string",
+    },
+    {
+        "asm.mov_abs",
+        "asm.mov_abs(dst: string, addr: any) -> string",
+    },
+    {
+        "asm.mov_abs_al",
+        "asm.mov_abs_al(addr: any) -> string",
+    },
+    {
+        "asm.mov_store",
+        "asm.mov_store(base: string, disp: number, src: string) -> string",
+    },
+    {
+        "asm.mov_store_abs",
+        "asm.mov_store_abs(addr: any, src: string) -> string",
+    },
+    {
+        "asm.mov_store_imm8",
+        "asm.mov_store_imm8(base: string, disp: number, imm: number) -> string",
+    },
+    {
+        "asm.mov_store_abs_imm8",
+        "asm.mov_store_abs_imm8(addr: any, imm: number) -> string",
+    },
+    {
+        "asm.movzx",
+        "asm.movzx(dst: string, base: string, disp: number) -> string",
+    },
+    {
+        "asm.movzx_abs",
+        "asm.movzx_abs(dst: string, addr: any) -> string",
+    },
+    {
+        "asm.lea",
+        "asm.lea(dst: string, base: string, disp: number) -> string",
+    },
+    {
+        "asm.lea_scaled",
+        "asm.lea_scaled(dst: string, base: string, index: string, scale: "
+        "number) -> string",
+    },
+    {
+        "asm.push",
+        "asm.push(reg: string) -> string",
+    },
+    {
+        "asm.push_imm",
+        "asm.push_imm(imm: number) -> string",
+    },
+    {
+        "asm.push_mem",
+        "asm.push_mem(base: string, disp: number) -> string",
+    },
+    {
+        "asm.pop",
+        "asm.pop(reg: string) -> string",
+    },
+    {
+        "asm.cmp",
+        "asm.cmp(reg: string, imm: number) -> string",
+    },
+    {
+        "asm.cmpi",
+        "asm.cmpi(reg: string, imm: number) -> string",
+    },
+    {
+        "asm.cmp_mem",
+        "asm.cmp_mem(base: string, disp: number, imm: number) -> string",
+    },
+    {
+        "asm.cmp_mem8",
+        "asm.cmp_mem8(base: string, disp: number, imm: number) -> string",
+    },
+    {
+        "asm.cmp_rr",
+        "asm.cmp_rr(dst: string, src: string) -> string",
+    },
+    {
+        "asm.test_mem",
+        "asm.test_mem(base: string, disp: number, imm: number) -> string",
+    },
+    {
+        "asm.xor",
+        "asm.xor(dst: string, src: string) -> string",
+    },
+    {
+        "asm.add",
+        "asm.add(reg: string, imm: number) -> string",
+    },
+    {
+        "asm.call_reg",
+        "asm.call_reg(reg: string) -> string",
+    },
+    {
+        "asm.sub_rr",
+        "asm.sub_rr(dst: string, src: string) -> string",
+    },
+    {
+        "asm.sub",
+        "asm.sub(reg: string, imm: number) -> string",
+    },
+    {
+        "asm.inc",
+        "asm.inc(reg: string) -> string",
+    },
+    {
+        "asm.dec",
+        "asm.dec(reg: string) -> string",
+    },
+    {
+        "asm.ret",
+        "asm.ret(imm16: number|nil) -> string",
+    },
+    {
+        "asm.nop",
+        "asm.nop(n: number) -> string",
+    },
+    {
+        "asm.u32",
+        "asm.u32(n: any) -> string",
+    },
+    {
+        "asm.hex",
+        "asm.hex(s: string) -> string",
+    },
+    {
+        "asm.code_cave",
+        "asm.code_cave(n: number) -> number",
     },
     {
         "wmtk.ui.begin",
@@ -991,6 +1144,22 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     {
         "dbg.hexdump",
         "dbg.hexdump(addr: any, n: any)",
+    },
+    {
+        "dbg.write_snippet",
+        "dbg.write_snippet(name: any, text: any)",
+    },
+    {
+        "dbg.read_snippet",
+        "dbg.read_snippet(name: any)",
+    },
+    {
+        "dbg.snippet_dir",
+        "dbg.snippet_dir()",
+    },
+    {
+        "wmtk.hooks.on_frame",
+        "wmtk.hooks.on_frame()",
     },
 };
 

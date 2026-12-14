@@ -800,3 +800,24 @@ function dbg.hexdump(addr, n)
 	end
 	return table.concat(lines, "\n")
 end
+
+-- Snippet store: arbitrary text files under <game dir>/.wmtk/ (C++ side:
+-- wmtk.write_snippet / wmtk.read_snippet / wmtk.snippet_dir). Names may
+-- be any string (unsafe bytes %-encoded on disk). read_snippet executes
+-- the file when it is valid Lua and returns its first return value
+-- (true when it returns nothing); invalid Lua returns the raw text.
+function dbg.write_snippet(name, text)
+	return wmtk.write_snippet(name, text)
+end
+
+function dbg.read_snippet(name)
+	return wmtk.read_snippet(name)
+end
+
+function dbg.snippet_dir()
+	return wmtk.snippet_dir()
+end
+
+-- Short aliases: dbg.ws(name, text) / dbg.rs(name)
+dbg.ws = dbg.write_snippet
+dbg.rs = dbg.read_snippet

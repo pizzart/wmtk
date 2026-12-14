@@ -1,13 +1,16 @@
 -- patches.lua - in-memory engine crash patches
 --
 -- Each fix redirects a faulting instruction sequence through a code cave
--- Encoders and cave allocation live in C++ (wmtk.patch.*); this file only
--- describes sites, expected bytes and the replacement logic
+-- Encoders and cave allocation live in C++ (asm.*); cave code is assembled
+-- with the asm.build builder (mods/asm.lua); this file only describes
+-- sites, expected bytes and the replacement logic
 --
 -- All addresses below are RVAs from the exe image base (preferred 0x400000)
 -- they are resolved against wmtk.exe_base() at apply time
 --
-_META = {}
+_META = {
+	deps = { "asm" },
+}
 
 wmtk.patches = {}
 local M = wmtk.patches
@@ -15,7 +18,7 @@ local M = wmtk.patches
 local log = wmtk.log.info
 local warn = wmtk.log.warn
 
-local P = wmtk.patch
+local P = asm
 
 local applied = {}
 
@@ -48,6 +51,78 @@ local function site_matches(site, expect)
 	return true
 end
 
+-- Validate a site list ({site, ..., expect@index, ..., name@nameidx, ...})
+local function sites_ok(list, expectidx, nameidx, tag)
+	for _, s in ipairs(list) do
+		if s[1] == 0 or not site_matches(s[1], s[expectidx]) then
+			warn("wmtk.%sfix: bad site %s", tag, s[nameidx])
+			return false
+		end
+	end
+	return true
+end
+
+-- Byte patch(es): sites = {{va, expect, replacement}, ...}
+local function byte_patch(name, sites)
+	if already(name) then
+		return true
+	end
+	for _, s in ipairs(sites) do
+		local site = s[1]
+		if site == 0 then
+			warn("wmtk.%sfix: exe base unresolved", name)
+			return false
+		end
+		if not site_matches(site, s[2]) then
+			warn("wmtk.%sfix: bad site", name)
+			return false
+		end
+		if not wmtk.mem.write_bytes(site, s[3]) then
+			warn("wmtk.%sfix: site write failed", name)
+			return false
+		end
+		wmtk.log.debug("wmtk.%sfix: patched site=0x%X", name, site)
+	end
+	mark(name)
+	return true
+end
+
+-- Cave patch: JMP from site (patchlen bytes incl. NOP pad) to a cave whose
+-- code buildfn(cave) returns. Cave is written before the site jump.
+local function cave_patch(name, site, expect, patchlen, cavesize, buildfn)
+	if already(name) then
+		return true
+	end
+	if site == 0 then
+		warn("wmtk.%sfix: exe base unresolved", name)
+		return false
+	end
+	if not site_matches(site, expect) then
+		warn("wmtk.%sfix: bad site", name)
+		return false
+	end
+	local cave = P.code_cave(cavesize)
+	if cave == 0 then
+		warn("wmtk.%sfix: no code cave found", name)
+		return false
+	end
+	if not wmtk.mem.write_bytes(cave, buildfn(cave)) then
+		warn("wmtk.%sfix: cave write failed", name)
+		return false
+	end
+	local patch = P.jmp(site, cave)
+	if patchlen > 5 then
+		patch = patch .. P.nop(patchlen - 5)
+	end
+	if not wmtk.mem.write_bytes(site, patch) then
+		warn("wmtk.%sfix: site write failed", name)
+		return false
+	end
+	mark(name)
+	wmtk.log.debug("wmtk.%sfix: patched site=0x%X cave=0x%X", name, site, cave)
+	return true
+end
+
 -- ---------------------------------------------------------------------------
 -- sound: SoundManager_Z::vfunc_6 (0x4798b0) resolves voice handles through
 -- the level handle table and dereferences the result unconditionally
@@ -59,56 +134,17 @@ end
 -- ---------------------------------------------------------------------------
 
 function M.sound()
-	if already("sound") then
-		return true
-	end
-
 	local site = va(0x799e5) -- VA 0x4799e5
 	local back = va(0x799ef) -- VA 0x4799ef
 	local notfound = va(0x79a03) -- VA 0x479a03
-	if site == 0 then
-		warn("wmtk.soundfix: exe base unresolved")
-		return false
-	end
-
-	-- sanity: expect 8B 4C 24 0C 8B 96 30 01 00 00 at the site
-	if not site_matches(site, "\x8B\x4C\x24\x0C\x8B\x96\x30\x01\x00\x00") then
-		warn("wmtk.soundfix: bad site")
-		return false
-	end
-
-	local cave = P.code_cave(24)
-	if cave == 0 then
-		warn("wmtk.soundfix: no code cave found")
-		return false
-	end
-
-	-- site patch: JMP cave ; NOP x5  (10 bytes)
-	if not wmtk.mem.write_bytes(site, P.jmp(site, cave) .. P.nop(5)) then
-		warn("wmtk.soundfix: site write failed")
-		return false
-	end
-
-	-- cave code (23 bytes)
-	--   test esi,esi
-	--   jz   notfound
-	--   mov  ecx,[esp+0xC]
-	--   mov  edx,[esi+0x130]
-	--   jmp  back
-	local code = P.test("esi", "esi") -- test esi,esi
-		.. P.jz(cave + 2, notfound) -- ends at cave+8
-		.. P.mov("ecx", "esp", 0xC) -- mov ecx,[esp+0xC]
-		.. P.mov("edx", "esi", 0x130) -- mov edx,[esi+0x130]
-		.. P.jmp(cave + 18, back) -- ends at cave+23
-
-	if not wmtk.mem.write_bytes(cave, code) then
-		warn("wmtk.soundfix: cave write failed")
-		return false
-	end
-
-	mark("sound")
-	wmtk.log.debug("wmtk.soundfix: patched site=0x%X cave=0x%X", site, cave)
-	return true
+	return cave_patch("sound", site, "\x8B\x4C\x24\x0C\x8B\x96\x30\x01\x00\x00", 10, 24, function(cave)
+		local b = asm.build(cave)
+		b:test_jz("esi", notfound)
+		b:mov("ecx", "esp", 0xC)
+		b:mov("edx", "esi", 0x130)
+		b:jmp(back)
+		return b:build()
+	end)
 end
 
 -- ---------------------------------------------------------------------------
@@ -124,60 +160,19 @@ end
 -- ---------------------------------------------------------------------------
 
 function M.camera()
-	if already("camera") then
-		return true
-	end
-
 	local site = va(0xf6c81) -- VA 0x4f6c81
 	local back = va(0xf6c8d) -- VA 0x4f6c8d
 	local bailout = va(0xf6cbc) -- VA 0x4f6cbc
-	if site == 0 then
-		warn("wmtk.camerafix: exe base unresolved")
-		return false
-	end
-
-	-- sanity: expect 8B 40 78 8B 48 30 8B 50 34 8B 40 38 at the site
-	if not site_matches(site, "\x8B\x40\x78\x8B\x48\x30\x8B\x50\x34\x8B\x40\x38") then
-		warn("wmtk.camerafix: bad site")
-		return false
-	end
-
-	local cave = P.code_cave(32)
-	if cave == 0 then
-		warn("wmtk.camerafix: no code cave found")
-		return false
-	end
-
-	-- site patch: JMP cave ; NOP x7  (12 bytes)
-	if not wmtk.mem.write_bytes(site, P.jmp(site, cave) .. P.nop(7)) then
-		warn("wmtk.camerafix: site write failed")
-		return false
-	end
-
-	-- cave code (25 bytes)
-	--   test eax,eax
-	--   jz   bailout           ; null target -> early return
-	--   mov  eax,[eax+0x78]
-	--   mov  ecx,[eax+0x30]
-	--   mov  edx,[eax+0x34]
-	--   mov  eax,[eax+0x38]
-	--   jmp  back
-	local code = P.test("eax", "eax") -- test eax,eax
-		.. P.jz(cave + 2, bailout) -- ends at cave+8
-		.. P.mov("eax", "eax", 0x78) -- mov eax,[eax+0x78]
-		.. P.mov("ecx", "eax", 0x30) -- mov ecx,[eax+0x30]
-		.. P.mov("edx", "eax", 0x34) -- mov edx,[eax+0x34]
-		.. P.mov("eax", "eax", 0x38) -- mov eax,[eax+0x38]
-		.. P.jmp(cave + 20, back) -- ends at cave+25
-
-	if not wmtk.mem.write_bytes(cave, code) then
-		warn("wmtk.camerafix: cave write failed")
-		return false
-	end
-
-	mark("camera")
-	wmtk.log.debug("wmtk.camerafix: patched site=0x%X cave=0x%X", site, cave)
-	return true
+	return cave_patch("camera", site, "\x8B\x40\x78\x8B\x48\x30\x8B\x50\x34\x8B\x40\x38", 12, 32, function(cave)
+		local b = asm.build(cave)
+		b:test_jz("eax", bailout)
+		b:mov("eax", "eax", 0x78)
+		b:mov("ecx", "eax", 0x30)
+		b:mov("edx", "eax", 0x34)
+		b:mov("eax", "eax", 0x38)
+		b:jmp(back)
+		return b:build()
+	end)
 end
 
 -- ---------------------------------------------------------------------------
@@ -196,69 +191,25 @@ end
 -- ---------------------------------------------------------------------------
 
 function M.gameclip()
-	if already("gameclip") then
-		return true
-	end
-
 	local site = va(0xf332d) -- VA 0x4f332d
 	local back = va(0xf3333) -- VA 0x4f3333
 	local skip = va(0xf3388) -- VA 0x4f3388 (loop condition)
-	if site == 0 then
-		warn("wmtk.gameclipfix: exe base unresolved")
-		return false
-	end
-
-	-- sanity: expect 8B 86 30 01 00 00 at the site
-	if not site_matches(site, "\x8B\x86\x30\x01\x00\x00") then
-		warn("wmtk.gameclipfix: bad site")
-		return false
-	end
-
-	local cave = P.code_cave(128)
-	if cave == 0 then
-		warn("wmtk.gameclipfix: no code cave found")
-		return false
-	end
-	local zeros = cave + 64 -- zeroed record-target block
-
-	local nullpath = cave + 19
-
-	-- site patch: JMP cave ; NOP   (6 bytes, covers the whole MOV)
-	if not wmtk.mem.write_bytes(site, P.jmp(site, cave) .. P.nop(1)) then
-		warn("wmtk.gameclipfix: site write failed")
-		return false
-	end
-
-	-- cave code (50 bytes)
-	--   test esi,esi
-	--   jz   nullpath
-	--   mov  eax,[esi+0x130]
-	--   jmp  back
-	-- nullpath
-	--   mov  dword [edx-4], zeros  ; record ptr1 -> zero block
-	--   mov  dword [edx],   zeros  ; record ptr2 -> zero block
-	--   mov  dword [edx+4], 0      ; float field
-	--   add  ebx,1 / add edx,0xc   ; loop advance (mirrors 0x4f337f-82)
-	--   jmp  skip                  ; loop condition at 0x4f3388
-	local code = P.test("esi", "esi") -- test esi,esi
-		.. P.jz(cave + 2, nullpath) -- ends at cave+8
-		.. P.mov("eax", "esi", 0x130) -- mov eax,[esi+0x130]
-		.. P.jmp(cave + 14, back) -- ends at cave+19
-		.. P.mov_mem("edx", -4, zeros) -- mov dword [edx-4], zeros
-		.. P.mov_mem("edx", 0, zeros) -- mov dword [edx], zeros
-		.. P.mov_mem("edx", 4, 0) -- mov dword [edx+4],0
-		.. P.add("ebx", 1) -- add ebx,1
-		.. P.add("edx", 0xC) -- add edx,0xC
-		.. P.jmp(cave + 45, skip) -- ends at cave+50
-
-	if not wmtk.mem.write_bytes(cave, code .. P.nop(64 - #code) .. string.rep("\0", 64)) then
-		warn("wmtk.gameclipfix: cave write failed")
-		return false
-	end
-
-	mark("gameclip")
-	wmtk.log.debug("wmtk.gameclipfix: patched site=0x%X cave=0x%X", site, cave)
-	return true
+	return cave_patch("gameclip", site, "\x8B\x86\x30\x01\x00\x00", 6, 128, function(cave)
+		local zeros = cave + 64 -- zeroed record-target block
+		local b = asm.build(cave)
+		b:test_jz("esi", "null")
+		b:mov("eax", "esi", 0x130)
+		b:jmp(back)
+		b:label("null")
+		b:mov_mem("edx", -4, zeros)
+		b:mov_mem("edx", 0, zeros)
+		b:mov_mem("edx", 4, 0)
+		b:add("ebx", 1)
+		b:add("edx", 0xC)
+		b:jmp(skip)
+		local code = b:build()
+		return code .. P.nop(64 - #code) .. string.rep("\0", 64)
+	end)
 end
 
 -- ---------------------------------------------------------------------------
@@ -274,60 +225,19 @@ end
 -- ---------------------------------------------------------------------------
 
 function M.mission()
-	if already("mission") then
-		return true
-	end
-
 	local site = va(0x23b8a0) -- Dialog_LaserGauge::SetValue
-	local back = va(0x23b8a9) -- VA 0x63b8a9 (test ecx,ecx of this->0xAC)
-	if site == 0 then
-		warn("wmtk.missionfix: exe base unresolved")
-		return false
-	end
-
-	-- sanity: expect 56 8B F1 8B 8E AC 00 00 00
-	if not site_matches(site, "\x56\x8B\xF1\x8B\x8E\xAC\x00\x00\x00") then
-		warn("wmtk.missionfix: bad site")
-		return false
-	end
-
-	local cave = P.code_cave(32)
-	if cave == 0 then
-		warn("wmtk.missionfix: no code cave found")
-		return false
-	end
-
-	local nullpath = cave + 22
-
-	-- site patch: JMP cave ; NOP x4  (9 bytes)
-	if not wmtk.mem.write_bytes(site, P.jmp(site, cave) .. P.nop(4)) then
-		warn("wmtk.missionfix: site write failed")
-		return false
-	end
-
-	-- cave code (25 bytes)
-	--   test ecx,ecx
-	--   jz   nullpath
-	--   push esi / mov esi,ecx / mov ecx,[esi+0xAC]
-	--   jmp  back
-	-- nullpath
-	--   ret  8
-	local code = P.test("ecx", "ecx") -- test ecx,ecx
-		.. P.jz(cave + 2, nullpath) -- ends at cave+8
-		.. P.push("esi") -- push esi
-		.. P.mov("esi", "ecx") -- mov esi,ecx
-		.. P.mov("ecx", "esi", 0xAC) -- mov ecx,[esi+0xAC]
-		.. P.jmp(cave + 17, back) -- ends at cave+22
-		.. P.ret(8) -- nullpath: ret 8
-
-	if not wmtk.mem.write_bytes(cave, code) then
-		warn("wmtk.missionfix: cave write failed")
-		return false
-	end
-
-	mark("mission")
-	wmtk.log.debug("wmtk.missionfix: patched site=0x%X cave=0x%X", site, cave)
-	return true
+	local back = va(0x23b8a9) -- VA 0x63b8a9
+	return cave_patch("mission", site, "\x56\x8B\xF1\x8B\x8E\xAC\x00\x00\x00", 9, 32, function(cave)
+		local b = asm.build(cave)
+		b:test_jz("ecx", "null")
+		b:push("esi")
+		b:mov("esi", "ecx")
+		b:mov("ecx", "esi", 0xAC)
+		b:jmp(back)
+		b:label("null")
+		b:ret(8)
+		return b:build()
+	end)
 end
 
 -- ---------------------------------------------------------------------------
@@ -348,64 +258,21 @@ end
 -- ---------------------------------------------------------------------------
 
 function M.copyblock()
-	if already("copyblock") then
-		return true
-	end
-
 	local site = va(0x304e30) -- VA 0x704e30
 	local back = va(0x304e39) -- VA 0x704e39 (mov ecx,0xa)
-	if site == 0 then
-		warn("wmtk.copyblockfix: exe base unresolved")
-		return false
-	end
-
-	-- sanity: expect 8B 44 24 04 56 57 8D 71 04 (9 bytes)
-	if not site_matches(site, "\x8B\x44\x24\x04\x56\x57\x8D\x71\x04") then
-		warn("wmtk.copyblockfix: bad site")
-		return false
-	end
-
-	local cave = P.code_cave(48)
-	if cave == 0 then
-		warn("wmtk.copyblockfix: no code cave found")
-		return false
-	end
-
-	-- site patch: JMP cave ; NOP x4  (9 bytes)
-	if not wmtk.mem.write_bytes(site, P.jmp(site, cave) .. P.nop(4)) then
-		warn("wmtk.copyblockfix: site write failed")
-		return false
-	end
-
-	-- cave code (40 bytes)
-	--   mov  eax,[esp+4]        ; dst
-	--   cmp  ecx,0x10000        ; this
-	--   jb   ret                ; null/stale this -> skip
-	--   cmp  eax,0x10000        ; dst
-	--   jb   ret                ; bad dst -> skip
-	--   push esi / push edi / lea esi,[ecx+4]
-	--   jmp  back               ; resume at mov ecx,0xa (edi set there)
-	-- ret
-	--   ret  4
-	local code = P.mov("eax", "esp", 4) -- mov eax,[esp+4]
-		.. P.cmp("ecx", 0x10000) -- cmp ecx,0x10000
-		.. P.jb(cave + 10, cave + 37) -- jb ret
-		.. P.cmp("eax", 0x10000) -- cmp eax,0x10000
-		.. P.jb(cave + 21, cave + 37) -- jb ret
-		.. P.push("esi") -- push esi
-		.. P.push("edi") -- push edi
-		.. P.lea("esi", "ecx", 4) -- lea esi,[ecx+4]
-		.. P.jmp(cave + 32, back) -- ends at cave+37
-		.. P.ret(4) -- ret: ret 4
-
-	if not wmtk.mem.write_bytes(cave, code) then
-		warn("wmtk.copyblockfix: cave write failed")
-		return false
-	end
-
-	mark("copyblock")
-	wmtk.log.debug("wmtk.copyblockfix: patched site=0x%X cave=0x%X", site, cave)
-	return true
+	return cave_patch("copyblock", site, "\x8B\x44\x24\x04\x56\x57\x8D\x71\x04", 9, 48, function(cave)
+		local b = asm.build(cave)
+		b:mov("eax", "esp", 4)
+		b:cmp_jcc("ecx", 0x10000, "jb", "ret")
+		b:cmp_jcc("eax", 0x10000, "jb", "ret")
+		b:push("esi")
+		b:push("edi")
+		b:lea("esi", "ecx", 4)
+		b:jmp(back)
+		b:label("ret")
+		b:ret(4)
+		return b:build()
+	end)
 end
 
 -- ---------------------------------------------------------------------------
@@ -421,54 +288,16 @@ end
 -- ---------------------------------------------------------------------------
 
 function M.handle130()
-	if already("handle130") then
-		return true
-	end
-
 	local site = va(0x2cbedf) -- VA 0x6cbedf
-	local back = va(0x2cbee5) -- VA 0x6cbee5 (test [eax+0xf0],...)
+	local back = va(0x2cbee5) -- VA 0x6cbee5
 	local notfound = va(0x2cbf02) -- VA 0x6cbf02 (*out=0, ret 4)
-	if site == 0 then
-		warn("wmtk.handle130fix: exe base unresolved")
-		return false
-	end
-
-	-- sanity: expect 8B 80 30 01 00 00 (6 bytes)
-	if not site_matches(site, "\x8B\x80\x30\x01\x00\x00") then
-		warn("wmtk.handle130fix: bad site")
-		return false
-	end
-
-	local cave = P.code_cave(32)
-	if cave == 0 then
-		warn("wmtk.handle130fix: no code cave found")
-		return false
-	end
-
-	-- site patch: JMP cave ; NOP   (6 bytes, covers the whole MOV)
-	if not wmtk.mem.write_bytes(site, P.jmp(site, cave) .. P.nop(1)) then
-		warn("wmtk.handle130fix: site write failed")
-		return false
-	end
-
-	-- cave code (19 bytes)
-	--   test eax,eax
-	--   jz   notfound           ; null handle -> engine's own not-found path
-	--   mov  eax,[eax+0x130]
-	--   jmp  back
-	local code = P.test("eax", "eax") -- test eax,eax
-		.. P.jz(cave + 2, notfound) -- ends at cave+8
-		.. P.mov("eax", "eax", 0x130) -- mov eax,[eax+0x130]
-		.. P.jmp(cave + 14, back) -- ends at cave+19
-
-	if not wmtk.mem.write_bytes(cave, code) then
-		warn("wmtk.handle130fix: cave write failed")
-		return false
-	end
-
-	mark("handle130")
-	wmtk.log.debug("wmtk.handle130fix: patched site=0x%X cave=0x%X", site, cave)
-	return true
+	return cave_patch("handle130", site, "\x8B\x80\x30\x01\x00\x00", 6, 32, function(cave)
+		local b = asm.build(cave)
+		b:test_jz("eax", notfound)
+		b:mov("eax", "eax", 0x130)
+		b:jmp(back)
+		return b:build()
+	end)
 end
 
 -- ---------------------------------------------------------------------------
@@ -483,33 +312,10 @@ end
 -- ---------------------------------------------------------------------------
 
 function M.fpv()
-	if already("fpv") then
-		return true
-	end
-
-	local sites = {
-		{ va(0x1fe6a1), "\x75\x2C" }, -- VA 0x5fe6a1 (DYNRUN)
-		{ va(0x208820), "\x75\x2B" }, -- VA 0x608820 (DYNWAIT)
-	}
-	for _, s in ipairs(sites) do
-		local site = s[1]
-		if site == 0 then
-			warn("wmtk.fpvfix: exe base unresolved")
-			return false
-		end
-		if not site_matches(site, s[2]) then
-			warn("wmtk.fpvfix: bad site")
-			return false
-		end
-		if not wmtk.mem.write_bytes(site, P.nop(2)) then
-			warn("wmtk.fpvfix: site write failed")
-			return false
-		end
-		wmtk.log.debug("wmtk.fpvfix: patched site=0x%X", site)
-	end
-
-	mark("fpv")
-	return true
+	return byte_patch("fpv", {
+		{ va(0x1fe6a1), "\x75\x2C", P.nop(2) }, -- VA 0x5fe6a1 (DYNRUN)
+		{ va(0x208820), "\x75\x2B", P.nop(2) }, -- VA 0x608820 (DYNWAIT)
+	})
 end
 
 -- ---------------------------------------------------------------------------
@@ -526,27 +332,9 @@ end
 -- ---------------------------------------------------------------------------
 
 function M.missiontemplates()
-	if already("missiontemplates") then
-		return true
-	end
-
-	local site = va(0x2d3eeb) -- VA 0x6d3eeb (sub_6d3ea0 loop1, AL=0 branch)
-	if site == 0 then
-		warn("wmtk.missiontemplatesfix: exe base unresolved")
-		return false
-	end
-	if not site_matches(site, "\x7E\x0D") then
-		warn("wmtk.missiontemplatesfix: bad site")
-		return false
-	end
-	if not wmtk.mem.write_bytes(site, "\xEB\x0D") then
-		warn("wmtk.missiontemplatesfix: site write failed")
-		return false
-	end
-	wmtk.log.debug("wmtk.missiontemplatesfix: patched site=0x%X", site)
-
-	mark("missiontemplates")
-	return true
+	return byte_patch("missiontemplates", {
+		{ va(0x2d3eeb), "\x7E\x0D", "\xEB\x0D" }, -- VA 0x6d3eeb (sub_6d3ea0 loop1)
+	})
 end
 
 -- ---------------------------------------------------------------------------
@@ -560,27 +348,9 @@ end
 -- ---------------------------------------------------------------------------
 
 function M.health()
-	if already("health") then
-		return true
-	end
-
-	local site = va(0x20d2ee) -- VA 0x60d2ee (sub_60d2a0 MP damage gate)
-	if site == 0 then
-		warn("wmtk.healthfix: exe base unresolved")
-		return false
-	end
-	if not site_matches(site, "\x74\x1A") then
-		warn("wmtk.healthfix: bad site")
-		return false
-	end
-	if not wmtk.mem.write_bytes(site, P.nop(2)) then
-		warn("wmtk.healthfix: site write failed")
-		return false
-	end
-	wmtk.log.debug("wmtk.healthfix: patched site=0x%X", site)
-
-	mark("health")
-	return true
+	return byte_patch("health", {
+		{ va(0x20d2ee), "\x74\x1A", P.nop(2) }, -- VA 0x60d2ee (sub_60d2a0 MP damage gate)
+	})
 end
 
 -- ---------------------------------------------------------------------------
@@ -598,62 +368,896 @@ end
 -- ---------------------------------------------------------------------------
 
 function M.allbreak()
-	if already("allbreak") then
-		return true
-	end
-
 	local site = va(0x302160) -- VA 0x702160 (Mission_AllBreak::vfunc_84 stub)
 	local back = va(0x302165) -- VA 0x702165 (stub ret 4)
 	local getnb = va(0x2b2240) -- VA 0x6b2240 (ScriptManager_G::GetNbPlayer)
 	local unbreak = va(0x301f10) -- VA 0x701f10 (un-break all recorded crates)
-	if site == 0 or getnb == 0 then
+	if getnb == 0 then
 		warn("wmtk.allbreakfix: exe base unresolved")
 		return false
 	end
-	if not site_matches(site, "\xE8\xAB\xFD\xFF\xFF") then
-		warn("wmtk.allbreakfix: bad site")
+	return cave_patch("allbreak", site, "\xE8\xAB\xFD\xFF\xFF", 5, 48, function(cave)
+		local b = asm.build(cave)
+		b:push("eax")
+		b:push("ecx")
+		b:push("edx")
+		b:call(getnb)
+		b:cmp_jcc("eax", 2, "jb", "docall") -- nb<2 -> do_call
+		b:pop("edx")
+		b:pop("ecx")
+		b:pop("eax")
+		b:jmp(back)
+		b:label("docall")
+		b:pop("edx")
+		b:pop("ecx")
+		b:pop("eax")
+		b:call(unbreak)
+		b:jmp(back)
+		return b:build()
+	end)
+end
+
+-- ---------------------------------------------------------------------------
+-- p2panels: panel minigame activation is already per-player (volume flag
+-- slot41 uses pawn+0x128; action-key check reads input record
+-- [(mid+0xf4)][gd+0x120] and +0xf4 equals the player index), and slot42
+-- passes the activating pawn handle. But mission START/PLAY binds
+-- player 0 everywhere: MissionTemplate_G::vfunc_30 (0x6d6a70) and
+-- Mission_MiniGame::SetUpMission (0x6e38c0) fetch GetMainPlayer(0) to
+-- place the pawn (sub_6d68a0) + SetFixCamera (0x6d9880, two internal
+-- GetMainPlayer(0) fetches); Machine vfunc_30 passes GetMainPlayer(0)
+-- to slot28 and sub_6e7da0 snapshots GetMainPlayer(0)'s handle into
+-- tmpl+0x3dc; Simon play logic (sub_6ed980), Buyable update
+-- (Mission_Buyable::vfunc_4) and Mission_Global::vfunc_2 fetch
+-- GetMainPlayer(0) per frame; Switch/Frog updates do the same.
+-- A P2 trigger therefore places/plays P1.
+-- Fix: (a) cave at MissionVolume slot42 entry (0x6c84e0, stack0 =
+-- &entering handle, fires before every panel wave) resolves the pawn
+-- and stores its +0x128 index to g_want (guards: pawn+0x5c&8, idx<=3);
+-- (b) the GetMainPlayer(0) sites above become caves calling
+-- GetMainPlayer(g_want) (idx re-guarded <=3 else 0);
+-- (c) cave at ChangeState entry (0x6d66e0) is passthrough only: CS0
+-- fires mid-wave, clearing there breaks play/camera/cleanup binds.
+-- g_want is cleared at MiniGame vfunc31 exit instead (after cleanup)
+-- (d) exit input: sub_6e3bc0 reads the action key via the tmpl+0x1c
+-- holder chain (player 0 snapshot) -> idxbind at 0x6e3c2b
+-- (e) exit cleanup: sub_6e3a50 fetches GetMainPlayer(0) to restore pawn
+-- state/HUD and calls sub_6d9090(0) -> bindclean + pushwant caves
+-- (f) exit camera restore: sub_6d9760 resolves cameras[0] via the
+-- shared entity+0x118 cell x4 -> camrestore caves (like camfix)
+-- (g) entry camera mirror fallback: with CAMERA_POS lookup null the
+-- fix struct keeps mirror globals (player 0 pos) -> campos cave fills
+-- them from the activator pawn node. SP: always 0.
+-- ---------------------------------------------------------------------------
+
+function M.p2panels()
+	if already("p2panels") then
+		return true
+	end
+
+	local gd = va(0x52e74c) -- VA 0x92e74c (ScriptManager_G::dat_92e74c)
+	local hm = va(0x52e740) -- VA 0x92e740 (HandleManager_Z::dat_92e740)
+	local gmp = va(0x2b3740) -- VA 0x6b3740 (ScriptManager_G::GetMainPlayer)
+	local getptr = va(0x186a70) -- VA 0x586a70 (HandleManager_Z::GetPtr)
+	local gnp = va(0x2b2240) -- VA 0x6b2240 (ScriptManager_G::GetNbPlayer)
+	local mirror = va(0x4f4968) -- VA 0x8f4968 (player-pos mirror globals)
+	if gd == 0 or hm == 0 or gmp == 0 or getptr == 0 or gnp == 0 or mirror == 0 then
+		warn("wmtk.p2panelsfix: exe base unresolved")
 		return false
 	end
 
-	local cave = P.code_cave(48)
+	local bind_expect = "\x8B\x0D\x4C\xE7\x92\x00\x6A\x00" -- mov ecx,[gd]; push 0
+	-- sites: {site, back, expect, overwrite_len, name, kind}
+	local sites = {
+		{ va(0x2c84e0), va(0x2c84e6), "\x56\x57\x8B\x7C\x24\x0C", 6, "slot42store", "store" },
+		{ va(0x2d6a94), va(0x2d6aa1), bind_expect, 8, "vfunc30", "bind" },
+		{ va(0x2e38c3), va(0x2e38d0), bind_expect, 8, "setup", "bind" },
+		{ va(0x2d9a09), va(0x2d9a16), bind_expect, 8, "fixcam1", "bind" },
+		{ va(0x2d9a7e), va(0x2d9a8b), bind_expect, 8, "fixcam2", "bindmark" },
+		{ va(0x2ed988), va(0x2ed996), "\x8B\x0D\x4C\xE7\x92\x00\x33\xDB\x53", 9, "simon980", "bindx" },
+		{ va(0x300397), va(0x3003a4), bind_expect, 8, "buyable", "bind" },
+		{ va(0x2dd0d6), va(0x2dd0e3), bind_expect, 8, "global2", "bind" },
+		{ va(0x2eb4cd), va(0x2eb4e1), "\x8B\x0D\x4C\xE7\x92\x00\x8B\x3E\x68\x87\x00\x00\x00\x6A\x00", 20, "machine30", "machine" },
+		{ va(0x2fee16), va(0x2fee23), bind_expect, 8, "switch", "bind" },
+		{ va(0x2e361b), va(0x2e3628), bind_expect, 8, "frog", "bind" },
+		{ va(0x2e7da3), va(0x2e7db0), bind_expect, 8, "store6e7da0", "bind" },
+		{ va(0x2d9aa5), va(0x2d9aae), "\x8B\x40\x04\x50\xE8\xC2\xCF\xEA\xFF", 9, "fixcamcam", "camfix" },
+		{ va(0x2ec014), va(0x2ec021), bind_expect, 8, "simoninput", "bind" },
+		{ va(0x2ebf5b), va(0x2ebf62), "\x6A\x00\xE8", 7, "simonpos", "bindpre" },
+		{ va(0x2ec8ad), va(0x2ec8c1), "\x8B\x0D\x4C\xE7\x92\x00\x68\xFF\x00\x00\x00\x6A\x01\x6A\x00", 20, "simonv136a", "bind3" },
+		{ va(0x2ed33a), va(0x2ed347), bind_expect, 8, "memv117", "bind" },
+		{ va(0x2f08ba), va(0x2f08c7), bind_expect, 8, "simonv136b", "bind" },
+		{ va(0x2f19fa), va(0x2f1a07), bind_expect, 8, "v117copy", "bind" },
+		{ va(0x2f1a6a), va(0x2f1a7e), "\x8B\x0D\x4C\xE7\x92\x00\x68\xFF\x00\x00\x00\x6A\x01\x6A\x00", 20, "v136copy", "bind3" },
+		{ va(0x300bfa), va(0x300c07), bind_expect, 8, "buyable2", "bind" },
+		{ va(0x2ed0a1), va(0x2ed0a7), "\x8B\x80\xF4\x00\x00\x00", 6, "simonidx1", "idxeax" },
+		{ va(0x2ed0da), va(0x2ed0e0), "\x8B\x8E\xF4\x00\x00\x00", 6, "simonidx2", "idxecx" },
+		{ va(0x2ed151), va(0x2ed157), "\x8B\x80\xF4\x00\x00\x00", 6, "simonidx3", "idxeax" },
+		{ va(0x2ed18b), va(0x2ed191), "\x8B\x8E\xF4\x00\x00\x00", 6, "simonidx4", "idxecx" },
+		{ va(0x2ed214), va(0x2ed21a), "\x8B\x8F\xF4\x00\x00\x00", 6, "simonidx5", "idxecx" },
+		{ va(0x2d6a70), va(0x2d6a7a), "\x56\x8B\xF1\x80\xBE\x78\x03\x00\x00\x00", 10, "v30mark", "markv30" },
+		{ va(0x2d9880), va(0x2d9886), "\x81\xEC\xFC\x00\x00\x00", 6, "fixmark", "markfix" },
+		{ va(0x2d99f1), va(0x2d99f6), "\x8D\x4C\x24\x08\x51", 5, "markje1", "markje1" },
+		{ va(0x2d9a1e), va(0x2d9a24), "\x8B\x0D\x40\xE7\x92\x00", 6, "markje3", "markje3" },
+		{ va(0x2d66e0), va(0x2d66e7), "\x8B\x44\x24\x04\x83\xF8\x04", 7, "clear", "clear" },
+	}
+	if not sites_ok(sites, 3, 5, "p2panels") then
+		return false
+	end
+
+	-- second-block sites: exit input/cleanup/camera (verified here,
+	-- cave code below; cave2 allocated after the main cave block)
+	local sites2 = {
+		{ va(0x2e3c2b), va(0x2e3c31), "\x8B\x86\xF4\x00\x00\x00", 6, "exitidx" },
+		{ va(0x2e3a53), va(0x2e3a65), "\x8B\x0D\x4C\xE7\x92\x00\x85\xC9\x74\x71\x56\x6A\x00\xE8\xDB\xFC\xFC\xFF", 18, "cleanbind" },
+		{ va(0x2e3aa4), va(0x2e3aad), "\x6A\x00\x8B\xCB\xE8\xE3\x55\xFF\xFF", 9, "cleanpush" },
+		{ va(0x2e3cdc), va(0x2e3ce1), "\x5E\x5B\xC2\x08\x00", 5, "clearend" },
+		{ va(0x2d9ace), va(0x2d9ad3), "\xE8\x4D\x0A\xF3\xFF", 5, "campos" },
+		{ va(0x2d979a), va(0x2d97a3), "\x8B\x40\x04\x50\xE8\xCD\xD2\xEA\xFF", 9, "camrst1" },
+		{ va(0x2d97c8), va(0x2d97d1), "\x8B\x40\x04\x50\xE8\x9F\xD2\xEA\xFF", 9, "camrst2" },
+		{ va(0x2d9806), va(0x2d980f), "\x8B\x40\x04\x50\xE8\x61\xD2\xEA\xFF", 9, "camrst3" },
+		{ va(0x2d983d), va(0x2d9846), "\x8B\x40\x04\x50\xE8\x2A\xD2\xEA\xFF", 9, "camrst4" },
+		{ va(0x2d96a2), va(0x2d96ab), "\x8B\x40\x04\x50\xE8\xC5\xD3\xEA\xFF", 9, "drv9680" },
+		{ va(0x1e0e20), va(0x1e0e26), "\x8B\x44\x24\x04\xD9\xE8", 6, "exitfix" },
+		{ va(0x2d6b50), va(0x2d6b56), "\x83\xEC\x08\x53\x33\xDB", 6, "basev31fix" },
+	}
+	if not sites_ok(sites2, 3, 5, "p2panels") then
+		return false
+	end
+
+	local cave = P.code_cave(1536) -- markers end cave+1487, saved triple/flag at gwant+64..76 = cave+1504..1516 inside alloc -- gwant+47 diagnostic markers must stay inside this alloc (cave2 bump-allocates right after it): gwant=cave+1440, markers end cave+1487
 	if cave == 0 then
-		warn("wmtk.allbreakfix: no code cave found")
+		warn("wmtk.p2panelsfix: no code cave found")
+		return false
+	end
+	local store = cave
+	local clearc = cave + 80
+	local bind_at = {}
+	local nbind = 0
+	for _, s in ipairs(sites) do
+		if s[6] == "bind" or s[6] == "bindx" or s[6] == "machine" or s[6] == "bindpre" or s[6] == "bind3" or s[6] == "bindmark" then
+			nbind = nbind + 1
+			bind_at[nbind] = cave + 128 + (nbind - 1) * 48
+		end
+	end
+	local idxbase = cave + 128 + nbind * 48
+	local markbase = idxbase + 80
+	local camcave = markbase + 128
+	local gwant = camcave + 192 -- camfix cave + MP flip logic = 184B, must fit before gwant
+	wmtk.patches.gwant_addr = gwant -- diagnostic: probe reads gwant + markers
+
+	-- clamp g_want to 0..3 and push it (label "ok" is per-builder)
+	local function emit_push_gwant(b, xorbx)
+		b:movzx_abs("eax", gwant)
+		b:cmpi_jcc("eax", 3, "jbe", "ok")
+		b:xor("eax", "eax")
+		b:label("ok")
+		if xorbx then
+			b:xor("ebx", "ebx")
+		end
+		b:push("eax")
+	end
+
+	-- mov ecx,[hm]; push reg; call GetPtr
+	local function emit_call_getptr(b, reg)
+		b:mov_abs("ecx", hm)
+		b:push(reg)
+		b:call(getptr)
+	end
+
+	-- diagnostic marker byte at gwant+off
+	local function marker(b, off, val)
+		b:mov_store_abs_imm8(gwant + off, val)
+	end
+
+	-- camera cell prefix: save ecx/edx, push cell ptr, gwant->ecx, fall back
+	-- via fb_gw0/fb_cell, ends with eax=&cameras[g_want] (slot unchecked).
+	-- Frida (2026-12-15) proved slot=g_want is correct: post-flip fix
+	-- landed on cameras[0] and moved P1/left (cameras[0]=P1 camobj).
+	-- Pre-flip P1-camera symptoms came from the template transition
+	-- driver FUN_6d9680 + exit restore using cameras[0] via the shared
+	-- entity cell (drv9680 cave routes that by g_want too; exitfix cave
+	-- clears the stuck transition state on exit in MP).
+	local function emit_cam_slot(b, fb_gw0, fb_cell)
+		b:push("ecx")
+		b:push("edx")
+		b:push_mem("eax", 4)
+		b:movzx_abs("ecx", gwant)
+		b:test_jz("ecx", fb_gw0)
+		b:mov("eax", "esp", 0)
+		b:test_jz("eax", fb_cell)
+		b:lea_scaled("eax", "eax", "ecx", 4)
+	end
+
+	-- store cave (63 bytes) at slot42 entry: emulate push esi/push edi/
+	-- mov edi,[esp+0xc], resolve pawn, g_want = pawn+0x128 (guarded).
+	-- entry: esp->ret, [esp+4]=&handle; ecx=vol. Net esp at jmp = E-8.
+	local sb = asm.build(store)
+	sb:push("esi")
+	sb:push("edi")
+	sb:mov("edi", "esp", 0xC) -- edi=&handle
+	sb:push("ecx") -- save vol
+	emit_call_getptr(sb, "edi")
+	sb:test_jz("eax", "done")
+	sb:test_mem_jz("eax", 0x5C, 8, "done")
+	sb:mov("eax", "eax", 0x128)
+	sb:cmpi_jcc("eax", 3, "ja", "done")
+	sb:mov_abs_al(gwant)
+	sb:label("done")
+	sb:pop("ecx") -- vol restored
+	sb:jmp(sites[1][2])
+	local store_code = sb:build() -- 63 bytes
+
+	-- clear cave: passthrough only (no g_want write). CS0 fires mid-wave
+	-- (placement teleport exits the volume) and before exit cleanup, so
+	-- clearing there rebinds play/camera/cleanup to player 0. g_want is
+	-- overwritten at every slot42 activation instead.
+	local cb = asm.build(clearc)
+	cb:mov("eax", "esp", 4) -- state
+	cb:cmpi("eax", 4) -- restore flags
+	cb:jmp(sites[#sites][2])
+	local clear_code = cb:build() -- 12 bytes
+
+	-- bind cave (35 bytes): GetMainPlayer(g_want<=3 ? g_want : 0)
+	local function bind_code(at, back)
+		local b = asm.build(at)
+		b:mov_abs("ecx", gd)
+		emit_push_gwant(b)
+		b:call(gmp)
+		b:jmp(back)
+		return b:build() -- 35 bytes
+	end
+
+	-- bindx cave (37 bytes): bind + xor ebx,ebx (site's skipped xor)
+	local function bindx_code(at, back)
+		local b = asm.build(at)
+		b:mov_abs("ecx", gd)
+		emit_push_gwant(b, true)
+		b:call(gmp)
+		b:jmp(back)
+		return b:build() -- 37 bytes
+	end
+
+	-- machine cave (42 bytes): replicates mov edi,[esi]; push 0x87 too
+	local function machine_code(at, back)
+		local b = asm.build(at)
+		b:mov_abs("ecx", gd)
+		b:mov("edi", "esi", 0)
+		b:push_imm(0x87)
+		emit_push_gwant(b)
+		b:call(gmp)
+		b:jmp(back)
+		return b:build() -- 42 bytes
+	end
+
+	-- bindmark cave (42 bytes): bind + marker byte [g_want+32]=0xCD after
+	-- the call (diagnostic: proves this site executed)
+	local function bindmark_code(at, back)
+		local b = asm.build(at)
+		b:mov_abs("ecx", gd)
+		emit_push_gwant(b)
+		b:call(gmp)
+		marker(b, 32, 0xCD)
+		b:jmp(back)
+		return b:build() -- 42 bytes
+	end
+
+	-- bind3 cave (42 bytes): 3-arg sites push -1; push 1; push 0; call --
+	-- replicate the extra pushes, gwant replaces only the last arg
+	local function bind3_code(at, back)
+		local b = asm.build(at)
+		b:mov_abs("ecx", gd)
+		b:push_imm(255) -- engine pushes imm32 255 (bytes FF 00 00 00), keep exact
+		b:push_imm(1)
+		emit_push_gwant(b)
+		b:call(gmp)
+		b:jmp(back)
+		return b:build() -- 39 bytes
+	end
+
+	-- idxbind caves (12 bytes): mov reg,[pawn+0xf4] -> movzx reg,[g_want]
+	-- (Simon input readers derive the input-record index from the
+	-- tmpl+0x1c holder chain snapshot = player 0; g_want is the activator)
+	local function idx_code(at, back, reg)
+		local b = asm.build(at)
+		b:movzx_abs(reg, gwant)
+		b:jmp(back)
+		return b:build() -- 12 bytes
+	end
+
+	-- entry-marker caves (diagnostic): vfunc30 entry -> [g_want+34]=0xA1,
+	-- SetFixCamera entry -> [g_want+33]=0xA2 (original insns replicated)
+	local function markv30_code(at, back)
+		local b = asm.build(at)
+		b:push("esi")
+		b:mov("esi", "ecx")
+		b:cmp_mem8("esi", 0x378, 0)
+		marker(b, 34, 0xA1)
+		b:jmp(back)
+		return b:build() -- 22 bytes
+	end
+
+	local function markfix_code(at, back)
+		local b = asm.build(at)
+		b:sub("esp", 0xFC)
+		marker(b, 33, 0xA2)
+		b:jmp(back)
+		return b:build() -- 18 bytes
+	end
+
+	-- null-check markers (diagnostic): after je1 -> [g_want+35]=0xB3,
+	-- after je3 -> [g_want+36]=0xB4 (original insns replicated)
+	local function markje1_code(at, back)
+		local b = asm.build(at)
+		b:lea("ecx", "esp", 8)
+		b:push("ecx")
+		marker(b, 35, 0xB3)
+		b:jmp(back)
+		return b:build() -- 17 bytes
+	end
+
+	local function markje3_code(at, back)
+		local b = asm.build(at)
+		b:mov_abs("ecx", hm)
+		marker(b, 36, 0xB4)
+		b:jmp(back)
+		return b:build() -- 18 bytes
+	end
+
+	-- camfix cave (138 bytes) at SetFixCamera 0x6d9aa5 (mov eax,[eax+4];
+	-- push eax; call GetPtr): eax currently &entity+0x114; original loads
+	-- *(entity+0x118) then push/GetPtr resolves the camera user. Probed:
+	-- the entity cell value IS &world.cameras[0] (arr base), shared by
+	-- both coop pawns. When g_want>0 index that cell instead
+	-- (cell+g_want*4 = &cameras[g_want]); fall back to the original
+	-- cell when g_want/slot handle is null. No world-handle resolve:
+	-- gd+0x4d4 went stale during dialog transitions and returned a
+	-- wrong object whose +0x118 field was string garbage (crash x2).
+	-- Site overwrite includes the call (9 bytes), so the cave performs
+	-- the GetPtr call itself and jumps past it (jumping back to the
+	-- call would land on the site jmp rel32 byte)
+	local function camfix_code(at, back)
+		local b = asm.build(at)
+		b:cmpi_jcc("eax", 0x10000, "jae", "normal") -- bogus &entity+0x114 guard
+		b:mov_store_abs_imm8(gwant + 46, 0xE5)
+		b:jmp(va(0x2d9b5c)) -- SetFixCamera exit
+		b:label("normal")
+		emit_cam_slot(b, "fb_gw0", "fb_cell")
+		b:cmp_mem_jcc("eax", 0, 0, "jz", "fb_slot") -- slot handle
+		marker(b, 37, 0xF1)
+		b:jmp("done")
+		b:label("fb_gw0")
+		marker(b, 38, 0xF0)
+		b:jmp("fb")
+		b:label("fb_cell")
+		marker(b, 42, 0xE1)
+		b:jmp("fb")
+		b:label("fb_slot")
+		marker(b, 43, 0xE2)
+		b:jmp("fb")
+		b:label("fb")
+		b:mov("eax", "esp", 0) -- orig cell ptr
+		b:label("done")
+		b:lea("esp", "esp", 12)
+		emit_call_getptr(b, "eax") -- site call consumed by cave
+		b:jmp(back)
+		return b:build() -- 138 bytes
+	end
+
+	-- bindclean cave (49 bytes) at sub_6e3a50 0x6e3a53: exit cleanup
+	-- GetMainPlayer fetch. Replicates mov ecx,[gd]; test; jz done;
+	-- push esi, then pushes g_want instead of 0
+	local function bindclean_code(at, back)
+		local b = asm.build(at)
+		b:mov_abs("ecx", gd)
+		b:test_jz("ecx", "exit")
+		b:push("esi")
+		emit_push_gwant(b)
+		b:call(gmp)
+		b:jmp(back)
+		b:label("exit")
+		b:jmp(va(0x2e3ace)) -- sub_6e3a50 done
+		return b:build() -- 49 bytes
+	end
+
+	-- pushwant cave (31 bytes) at sub_6e3a50 0x6e3aa4: sub_6d9090(g_want)
+	-- instead of sub_6d9090(0); replicates mov ecx,ebx
+	local function pushwant_code(at, back)
+		local b = asm.build(at)
+		emit_push_gwant(b)
+		b:mov("ecx", "ebx")
+		b:call(va(0x2d9090)) -- sub_6d9090
+		b:jmp(back)
+		return b:build() -- 31 bytes
+	end
+
+	-- campos cave (153 bytes) at SetFixCamera 0x6d9ace (call sub_60a520):
+	-- replicates the call, then when g_want>0 and the CAMERA_POS handle
+	-- in the fix struct is null, fills the mirror-pos fields from the
+	-- activator pawn node (mirror globals hold player 0 pos in MP)
+	local function campos_code(at, back)
+		local b = asm.build(at)
+		b:push("ecx") -- &struct
+		b:call(va(0x20a520)) -- sub_60a520
+		b:movzx_abs("eax", gwant)
+		b:cmpi_jcc("eax", 3, "ja", "gwstub") -- gwant==0 also fills (mirror may be 0,0,0)
+		b:mov("ecx", "esp", 0) -- &struct
+		b:cmp_mem_jcc("ecx", -0xC, 0, "jne", "posstub") -- POS handle local (struct-0xc)
+		b:push("eax") -- gwant idx
+		b:mov_abs("ecx", gd)
+		b:call_test_jz(gmp, "done")
+		b:lea("eax", "eax", 0x70)
+		b:push("eax")
+		b:mov_abs("ecx", hm)
+		b:call_test_jz(getptr, "done")
+		b:mov_test_jz("eax", "eax", 0x4A8, "done")
+		b:mov_test_jz("eax", "eax", 0x78, "done")
+		b:mov("ecx", "esp", 0) -- &struct
+		for i = 0, 2 do
+			b:mov("edx", "eax", 0x30 + i * 4)
+			b:mov_store("ecx", 0xC + i * 4, "edx")
+		end
+		marker(b, 39, 0xF2)
+		-- Refresh transition blend-start offset cam+0x16c..74 so the
+		-- driver ramp starts at the panel framing instead of stale
+		-- follow offset + mirror (player 0 pos). Original triple saved
+		-- once (flag gwant+76), restored by exitfix on exit. esi=camobj,
+		-- ecx=&struct here. Runs only on the MP fill path (SP struct
+		-- handles are valid, fill skipped).
+		b:movzx_abs("eax", gwant + 76)
+		b:test_jnz("eax", "refresh")
+		for i = 0, 2 do
+			b:mov("eax", "esi", 0x16c + i * 4)
+			b:mov_store_abs(gwant + 64 + i * 4, "eax")
+		end
+		b:label("refresh")
+		b:mov_store_abs_imm8(gwant + 76, 1)
+		for i = 0, 2 do
+			b:mov("edx", "ecx", 0xc + i * 4) -- struct pos field
+			b:mov_abs("eax", mirror + i * 4)
+			b:sub_rr("edx", "eax")
+			b:mov_store("esi", 0x16c + i * 4, "edx")
+		end
+		b:label("done")
+		b:pop("ecx")
+		b:jmp(back)
+		b:label("posstub")
+		marker(b, 44, 0xE3)
+		b:jmp("done")
+		b:label("gwstub")
+		marker(b, 45, 0xE4)
+		b:jmp("done")
+		return b:build() -- 184 bytes
+	end
+
+	-- camrestore cave (86 bytes) at sub_6d9760 cell loads (mov eax,[eax+4];
+	-- push eax; call GetPtr): like camfix but the site includes the call,
+	-- so the cave performs the GetPtr call itself and jumps past it.
+	-- Cell indexing only, no world resolve (see camfix note)
+	local function camrestore_code(at, back)
+		local b = asm.build(at)
+		emit_cam_slot(b, "fb", "fb")
+		b:cmp_mem_jcc("eax", 0, 0, "jz", "fb")
+		marker(b, 40, 0xF1)
+		b:jmp("done")
+		b:label("fb")
+		marker(b, 41, 0xF0)
+		b:mov("eax", "esp", 0)
+		b:label("done")
+		b:lea("esp", "esp", 12)
+		emit_call_getptr(b, "eax")
+		b:jmp(back)
+		return b:build() -- 86 bytes
+	end
+
+	-- exitfix cave at FUN_5e0e20 entry (0x5e0e20, ecx=camobj, arg=saved):
+	-- frida-proven exit-restore failure in MP: SetCameraTransition(1.0)
+	-- -> CAM_GetLodMoveNode returns all-zero (fix struct[0] target handle
+	-- is 0 in MP) so no snap happens, frac +0x4e0 stays 1.0 and the fixed
+	-- update path (+0xd4=4) blends the panel transition struct forever.
+	-- MP: skip the body, clear mode/transition state so normal follow
+	-- resumes. SP: replicate skipped first insn, jump back (original).
+	local function exitfix_code(at, back)
+		local b = asm.build(at)
+		b:push("ecx") -- save camobj (GNP clobbers ecx/eax/edx)
+		b:call(gnp)
+		b:cmpi_jcc("eax", 2, "jb", "sp")
+		b:pop("ecx")
+		b:movzx_abs("eax", gwant + 76) -- saved follow-offset triple?
+		b:test_jz("eax", "norestore")
+		for i = 0, 2 do
+			b:mov_abs("eax", gwant + 64 + i * 4)
+			b:mov_store("ecx", 0x16c + i * 4, "eax")
+		end
+		b:mov_store_abs_imm8(gwant + 76, 0)
+		b:label("norestore")
+		b:mov_mem("ecx", 0xd4, 0xd) -- follow-mode word back
+		b:mov_mem("ecx", 0xd8, 0)
+		b:mov_store_imm8("ecx", 0xdc, 0)
+		b:mov_mem("ecx", 0x4e0, 0) -- transition frac
+		b:mov_mem("ecx", 0x4e4, 0)
+		b:mov_mem("ecx", 0x4ec, 0) -- transition guard timer
+		b:ret(4)
+		b:label("sp")
+		b:pop("ecx")
+		b:mov("eax", "esp", 4) -- replicate skipped first insn (saved arg)
+		b:jmp(back)
+		return b:build()
+	end
+
+	-- slot38fix cave: full replication of SaveVolumeAgent slot38
+	-- (0x6cacd0, volume-exit flag clear + NEEDDIALOG dialog close).
+	-- MP addition on the NEEDDIALOG branch: after walking out of a
+	-- dialog volume the dialog template never ends (frida: no
+	-- restore/driver events, fixed struct persists), leaving the
+	-- activator camobj in fixed-camera mode forever (death/teleport
+	-- respawn was the only recovery). Clear its fixed/transition
+	-- state when the exiting pawn is g_want; panel volumes
+	-- (NEEDACTIONKEY, +0x69==0) skip this entirely.
+	-- basev31fix cave at MissionTemplate base vfunc31 entry (0x6d6b50):
+	-- dialog/generic templates end here without any camera restore
+	-- (frida: BaseV31 fires at dialog close, no restore/driver
+	-- events follow, fixed struct persists until death/teleport).
+	-- MP + end-of-template (param byte [esp+0x10]==0 after replicated
+	-- prologue): resolve g_want camobj (GMP->agent->pawn->entity->
+	-- cameras[g_want]->slot34) and clear its fixed/transition state,
+	-- then jump back into the original body. Panel exit already
+	-- cleared via exitfix; re-clearing is idempotent. SP: prologue
+	-- replicated, clear skipped (param/nb gates), original body.
+	local function basev31_code(at, back)
+		local b = asm.build(at)
+		b:sub("esp", 8) -- replicated prologue (3 stolen instrs)
+		b:push("ebx")
+		b:xor("ebx", "ebx")
+		b:push("ecx") -- save tmpl this (GNP/GetPtr clobber ecx; orig body needs it)
+		b:cmp_mem8("esp", 0x14, 0)
+		b:jnz("back") -- param!=0 (teardown variant): skip clear
+		b:call(gnp)
+		b:cmpi_jcc("eax", 2, "jb", "back")
+		b:movzx_abs("eax", gwant)
+		b:cmpi_jcc("eax", 3, "ja", "back")
+		b:push("eax") -- idx for GMP (ret4 cleans)
+		b:mov_abs("ecx", gd)
+		b:call(gmp) -- eax=mid obj
+		b:test_jz("eax", "back")
+		marker(b, 56, 0x60) -- stage: mid ok
+		b:lea("eax", "eax", 0x70)
+		b:mov_abs("ecx", hm)
+		b:push("eax")
+		b:call(getptr) -- eax=agent
+		b:test_jz("eax", "back")
+		marker(b, 57, 0x61) -- stage: agent ok
+		b:mov("eax", "eax", 0x4a4) -- pawn ptr
+		b:test_jz("eax", "back")
+		marker(b, 58, 0x62) -- stage: pawn ok
+		b:lea("eax", "eax", 0x58) -- &pawn+0x58 handle storage
+		b:mov_abs("ecx", hm)
+		b:push("eax")
+		b:call(getptr) -- eax=entity (shared)
+		b:test_jz("eax", "back")
+		marker(b, 59, 0x63) -- stage: entity ok
+		b:lea("eax", "eax", 0x114) -- &entity+0x114
+		emit_cam_slot(b, "fbpop", "fbpop")
+		b:cmp_mem_jcc("eax", 0, 0, "jz", "fbpop") -- slot handle
+		b:lea("esp", "esp", 12)
+		emit_call_getptr(b, "eax") -- eax=cameras[g_want] user
+		b:test_jz("eax", "back")
+		b:mov("edx", "eax", 0)
+		b:cmpi_jcc("edx", 0x10000, "jb", "back") -- bogus vtable guard
+		b:mov("ecx", "eax") -- user this for slot34 (SetFixCamera does same)
+		b:mov("eax", "edx", 0x88) -- slot34 fn
+		b:cmpi_jcc("eax", 0x10000, "jb", "back") -- bogus fn guard
+		b:push_imm(-1)
+		b:call_reg("eax") -- eax=&camobj field
+		b:mov_abs("ecx", hm)
+		b:push("eax")
+		b:call(getptr) -- eax=camobj
+		b:test_jz("eax", "back")
+		b:mov("ecx", "eax") -- camobj->ecx
+		b:mov_mem("ecx", 0xd4, 0xd)
+		b:xor("eax", "eax")
+		b:mov_store("ecx", 0xd8, "eax")
+		b:mov_store_imm8("ecx", 0xdc, 0)
+		b:mov_store("ecx", 0x4e0, "eax")
+		b:mov_store("ecx", 0x4e4, "eax")
+		b:mov_store("ecx", 0x4ec, "eax")
+		b:push("edi")
+		b:lea("edi", "ecx", 0xe0)
+		b:xor("eax", "eax")
+		b:mov_imm("ecx", 25)
+		b:raw("\xF3\xAB") -- rep stosd: zero fix struct at cam+0xe0
+		b:pop("edi")
+		b:jmp("back")
+		b:label("fbpop")
+		b:lea("esp", "esp", 12)
+		b:label("back")
+		b:pop("ecx") -- restore tmpl this
+		b:jmp(back)
+		return b:build()
+	end
+
+	if not wmtk.mem.write_bytes(store, store_code) then
+		warn("wmtk.p2panelsfix: cave write failed (store)")
+		return false
+	end
+	if not wmtk.mem.write_bytes(clearc, clear_code) then
+		warn("wmtk.p2panelsfix: cave write failed (clear)")
+		return false
+	end
+	local bind_i = 0
+	local idx_i = 1
+	local mark_i = 0
+	for _, s in ipairs(sites) do
+		if s[6] == "bind" or s[6] == "bindx" or s[6] == "machine" or s[6] == "bindpre" or s[6] == "bindmark" then
+			bind_i = bind_i + 1
+			local at = bind_at[bind_i]
+			local code
+			if s[6] == "bindmark" then
+				code = bindmark_code(at, s[2])
+			elseif s[6] == "bindx" then
+				code = bindx_code(at, s[2])
+			elseif s[6] == "machine" then
+				code = machine_code(at, s[2])
+			else
+				code = bind_code(at, s[2])
+			end
+			if not wmtk.mem.write_bytes(at, code) then
+				warn("wmtk.p2panelsfix: cave write failed (%s)", s[5])
+				return false
+			end
+			s.cave_at = at
+		elseif s[6] == "bind3" then
+			bind_i = bind_i + 1
+			local at = bind_at[bind_i]
+			if not wmtk.mem.write_bytes(at, bind3_code(at, s[2])) then
+				warn("wmtk.p2panelsfix: cave write failed (%s)", s[5])
+				return false
+			end
+			s.cave_at = at
+		elseif s[6] == "idxeax" or s[6] == "idxecx" then
+			local at = idxbase + (idx_i - 1) * 16
+			idx_i = idx_i + 1
+			local rb = (s[6] == "idxeax") and "eax" or "ecx"
+			if not wmtk.mem.write_bytes(at, idx_code(at, s[2], rb)) then
+				warn("wmtk.p2panelsfix: cave write failed (%s)", s[5])
+				return false
+			end
+			s.cave_at = at
+		elseif s[6] == "markv30" or s[6] == "markfix" or s[6] == "markje1" or s[6] == "markje3" then
+			local at = markbase + mark_i * 32
+			mark_i = mark_i + 1
+			local code
+			if s[6] == "markv30" then
+				code = markv30_code(at, s[2])
+			elseif s[6] == "markfix" then
+				code = markfix_code(at, s[2])
+			elseif s[6] == "markje1" then
+				code = markje1_code(at, s[2])
+			else
+				code = markje3_code(at, s[2])
+			end
+			if not wmtk.mem.write_bytes(at, code) then
+				warn("wmtk.p2panelsfix: cave write failed (%s)", s[5])
+				return false
+			end
+			s.cave_at = at
+		elseif s[6] == "camfix" then
+			if not wmtk.mem.write_bytes(camcave, camfix_code(camcave, s[2])) then
+				warn("wmtk.p2panelsfix: cave write failed (%s)", s[5])
+				return false
+			end
+			s.cave_at = camcave
+		end
+	end
+	if not wmtk.mem.write_bytes(gwant, "\x00") then -- 1 byte only: page is zero-init (markers/triple/flag rely on it); longer writes would spill into cave2
+		warn("wmtk.p2panelsfix: g_want init failed")
 		return false
 	end
 
-	-- site patch: JMP cave (5 bytes, covers the whole CALL)
-	if not wmtk.mem.write_bytes(site, P.jmp(site, cave)) then
-		warn("wmtk.allbreakfix: site write failed")
+	local cave2 = P.code_cave(1792)
+	if cave2 == 0 then
+		warn("wmtk.p2panelsfix: no second code cave found")
+		return false
+	end
+	local clean_at = cave2
+	local push_at = cave2 + 64
+	local clearend_at = cave2 + 128
+	local campos_at = cave2 + 192
+	local rst_at = { cave2 + 512, cave2 + 640, cave2 + 768, cave2 + 896 } -- 86B each, stride 128
+	local idxexit_at = cave2 + 1024
+	local drv9680_at = cave2 + 1040
+	local exitfix_at = cave2 + 1152
+	local slot38_at = cave2 + 1312
+	if not wmtk.mem.write_bytes(clean_at, bindclean_code(clean_at, sites2[2][2])) then
+		warn("wmtk.p2panelsfix: cave write failed (cleanbind)")
+		return false
+	end
+	if not wmtk.mem.write_bytes(push_at, pushwant_code(push_at, sites2[3][2])) then
+		warn("wmtk.p2panelsfix: cave write failed (cleanpush)")
+		return false
+	end
+	do
+		local cb = asm.build(clearend_at)
+		cb:mov_store_abs_imm8(gwant, 0)
+		cb:pop("esi")
+		cb:pop("ebx")
+		cb:ret(8)
+		if not wmtk.mem.write_bytes(clearend_at, cb:build()) then
+			warn("wmtk.p2panelsfix: cave write failed (clearend)")
+			return false
+		end
+	end
+	if not wmtk.mem.write_bytes(campos_at, campos_code(campos_at, sites2[5][2])) then
+		warn("wmtk.p2panelsfix: cave write failed (campos)")
+		return false
+	end
+	for i = 1, 4 do
+		if not wmtk.mem.write_bytes(rst_at[i], camrestore_code(rst_at[i], sites2[5 + i][2])) then
+			warn("wmtk.p2panelsfix: cave write failed (camrst%d)", i)
+			return false
+		end
+	end
+	if not wmtk.mem.write_bytes(idxexit_at, idx_code(idxexit_at, sites2[1][2], "eax")) then
+		warn("wmtk.p2panelsfix: cave write failed (exitidx)")
+		return false
+	end
+	if not wmtk.mem.write_bytes(drv9680_at, camrestore_code(drv9680_at, sites2[10][2])) then
+		warn("wmtk.p2panelsfix: cave write failed (drv9680)")
+		return false
+	end
+	if not wmtk.mem.write_bytes(exitfix_at, exitfix_code(exitfix_at, sites2[11][2])) then
+		warn("wmtk.p2panelsfix: cave write failed (exitfix)")
+		return false
+	end
+	if not wmtk.mem.write_bytes(slot38_at, basev31_code(slot38_at, sites2[12][2])) then
+		warn("wmtk.p2panelsfix: cave write failed (basev31fix)")
+		return false
+	end
+	sites2[1].at = idxexit_at
+	sites2[2].at = clean_at
+	sites2[3].at = push_at
+	sites2[4].at = clearend_at
+	sites2[5].at = campos_at
+	for i = 1, 4 do
+		sites2[5 + i].at = rst_at[i]
+	end
+	sites2[10].at = drv9680_at
+	sites2[11].at = exitfix_at
+	sites2[12].at = slot38_at
+
+	for _, list in ipairs({ sites, sites2 }) do
+		for _, s in ipairs(list) do
+			local at = s.at or s.cave_at
+			if s[6] == "store" then
+				at = store
+			elseif s[6] == "clear" then
+				at = clearc
+			end
+			local patch = P.jmp(s[1], at)
+			if s[4] > 5 then
+				patch = patch .. P.nop(s[4] - 5)
+			end
+			if not wmtk.mem.write_bytes(s[1], patch) then
+				warn("wmtk.p2panelsfix: site write failed (%s)", s[5])
+				return false
+			end
+		end
+	end
+	wmtk.log.debug("wmtk.p2panelsfix: patched cave=0x%X cave2=0x%X gwant=0x%X", cave, cave2, gwant)
+
+	mark("p2panels")
+	return true
+end
+
+-- camgates: SetFixCamera null checks (0x6d99eb / 0x6d9a03 / 0x6d9a18) and
+-- equality gates (0x6d9a48 / 0x6d9a78) fail in MP coop (CAMERA_POS named
+-- lookups on the holder return null for the surviving global template),
+-- so no camera fix is ever applied there. Bypass the exits only in MP
+-- (GetNbPlayer>=2 caves); SP keeps original gate behavior exactly
+-- (unconditional NOPs broke SP camera: gate derefs forced edi=0 so the
+-- equality gates always exited, and forced fixes stuck). The two
+-- [obj+0x138] derefs get null guards (eax==0 -> edi=0) for the MP path
+-- where the null checks above are bypassed. Startup/registration calls
+-- stay safe via the camfix entry guard (bogus entity -> function exit).
+-- The camfix cave in p2panels then routes the fix to the activator camera.
+
+function M.camgates()
+	if already("camgates") then
+		return true
+	end
+
+	local gnp = va(0x2b2240) -- VA 0x6b2240 (ScriptManager_G::GetNbPlayer, plain ret)
+	if gnp == 0 then
+		warn("wmtk.camgatesfix: exe base unresolved")
+		return false
+	end
+	local exitva = va(0x2d9b5c) -- SetFixCamera early-exit (xor al,al)
+
+	local function null_code(at, cont)
+		local b = asm.build(at)
+		b:call(gnp)
+		b:cmpi_jcc("eax", 2, "jae", cont) -- MP: continue past exit
+		b:jmp(exitva) -- SP: original exit
+		return b:build() -- 19 bytes
+	end
+
+	local function gate_code(at, cont)
+		local b = asm.build(at)
+		b:push("eax") -- save gate operand
+		b:call(gnp)
+		b:cmpi_jcc("eax", 2, "jae", "mp")
+		b:pop("ecx")
+		b:cmp_rr("edi", "ecx")
+		b:jne(exitva)
+		b:jmp(cont)
+		b:label("mp")
+		b:pop("ecx") -- discard saved
+		b:jmp(cont)
+		return b:build() -- 35 bytes
+	end
+
+	local function deref_code(at, cont)
+		local b = asm.build(at)
+		b:test_jz("eax", "zero")
+		b:mov("edi", "eax", 0x138)
+		b:jmp(cont)
+		b:label("zero")
+		b:xor("edi", "edi")
+		b:jmp(cont)
+		return b:build() -- 26 bytes
+	end
+
+	-- sites: {site, cont, expect, name, kind}
+	local sites = {
+		{ va(0x2d99eb), va(0x2d99f1), "\x0F\x84\x6B\x01\x00\x00", "null1", "null" },
+		{ va(0x2d9a03), va(0x2d9a09), "\x0F\x84\x53\x01\x00\x00", "null2", "null" },
+		{ va(0x2d9a18), va(0x2d9a1e), "\x0F\x84\x3E\x01\x00\x00", "null3", "null" },
+		{ va(0x2d9a48), va(0x2d9a4e), "\x0F\x85\x0E\x01\x00\x00", "gate1", "gate" },
+		{ va(0x2d9a78), va(0x2d9a7e), "\x0F\x85\xDE\x00\x00\x00", "gate2", "gate" },
+		{ va(0x2d9a2e), va(0x2d9a34), "\x8B\xB8\x38\x01\x00\x00", "deref1", "deref" },
+		{ va(0x2d9a67), va(0x2d9a6d), "\x8B\xB8\x38\x01\x00\x00", "deref2", "deref" },
+	}
+	if not sites_ok(sites, 3, 4, "camgates") then
 		return false
 	end
 
-	local docall = cave + 27
-	local code = P.push("eax") -- push eax            cave+0
-		.. P.push("ecx") -- push ecx                    cave+1
-		.. P.push("edx") -- push edx                    cave+2
-		.. "\xE8" .. P.u32(getnb - (cave + 3 + 5)) -- call GetNbPlayer, ends cave+8
-		.. P.cmp("eax", 2) -- cmp eax,2                  ends cave+13
-		.. P.jb(cave + 13, docall) -- jb do_call (nb<2)    ends cave+19
-		.. "\x5A\x59\x58" -- pop edx/ecx/eax            ends cave+22
-		.. P.jmp(cave + 22, back) -- jmp stub ret 4       ends cave+27
-		.. "\x5A\x59\x58" -- do_call: pop edx/ecx/eax   ends cave+30
-		.. "\xE8" .. P.u32(unbreak - (cave + 30 + 5)) -- call 0x701f10, ends cave+35
-		.. P.jmp(cave + 35, back) -- jmp stub ret 4       ends cave+40
-
-	if not wmtk.mem.write_bytes(cave, code) then
-		warn("wmtk.allbreakfix: cave write failed")
+	local cave = P.code_cave(256)
+	if cave == 0 then
+		warn("wmtk.camgatesfix: no code cave found")
 		return false
 	end
-	wmtk.log.debug("wmtk.allbreakfix: patched site=0x%X cave=0x%X", site, cave)
+	for i, s in ipairs(sites) do
+		local at = cave + (i - 1) * 36 -- stride 36 (gate code 35B); page budget
+		local code
+		if s[5] == "null" then
+			code = null_code(at, s[2])
+		elseif s[5] == "gate" then
+			code = gate_code(at, s[2])
+		else
+			code = deref_code(at, s[2])
+		end
+		if not wmtk.mem.write_bytes(at, code) then
+			warn("wmtk.camgatesfix: cave write failed (%s)", s[4])
+			return false
+		end
+		s.at = at
+	end
+	for _, s in ipairs(sites) do
+		if not wmtk.mem.write_bytes(s[1], P.jmp(s[1], s.at) .. P.nop(1)) then
+			warn("wmtk.camgatesfix: site write failed (%s)", s[4])
+			return false
+		end
+	end
+	wmtk.log.debug("wmtk.camgatesfix: patched gates cave=0x%X", cave)
 
-	mark("allbreak")
+	mark("camgates")
 	return true
 end
 
 function wmtk.hooks.on_init()
 	-- Engine crash patches are defined by mods/patches.lua and applied here
 	-- once the engine globals exist. Each patch verifies the site bytes first
-	for _, name in ipairs({ "sound", "camera", "gameclip", "mission", "copyblock", "handle130", "fpv", "missiontemplates", "health", "allbreak" }) do
+	for _, name in ipairs({ "sound", "camera", "gameclip", "mission", "copyblock", "handle130", "fpv", "missiontemplates", "health", "allbreak", "p2panels", "camgates" }) do
 		local fn = M[name]
 		if type(fn) == "function" then
 			local ok, res = pcall(fn)

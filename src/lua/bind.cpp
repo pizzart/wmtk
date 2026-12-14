@@ -81,6 +81,23 @@ void register_all(sol::state &lua) {
   wmtk.set_function("debug_player", [](sol::this_state ts, int slot) {
     return debug_player_impl(ts, slot);
   });
+  // Snippet store under <exe dir>/.wmtk: write arbitrary text by name,
+  // read it back executing it when valid Lua (else returns the text)
+  wmtk.set_function("snippet_dir", []() { return snippet_dir_impl(); });
+  wmtk.set_function("write_snippet",
+                    [](const string &name, const string &text) {
+                      return write_snippet_impl(name, text);
+                    });
+  wmtk.set_function("read_snippet", [](sol::this_state ts, const string &name) {
+    return read_snippet_impl(ts, name);
+  });
+  // Short aliases for console use
+  wmtk.set_function("ws", [](const string &name, const string &text) {
+    return write_snippet_impl(name, text);
+  });
+  wmtk.set_function("rs", [](sol::this_state ts, const string &name) {
+    return read_snippet_impl(ts, name);
+  });
   wmtk.set_function("overlay_open", []() { return wmtk_overlay_visible(); });
   wmtk.set_function("test_log", [](const char *msg) {
     SPDLOG_INFO("TESTLOG: {}", msg ? msg : "(null)");

@@ -69,6 +69,10 @@ function wmtk.player_count() end
 ---@return number
 function wmtk.ptr(name) end
 
+---@param name string
+---@return any
+function wmtk.read_snippet(name) end
+
 --- destroy the HUD dialog lists ("RemoveAllDialogs")
 ---@return number
 function wmtk.remove_all_dialogs() end
@@ -79,6 +83,15 @@ function wmtk.remove_all_dialogs() end
 ---@param h any
 ---@return any
 function wmtk.resolve_handle(h) end
+
+---@param name string
+---@return any
+function wmtk.rs(name) end
+
+--- Snippet store under <exe dir>/.wmtk: write arbitrary text by name,
+--- read it back executing it when valid Lua (else returns the text)
+---@return any
+function wmtk.snippet_dir() end
 
 --- Teleport via native engine function
 --- slot: 0-based player index, nil = all. set_spawn: dest becomes the
@@ -94,6 +107,17 @@ function wmtk.teleport(x, y, z, slot, set_spawn) end
 ---@param msg string
 ---@return boolean
 function wmtk.test_log(msg) end
+
+---@param name string
+---@param text string
+---@return any
+function wmtk.write_snippet(name, text) end
+
+--- Short aliases for console use
+---@param name string
+---@param text string
+---@return any
+function wmtk.ws(name, text) end
 
 --- Current global object pointers (call to get the address).
 wmtk.g = {}
@@ -253,95 +277,6 @@ function wmtk.mem.write_u32(a, v) end
 ---@param v any
 ---@return number
 function wmtk.mem.write_u8(a, v) end
-
---- Code patching helpers: jmp/jz/nop/u32 encode bytes, hex formats, code_cave finds space.
-wmtk.patch = {}
---- add reg,imm (imm8 form when it fits, imm32 otherwise)
----@param reg string
----@param imm number
----@return string
-function wmtk.patch.add(reg, imm) end
-
---- cmp reg,imm32
----@param reg string
----@param imm number
----@return string
-function wmtk.patch.cmp(reg, imm) end
-
----@param n number
----@return number
-function wmtk.patch.code_cave(n) end
-
----@param s string
----@return string
-function wmtk.patch.hex(s) end
-
---- jb rel32 to target (mirror of jz)
----@param site any
----@param target any
----@return string
-function wmtk.patch.jb(site, target) end
-
----@param site any
----@param target any
----@return string
-function wmtk.patch.jmp(site, target) end
-
----@param site any
----@param target any
----@return string
-function wmtk.patch.jz(site, target) end
-
---- lea dst,[base+disp]
----@param dst string
----@param base string
----@param disp number
----@return string
-function wmtk.patch.lea(dst, base, disp) end
-
---- mov dst,[base+disp] (disp omitted = mov dst,src register-register)
----@param dst string
----@param src string
----@param disp number|nil
----@return string
-function wmtk.patch.mov(dst, src, disp) end
-
---- mov reg,imm32
----@param dst string
----@param imm any
----@return string
-function wmtk.patch.mov_imm(dst, imm) end
-
---- mov dword [base+disp],imm32
----@param base string
----@param disp number
----@param imm any
----@return string
-function wmtk.patch.mov_mem(base, disp, imm) end
-
----@param n number
----@return string
-function wmtk.patch.nop(n) end
-
---- push reg
----@param reg string
----@return string
-function wmtk.patch.push(reg) end
-
---- ret [imm16]
----@param imm16 number|nil
----@return string
-function wmtk.patch.ret(imm16) end
-
---- test dst,src (register-register)
----@param dst string
----@param src string
----@return string
-function wmtk.patch.test(dst, src) end
-
----@param n any
----@return string
-function wmtk.patch.u32(n) end
 
 wmtk.thread = {}
 --- Blocking sleep used by wmtk.wait on the main thread
@@ -2005,4 +1940,293 @@ function wmtk.world.get_current() end
 --- returns if a world is currently loaded
 ---@return any
 function wmtk.world.is_active() end
+
+--- x86 asm encoders: jmp/jz/call/lea/mov forms encode bytes, hex formats, code_cave finds space. asm.build (mods/asm.lua) adds a label-resolving builder.
+asm = {}
+--- add reg,imm (imm8 form when it fits, imm32 otherwise)
+---@param reg string
+---@param imm number
+---@return string
+function asm.add(reg, imm) end
+
+--- call rel32 to target
+---@param site any
+---@param target any
+---@return string
+function asm.call(site, target) end
+
+--- call reg (FF /2)
+---@param reg string
+---@return string
+function asm.call_reg(reg) end
+
+--- cmp reg,imm32
+---@param reg string
+---@param imm number
+---@return string
+function asm.cmp(reg, imm) end
+
+--- cmp dword [base+disp],imm8
+---@param base string
+---@param disp number
+---@param imm number
+---@return string
+function asm.cmp_mem(base, disp, imm) end
+
+--- cmp byte [base+disp],imm8
+---@param base string
+---@param disp number
+---@param imm number
+---@return string
+function asm.cmp_mem8(base, disp, imm) end
+
+--- cmp dst,src (register-register)
+---@param dst string
+---@param src string
+---@return string
+function asm.cmp_rr(dst, src) end
+
+--- cmp reg,imm (imm8 form when it fits, imm32 otherwise)
+---@param reg string
+---@param imm number
+---@return string
+function asm.cmpi(reg, imm) end
+
+---@param n number
+---@return number
+function asm.code_cave(n) end
+
+--- dec reg
+---@param reg string
+---@return string
+function asm.dec(reg) end
+
+---@param s string
+---@return string
+function asm.hex(s) end
+
+--- inc reg
+---@param reg string
+---@return string
+function asm.inc(reg) end
+
+--- ja rel32 to target
+---@param site any
+---@param target any
+---@return string
+function asm.ja(site, target) end
+
+--- jae rel32 to target
+---@param site any
+---@param target any
+---@return string
+function asm.jae(site, target) end
+
+--- jb rel32 to target (mirror of jz)
+---@param site any
+---@param target any
+---@return string
+function asm.jb(site, target) end
+
+--- jbe rel32 to target
+---@param site any
+---@param target any
+---@return string
+function asm.jbe(site, target) end
+
+--- jg rel32 to target
+---@param site any
+---@param target any
+---@return string
+function asm.jg(site, target) end
+
+--- jge rel32 to target
+---@param site any
+---@param target any
+---@return string
+function asm.jge(site, target) end
+
+--- jl rel32 to target
+---@param site any
+---@param target any
+---@return string
+function asm.jl(site, target) end
+
+--- jle rel32 to target
+---@param site any
+---@param target any
+---@return string
+function asm.jle(site, target) end
+
+---@param site any
+---@param target any
+---@return string
+function asm.jmp(site, target) end
+
+--- jne rel32 to target (alias of jnz)
+---@param site any
+---@param target any
+---@return string
+function asm.jne(site, target) end
+
+--- jnz rel32 to target
+---@param site any
+---@param target any
+---@return string
+function asm.jnz(site, target) end
+
+---@param site any
+---@param target any
+---@return string
+function asm.jz(site, target) end
+
+--- lea dst,[base+disp]
+---@param dst string
+---@param base string
+---@param disp number
+---@return string
+function asm.lea(dst, base, disp) end
+
+--- lea dst,[base+index*scale] (scale = 1/2/4/8, disp 0)
+---@param dst string
+---@param base string
+---@param index string
+---@param scale number
+---@return string
+function asm.lea_scaled(dst, base, index, scale) end
+
+--- mov dst,[base+disp] (disp omitted = mov dst,src register-register)
+---@param dst string
+---@param src string
+---@param disp number|nil
+---@return string
+function asm.mov(dst, src, disp) end
+
+--- mov reg,[abs32]
+---@param dst string
+---@param addr any
+---@return string
+function asm.mov_abs(dst, addr) end
+
+--- mov [abs32],al
+---@param addr any
+---@return string
+function asm.mov_abs_al(addr) end
+
+--- mov reg,imm32
+---@param dst string
+---@param imm any
+---@return string
+function asm.mov_imm(dst, imm) end
+
+--- mov dword [base+disp],imm32
+---@param base string
+---@param disp number
+---@param imm any
+---@return string
+function asm.mov_mem(base, disp, imm) end
+
+--- mov [base+disp],src
+---@param base string
+---@param disp number
+---@param src string
+---@return string
+function asm.mov_store(base, disp, src) end
+
+--- mov [abs32],src
+---@param addr any
+---@param src string
+---@return string
+function asm.mov_store_abs(addr, src) end
+
+--- mov byte [abs32],imm8
+---@param addr any
+---@param imm number
+---@return string
+function asm.mov_store_abs_imm8(addr, imm) end
+
+--- mov byte [base+disp],imm8
+---@param base string
+---@param disp number
+---@param imm number
+---@return string
+function asm.mov_store_imm8(base, disp, imm) end
+
+--- movzx reg,byte [base+disp]
+---@param dst string
+---@param base string
+---@param disp number
+---@return string
+function asm.movzx(dst, base, disp) end
+
+--- movzx reg,byte [abs32]
+---@param dst string
+---@param addr any
+---@return string
+function asm.movzx_abs(dst, addr) end
+
+---@param n number
+---@return string
+function asm.nop(n) end
+
+--- pop reg
+---@param reg string
+---@return string
+function asm.pop(reg) end
+
+--- push reg
+---@param reg string
+---@return string
+function asm.push(reg) end
+
+--- push imm (imm8 form when it fits, imm32 otherwise)
+---@param imm number
+---@return string
+function asm.push_imm(imm) end
+
+--- push dword [base+disp]
+---@param base string
+---@param disp number
+---@return string
+function asm.push_mem(base, disp) end
+
+--- ret [imm16]
+---@param imm16 number|nil
+---@return string
+function asm.ret(imm16) end
+
+--- sub reg,imm (imm8 form when it fits, imm32 otherwise)
+---@param reg string
+---@param imm number
+---@return string
+function asm.sub(reg, imm) end
+
+--- sub dst,src (register-register)
+---@param dst string
+---@param src string
+---@return string
+function asm.sub_rr(dst, src) end
+
+--- test dst,src (register-register)
+---@param dst string
+---@param src string
+---@return string
+function asm.test(dst, src) end
+
+--- test byte [base+disp],imm8
+---@param base string
+---@param disp number
+---@param imm number
+---@return string
+function asm.test_mem(base, disp, imm) end
+
+---@param n any
+---@return string
+function asm.u32(n) end
+
+--- xor dst,src (register-register)
+---@param dst string
+---@param src string
+---@return string
+function asm.xor(dst, src) end
 
