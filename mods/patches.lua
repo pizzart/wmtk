@@ -423,6 +423,14 @@ end
 -- holder chain (player 0 snapshot) -> idxbind at 0x6e3c2b
 -- (e) exit cleanup: sub_6e3a50 fetches GetMainPlayer(0) to restore pawn
 -- state/HUD and calls sub_6d9090(0) -> bindclean + pushwant caves
+-- (h) panel-exit HUD restore: Mission_MiniGame::UnSetUpHUD (0x6e3ad0)
+-- fetches GetMainPlayer(0) x3 to restore HUD dialog states on the
+-- activator's InGamePlayer; partner SetUpHUD (0x6e3610, "frog" bind
+-- above) already hides the activator's dialogs at panel start, so an
+-- unpatched UnSetUpHUD restores P1 and leaves P2 dialogs in state 7
+-- (never drawn) until level restart. Binds push the saved activator
+-- (slot42 store also writes lsave) so call order vs the vfunc31
+-- gwant clear does not matter
 -- (f) exit camera restore: sub_6d9760 resolves cameras[0] via the
 -- shared entity+0x118 cell x4 -> camrestore caves (like camfix)
 -- (g) entry camera mirror fallback: with CAMERA_POS lookup null the
@@ -500,12 +508,15 @@ function M.p2panels()
 		{ va(0x2d96a2), va(0x2d96ab), "\x8B\x40\x04\x50\xE8\xC5\xD3\xEA\xFF", 9, "drv9680" },
 		{ va(0x1e0e20), va(0x1e0e26), "\x8B\x44\x24\x04\xD9\xE8", 6, "exitfix" },
 		{ va(0x2d6b50), va(0x2d6b56), "\x83\xEC\x08\x53\x33\xDB", 6, "basev31fix" },
+		{ va(0x2e3ada), va(0x2e3aef), "\x8B\x0D\x4C\xE7\x92\x00\x85\xC9\x0F\x84\xD1\x00\x00\x00\x6A\x00\xE8\x51\xFC\xFC\xFF", 21, "unsetchk" },
+		{ va(0x2e3af7), va(0x2e3b05), "\x8B\x0D\x4C\xE7\x92\x00\x56\x6A\x00", 9, "unsetigp" },
+		{ va(0x2e3b32), va(0x2e3b3f), bind_expect, 8, "unsetpred" },
 	}
 	if not sites_ok(sites2, 3, 5, "p2panels") then
 		return false
 	end
 
-	local cave = P.code_cave(1536) -- markers end cave+1487, saved triple/flag at gwant+64..76 = cave+1504..1516 inside alloc -- gwant+47 diagnostic markers must stay inside this alloc (cave2 bump-allocates right after it): gwant=cave+1440, markers end cave+1487
+	local cave = P.code_cave(1504) -- markers end cave+1487, saved triple/flag at gwant+48..60, lsave byte at gwant+62 inside alloc -- gwant+47 diagnostic markers must stay inside this alloc (cave2 bump-allocates right after it): gwant=cave+1440, markers end cave+1487
 	if cave == 0 then
 		warn("wmtk.p2panelsfix: no code cave found")
 		return false
@@ -524,11 +535,12 @@ function M.p2panels()
 	local markbase = idxbase + 80
 	local camcave = markbase + 128
 	local gwant = camcave + 192 -- camfix cave + MP flip logic = 184B, must fit before gwant
+	local lsave = gwant + 62 -- last slot42 activator byte; survives the vfunc31-ret gwant clear (UnSetUpHUD binds read this)
 	wmtk.patches.gwant_addr = gwant -- diagnostic: probe reads gwant + markers
 
 	-- clamp g_want to 0..3 and push it (label "ok" is per-builder)
-	local function emit_push_gwant(b, xorbx)
-		b:movzx_abs("eax", gwant)
+	local function emit_push_gwant(b, xorbx, addr)
+		b:movzx_abs("eax", addr or gwant)
 		b:cmpi_jcc("eax", 3, "jbe", "ok")
 		b:xor("eax", "eax")
 		b:label("ok")
@@ -583,6 +595,7 @@ function M.p2panels()
 	sb:mov("eax", "eax", 0x128)
 	sb:cmpi_jcc("eax", 3, "ja", "done")
 	sb:mov_abs_al(gwant)
+	sb:mov_abs_al(lsave) -- saved activator byte for UnSetUpHUD binds (survives gwant clear)
 	sb:label("done")
 	sb:pop("ecx") -- vol restored
 	sb:jmp(sites[1][2])
@@ -606,6 +619,30 @@ function M.p2panels()
 		b:call(gmp)
 		b:jmp(back)
 		return b:build() -- 35 bytes
+	end
+
+	-- bindsave cave (35 bytes): GetMainPlayer(saved activator<=3 ? it : 0);
+	-- UnSetUpHUD sites use this: gwant may already be cleared by the
+	-- vfunc31-ret clearend when UnSetUpHUD runs (slot33/105 order)
+	local function bindsave_code(at, back)
+		local b = asm.build(at)
+		b:mov_abs("ecx", gd)
+		emit_push_gwant(b, nil, lsave)
+		b:call(gmp)
+		b:jmp(back)
+		return b:build() -- 35 bytes
+	end
+
+	-- bindpush cave (36 bytes): bindsave + replicate site's push esi
+	-- (UnSetUpHUD igp fetch saves esi across the call)
+	local function bindpush_code(at, back)
+		local b = asm.build(at)
+		b:mov_abs("ecx", gd)
+		b:push("esi")
+		emit_push_gwant(b, nil, lsave)
+		b:call(gmp)
+		b:jmp(back)
+		return b:build() -- 36 bytes
 	end
 
 	-- bindx cave (37 bytes): bind + xor ebx,ebx (site's skipped xor)
@@ -783,18 +820,13 @@ function M.p2panels()
 		b:cmpi_jcc("eax", 3, "ja", "gwstub") -- gwant==0 also fills (mirror may be 0,0,0)
 		b:mov("ecx", "esp", 0) -- &struct
 		b:cmp_mem_jcc("ecx", -0xC, 0, "jne", "posstub") -- POS handle local (struct-0xc)
-		b:push("eax") -- gwant idx
-		b:mov_abs("ecx", gd)
-		b:call_test_jz(gmp, "done")
-		b:lea("eax", "eax", 0x70)
-		b:push("eax")
-		b:mov_abs("ecx", hm)
-		b:call_test_jz(getptr, "done")
-		b:mov_test_jz("eax", "eax", 0x4A8, "done")
-		b:mov_test_jz("eax", "eax", 0x78, "done")
+		-- Fill from activator camobj's current pos trio (+0x554, smoothed
+		-- camera pos): fixed framing starts exactly where the camera
+		-- already is (no jump on enter), driver then ramps to template
+		-- framing. esi=camobj here (set before sub_60a520 call site).
 		b:mov("ecx", "esp", 0) -- &struct
 		for i = 0, 2 do
-			b:mov("edx", "eax", 0x30 + i * 4)
+			b:mov("edx", "esi", 0x554 + i * 4)
 			b:mov_store("ecx", 0xC + i * 4, "edx")
 		end
 		marker(b, 39, 0xF2)
@@ -804,14 +836,14 @@ function M.p2panels()
 		-- once (flag gwant+76), restored by exitfix on exit. esi=camobj,
 		-- ecx=&struct here. Runs only on the MP fill path (SP struct
 		-- handles are valid, fill skipped).
-		b:movzx_abs("eax", gwant + 76)
+		b:movzx_abs("eax", gwant + 60)
 		b:test_jnz("eax", "refresh")
 		for i = 0, 2 do
 			b:mov("eax", "esi", 0x16c + i * 4)
-			b:mov_store_abs(gwant + 64 + i * 4, "eax")
+			b:mov_store_abs(gwant + 48 + i * 4, "eax")
 		end
 		b:label("refresh")
-		b:mov_store_abs_imm8(gwant + 76, 1)
+		b:mov_store_abs_imm8(gwant + 60, 1)
 		for i = 0, 2 do
 			b:mov("edx", "ecx", 0xc + i * 4) -- struct pos field
 			b:mov_abs("eax", mirror + i * 4)
@@ -850,6 +882,56 @@ function M.p2panels()
 		return b:build() -- 86 bytes
 	end
 
+	-- drv9680 cave at FUN_6d9680 camera resolve (site 0x6d96a2):
+	-- camrestore-style slot redirect by g_want, plus copy the
+	-- template framing struct (tmpl+0x7c, esi=tmpl in driver) pos
+	-- into the camobj fix struct and refresh the blend offset so
+	-- the enter framing is already the proper panel position
+	-- (no jump from follow pos). Original code continues after.
+	local function drv9680_code(at, back)
+		local b = asm.build(at)
+		emit_cam_slot(b, "fb", "fb")
+		b:cmp_mem_jcc("eax", 0, 0, "jz", "fb") -- slot handle
+		b:lea("esp", "esp", 12)
+		emit_call_getptr(b, "eax") -- eax=cameras[g_want] user
+		b:test_jz("eax", "back")
+		b:push("eax") -- save user (orig code at back expects eax=user)
+		b:mov("edx", "eax", 0)
+		b:cmpi_jcc("edx", 0x10000, "jb", "popback") -- bogus vtable guard
+		b:mov("ecx", "eax") -- user this for slot34
+		b:mov("eax", "edx", 0x88) -- slot34 fn
+		b:cmpi_jcc("eax", 0x10000, "jb", "popback") -- bogus fn guard
+		b:push_imm(-1)
+		b:call_reg("eax") -- eax=&camobj field
+		b:mov_abs("ecx", hm)
+		b:push("eax")
+		b:call(getptr) -- eax=camobj
+		b:test_jz("eax", "popback")
+		b:mov("ecx", "eax") -- camobj->ecx (esi=tmpl preserved)
+		for i = 0, 2 do
+			b:mov("edx", "esi", 0x7c + i * 4) -- template framing pos
+			b:mov_store("ecx", 0xec + i * 4, "edx") -- fix struct pos
+			b:mov_abs("eax", mirror + i * 4)
+			b:sub_rr("edx", "eax")
+			b:mov_store("ecx", 0x16c + i * 4, "edx") -- blend offset: start at sd
+		end
+		for i = 0, 2 do
+			b:mov("edx", "esi", 0x88 + i * 4) -- template framing trioB
+			b:mov_store("ecx", 0x190 + i * 4, "edx") -- blend trioB: start at sd (was 0 -> origin sweep)
+		end
+		b:jmp("popback")
+		b:label("fb")
+		b:mov("eax", "esp", 0) -- orig cell ptr
+		b:lea("esp", "esp", 12)
+		emit_call_getptr(b, "eax") -- orig resolve (fallback cell)
+		b:jmp("back")
+		b:label("popback")
+		b:pop("eax") -- user restored for orig vcall at back
+		b:label("back")
+		b:jmp(back)
+		return b:build()
+	end
+
 	-- exitfix cave at FUN_5e0e20 entry (0x5e0e20, ecx=camobj, arg=saved):
 	-- frida-proven exit-restore failure in MP: SetCameraTransition(1.0)
 	-- -> CAM_GetLodMoveNode returns all-zero (fix struct[0] target handle
@@ -863,13 +945,13 @@ function M.p2panels()
 		b:call(gnp)
 		b:cmpi_jcc("eax", 2, "jb", "sp")
 		b:pop("ecx")
-		b:movzx_abs("eax", gwant + 76) -- saved follow-offset triple?
+		b:movzx_abs("eax", gwant + 60) -- saved follow-offset triple?
 		b:test_jz("eax", "norestore")
 		for i = 0, 2 do
-			b:mov_abs("eax", gwant + 64 + i * 4)
+			b:mov_abs("eax", gwant + 48 + i * 4)
 			b:mov_store("ecx", 0x16c + i * 4, "eax")
 		end
-		b:mov_store_abs_imm8(gwant + 76, 0)
+		b:mov_store_abs_imm8(gwant + 60, 0)
 		b:label("norestore")
 		b:mov_mem("ecx", 0xd4, 0xd) -- follow-mode word back
 		b:mov_mem("ecx", 0xd8, 0)
@@ -920,22 +1002,18 @@ function M.p2panels()
 		b:mov_abs("ecx", gd)
 		b:call(gmp) -- eax=mid obj
 		b:test_jz("eax", "back")
-		marker(b, 56, 0x60) -- stage: mid ok
 		b:lea("eax", "eax", 0x70)
 		b:mov_abs("ecx", hm)
 		b:push("eax")
 		b:call(getptr) -- eax=agent
 		b:test_jz("eax", "back")
-		marker(b, 57, 0x61) -- stage: agent ok
 		b:mov("eax", "eax", 0x4a4) -- pawn ptr
 		b:test_jz("eax", "back")
-		marker(b, 58, 0x62) -- stage: pawn ok
 		b:lea("eax", "eax", 0x58) -- &pawn+0x58 handle storage
 		b:mov_abs("ecx", hm)
 		b:push("eax")
 		b:call(getptr) -- eax=entity (shared)
 		b:test_jz("eax", "back")
-		marker(b, 59, 0x63) -- stage: entity ok
 		b:lea("eax", "eax", 0x114) -- &entity+0x114
 		emit_cam_slot(b, "fbpop", "fbpop")
 		b:cmp_mem_jcc("eax", 0, 0, "jz", "fbpop") -- slot handle
@@ -1054,7 +1132,7 @@ function M.p2panels()
 		return false
 	end
 
-	local cave2 = P.code_cave(1792)
+	local cave2 = P.code_cave(1920)
 	if cave2 == 0 then
 		warn("wmtk.p2panelsfix: no second code cave found")
 		return false
@@ -1063,11 +1141,19 @@ function M.p2panels()
 	local push_at = cave2 + 64
 	local clearend_at = cave2 + 128
 	local campos_at = cave2 + 192
-	local rst_at = { cave2 + 512, cave2 + 640, cave2 + 768, cave2 + 896 } -- 86B each, stride 128
+	local rst_at = { cave2 + 512, cave2 + 608, cave2 + 704, cave2 + 800 } -- 86B each, stride 96 (compacted: frees +896..1024 for UnSetUpHUD binds)
 	local idxexit_at = cave2 + 1024
 	local drv9680_at = cave2 + 1040
-	local exitfix_at = cave2 + 1152
-	local slot38_at = cave2 + 1312
+	local exitfix_at = cave2 + 1328
+	local slot38_at = cave2 + 1488
+	-- UnSetUpHUD binds in the compacted camrst tail gap (+896..1024):
+	-- page budget is exact (other patches use 352B of the same page), so the
+	-- main cave cannot grow; 35+36+35B ends at +1004, clear of idxexit +1024.
+	-- (Not the campos..camrst gap: real campos length runs past the harness
+	-- estimate there, tail overlap risk)
+	local unsetchk_at = cave2 + 896
+	local unsetigp_at = cave2 + 932
+	local unsetpred_at = cave2 + 969
 	if not wmtk.mem.write_bytes(clean_at, bindclean_code(clean_at, sites2[2][2])) then
 		warn("wmtk.p2panelsfix: cave write failed (cleanbind)")
 		return false
@@ -1101,7 +1187,7 @@ function M.p2panels()
 		warn("wmtk.p2panelsfix: cave write failed (exitidx)")
 		return false
 	end
-	if not wmtk.mem.write_bytes(drv9680_at, camrestore_code(drv9680_at, sites2[10][2])) then
+	if not wmtk.mem.write_bytes(drv9680_at, drv9680_code(drv9680_at, sites2[10][2])) then
 		warn("wmtk.p2panelsfix: cave write failed (drv9680)")
 		return false
 	end
@@ -1111,6 +1197,18 @@ function M.p2panels()
 	end
 	if not wmtk.mem.write_bytes(slot38_at, basev31_code(slot38_at, sites2[12][2])) then
 		warn("wmtk.p2panelsfix: cave write failed (basev31fix)")
+		return false
+	end
+	if not wmtk.mem.write_bytes(unsetchk_at, bindsave_code(unsetchk_at, sites2[13][2])) then
+		warn("wmtk.p2panelsfix: cave write failed (unsetchk)")
+		return false
+	end
+	if not wmtk.mem.write_bytes(unsetigp_at, bindpush_code(unsetigp_at, sites2[14][2])) then
+		warn("wmtk.p2panelsfix: cave write failed (unsetigp)")
+		return false
+	end
+	if not wmtk.mem.write_bytes(unsetpred_at, bindsave_code(unsetpred_at, sites2[15][2])) then
+		warn("wmtk.p2panelsfix: cave write failed (unsetpred)")
 		return false
 	end
 	sites2[1].at = idxexit_at
@@ -1124,6 +1222,9 @@ function M.p2panels()
 	sites2[10].at = drv9680_at
 	sites2[11].at = exitfix_at
 	sites2[12].at = slot38_at
+	sites2[13].at = unsetchk_at
+	sites2[14].at = unsetigp_at
+	sites2[15].at = unsetpred_at
 
 	for _, list in ipairs({ sites, sites2 }) do
 		for _, s in ipairs(list) do

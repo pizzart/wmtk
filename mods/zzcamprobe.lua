@@ -36,7 +36,7 @@ local function camfields(tb, c)
 	-- mode/fix, struct copy handles+pos, follow word +0x24 resolved,
 	-- current pos +0x580, transition struct+frac/timer
 	return string.format(
-		"@%X m%d f%d s[%X %X %X %X %X] w24=%X(+%X) ofs[%X %X %X] cur[%X %X %X] mir[%X %X %X] pos[%X %X %X] t[%X %X %X] d[%X %X %X %X]",
+		"@%X m%d f%d s[%X %X %X %X %X] w24=%X(+%X) ofs[%X %X %X] cur[%X %X %X] out[%X %X %X] mir[%X %X %X] pos[%X %X %X] t[%X %X %X] d[%X %X %X %X] b138=%d",
 		c,
 		u32(c + 216),
 		u8(c + 220),
@@ -53,6 +53,9 @@ local function camfields(tb, c)
 		u32(c + 1364),
 		u32(c + 1368),
 		u32(c + 1372),
+		u32(c + 328),
+		u32(c + 332),
+		u32(c + 336),
 		u32(c + 1568),
 		u32(c + 1572),
 		u32(c + 1576),
@@ -65,7 +68,8 @@ local function camfields(tb, c)
 		u32(c + 1248),
 		u32(c + 1252),
 		u32(c + 1256),
-		u32(c + 1260)
+		u32(c + 1260),
+		u8(c + 312)
 	)
 end
 
