@@ -318,6 +318,28 @@ string hex_bytes(const string &s) {
   return out;
 }
 
+// Allocate one executable page within rel32 reach of the exe image
+static uintptr_t alloc_code_page(size_t size) {
+  // The patch sites JMP here with a rel32, so the page must be within
+  // +-2GB of the exe.  Ask for low, definitely-free hints first so we
+  // never end up above 0x80000000
+  const uintptr_t image = addr_of(we::g_exe_module);
+  const uintptr_t hints[] = {0x10000000, 0x20000000, 0x30000000, 0x0};
+  for (uintptr_t hint : hints) {
+    uintptr_t page =
+        addr_of(VirtualAlloc(ptr_at<void>(hint), size, MEM_COMMIT | MEM_RESERVE,
+                             PAGE_EXECUTE_READWRITE));
+    if (page == 0)
+      continue;
+    const int64_t delta =
+        static_cast<int64_t>(page) - static_cast<int64_t>(image);
+    if (delta > -0x7FFF0000LL && delta < 0x7FFF0000LL)
+      return page;
+    VirtualFree(ptr_at<void>(page), 0, MEM_RELEASE);
+  }
+  return 0;
+}
+
 uintptr_t find_code_cave(size_t need) {
   if (!we::resolve_exe_module() || we::g_exe_module == nullptr)
     return 0;
@@ -343,41 +365,25 @@ uintptr_t find_code_cave(size_t need) {
 
   // No 0xCC padding to reuse: the Steam .text has no long int3 runs (the
   // old SecuROM build did, which is where the 0x4034xx caves came from)
-  // Fall back to a private executable page so the patches still apply
+  // Fall back to private executable pages bump-allocated so the patches
+  // still apply; when the current page fills, later allocs move to a
+  // fresh page and existing caves stay put
   static uintptr_t page = 0;
   static size_t used = 0;
   static size_t size = 0;
-  if (page == 0) {
+  need = (need + 0xF) & ~static_cast<size_t>(0xF); // 16-byte align helpers
+  if (page == 0 || used + need > size) {
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
     size = si.dwPageSize ? si.dwPageSize : 0x1000;
     if (size < need)
       size = (need + 0xFFF) & ~static_cast<size_t>(0xFFF);
-    // The patch sites JMP here with a rel32, so the page must be within
-    // +-2GB of the exe.  Ask for low, definitely-free hints first so we
-    // never end up above 0x80000000
-    const uintptr_t image = addr_of(we::g_exe_module);
-    const uintptr_t hints[] = {0x10000000, 0x20000000, 0x30000000, 0x0};
-    for (uintptr_t hint : hints) {
-      page = addr_of(VirtualAlloc(ptr_at<void>(hint), size,
-                                  MEM_COMMIT | MEM_RESERVE,
-                                  PAGE_EXECUTE_READWRITE));
-      if (page == 0)
-        continue;
-      const int64_t delta =
-          static_cast<int64_t>(page) - static_cast<int64_t>(image);
-      if (delta > -0x7FFF0000LL && delta < 0x7FFF0000LL)
-        break;
-      VirtualFree(ptr_at<void>(page), 0, MEM_RELEASE);
-      page = 0;
-    }
+    page = alloc_code_page(size);
     if (page == 0)
       return 0;
+    used = 0;
     SPDLOG_DEBUG("wmtk: allocated 0x{:X} bytes at 0x{:08X}", size, page);
   }
-  need = (need + 0xF) & ~static_cast<size_t>(0xF); // 16-byte align helpers
-  if (used + need > size)
-    return 0;
   const uintptr_t p = page + used;
   used += need;
   return p;

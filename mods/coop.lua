@@ -122,6 +122,16 @@ function coop.teleport(x, y, z, slot, set_spawn)
 	return done
 end
 
+function coop.teleport_from_to(p_to_tp, p_to_get)
+	local x, y, z = wmtk.get_position(p_to_get)
+	if x == nil or y == nil or z == nil then
+		return
+	end
+
+	local done = wmtk.teleport(x, y, z, p_to_tp, false)
+	return done
+end
+
 -- Debug/inspection helpers (tp_status, players, debug_player, scans, dumps
 -- hexdump, poke_*) live in mods/dbg.lua as dbg.*
 

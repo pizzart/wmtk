@@ -1041,6 +1041,10 @@ inline constexpr LuaSignature kLuaSignatures[] = {
         "coop.teleport(x: any, y: any, z: any, slot: any, set_spawn: any)",
     },
     {
+        "coop.teleport_from_to",
+        "coop.teleport_from_to(p_to_tp: any, p_to_get: any)",
+    },
+    {
         "coop.status",
         "coop.status()",
     },
@@ -1156,10 +1160,6 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     {
         "dbg.snippet_dir",
         "dbg.snippet_dir()",
-    },
-    {
-        "wmtk.hooks.on_frame",
-        "wmtk.hooks.on_frame()",
     },
 };
 
