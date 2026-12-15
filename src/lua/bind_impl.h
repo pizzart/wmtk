@@ -21,10 +21,13 @@ int teleport_impl(double x, double y, double z, sol::optional<int> slot,
 sol::optional<std::tuple<double, double, double>>
 get_position_impl(sol::optional<int> slot);
 sol::table debug_player_impl(sol::this_state ts, int slot0);
-std::string snippet_dir_impl();
-sol::optional<std::string> write_snippet_impl(const std::string &name,
-                                              const std::string &text);
-sol::object read_snippet_impl(sol::this_state ts, const std::string &name);
+std::string snip_dir_impl();
+sol::optional<std::string> write_snip_impl(const std::string &name,
+                                           const std::string &text);
+sol::object load_snip_impl(sol::this_state ts, const std::string &name);
+sol::optional<std::string> last_command_impl();
+sol::optional<std::string> write_last_impl(sol::optional<std::string> name);
+void note_last_command(const std::string &line);
 sol::table scan_pattern_impl(sol::state_view lua, double x, double y, double z,
                              double tol, const char *kind);
 sol::object defer_impl(sol::this_state ts, const sol::object &fn);

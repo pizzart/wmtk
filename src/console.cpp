@@ -38,6 +38,7 @@
 
 #include "addr.h"
 #include "lua/bind.h"
+#include "lua/bind_impl.h"
 #include "console.h"
 #include "hooks/hooks.h"
 #include "lua/lua_signatures.h"
@@ -165,6 +166,10 @@ void wmtk_imgui_init() {
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
   ImGuiIO &io = ImGui::GetIO();
+  // ini lives in .wmtk/conf with the other wmtk state (logs/snips/traces)
+  CreateDirectoryA(".wmtk", nullptr);
+  CreateDirectoryA(".wmtk\\conf", nullptr);
+  io.IniFilename = ".wmtk\\conf\\imgui.ini";
   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
   io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
   io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
@@ -1320,6 +1325,9 @@ struct Console {
         SPDLOG_INFO("{}", ts.is<string>() ? ts.as<string>() : "?");
       }
     }
+    // Remember after running (memory only, no file write), so a helper
+    // call in this line still sees the previous command as the last one
+    wmtk_bind::note_last_command(s);
   }
 
   void ExecCommand(const char *command_line) {

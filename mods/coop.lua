@@ -85,7 +85,7 @@ function coop.start()
 		local x, y, z = wmtk.get_position(0)
 		if x ~= nil then
 			for i, _ in ipairs(S.char_ids) do
-				coop.teleport(x, y, z, i - 1, true)
+				coop.teleport(x + 1, y, z, i - 1, true)
 			end
 		end
 		local gd = wmtk.g.game_data()

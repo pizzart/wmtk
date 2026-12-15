@@ -14,6 +14,7 @@
 #include <cstring>
 #include <thread>
 #include <tuple>
+#include <utility>
 
 #include "addr.h"
 #include "bind.h"
@@ -81,23 +82,38 @@ void register_all(sol::state &lua) {
   wmtk.set_function("debug_player", [](sol::this_state ts, int slot) {
     return debug_player_impl(ts, slot);
   });
-  // Snippet store under <exe dir>/.wmtk: write arbitrary text by name,
-  // read it back executing it when valid Lua (else returns the text)
-  wmtk.set_function("snippet_dir", []() { return snippet_dir_impl(); });
-  wmtk.set_function("write_snippet",
-                    [](const string &name, const string &text) {
-                      return write_snippet_impl(name, text);
-                    });
-  wmtk.set_function("read_snippet", [](sol::this_state ts, const string &name) {
-    return read_snippet_impl(ts, name);
+  // Snippet store under <exe dir>/.wmtk/snips: write arbitrary text by name,
+  // load it back executing it when valid Lua (else returns the text)
+  wmtk.set_function("snip_dir", []() { return snip_dir_impl(); });
+  wmtk.set_function("write_snip", [](const string &name, const string &text) {
+    return write_snip_impl(name, text);
+  });
+  wmtk.set_function("load_snip", [](sol::this_state ts, const string &name) {
+    return load_snip_impl(ts, name);
   });
   // Short aliases for console use
   wmtk.set_function("ws", [](const string &name, const string &text) {
-    return write_snippet_impl(name, text);
+    return write_snip_impl(name, text);
   });
-  wmtk.set_function("rs", [](sol::this_state ts, const string &name) {
-    return read_snippet_impl(ts, name);
+  wmtk.set_function("ls", [](sol::this_state ts, const string &name) {
+    return load_snip_impl(ts, name);
   });
+  // Most recent Lua console line (nil before the first one), remembered
+  // in memory only. write_last is the sole writer of snip "last":
+  // stores that line under an optional name (default "last"), returns
+  // path or nil. load_last executes snip "last"
+  wmtk.set_function("last_command", []() { return last_command_impl(); });
+  wmtk.set_function("write_last", [](sol::optional<string> name) {
+    return write_last_impl(std::move(name));
+  });
+  wmtk.set_function("wl", [](sol::optional<string> name) {
+    return write_last_impl(std::move(name));
+  });
+  wmtk.set_function("load_last", [](sol::this_state ts) {
+    return load_snip_impl(ts, "last");
+  });
+  wmtk.set_function(
+      "ll", [](sol::this_state ts) { return load_snip_impl(ts, "last"); });
   wmtk.set_function("overlay_open", []() { return wmtk_overlay_visible(); });
   wmtk.set_function("test_log", [](const char *msg) {
     SPDLOG_INFO("TESTLOG: {}", msg ? msg : "(null)");

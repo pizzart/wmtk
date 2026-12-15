@@ -17,6 +17,8 @@
 #include <cstring>
 #include <cwctype>
 #include <functional>
+#include <map>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -48,6 +50,7 @@
 #include "console.h"
 #include "mem.h"
 #include "hooks/hooks.h"
+#include "trace.h"
 
 using std::string;
 
@@ -236,7 +239,52 @@ string lua_stack_args_to_string(lua_State *L, int first) {
   return message;
 }
 
+// --- Lua caller tag for log lines: [modname:line] instead of the empty [:]
+// First Lua frame's source: "@<path>" (mod/snip file) -> basename stem,
+// "=name" chunk -> name, anonymous chunk (console line) -> "console",
+// no Lua frame (called from C) -> "lua" with line 0. Line = that frame's
+// currentline (the log call site). Tags are interned and never freed:
+// spdlog ringbuffer entries keep the source pointer until evicted
+const char *intern_log_tag(const string &tag) {
+  static std::map<string, string> pool;
+  static std::mutex pool_mutex;
+  std::lock_guard<std::mutex> lock(pool_mutex);
+  return pool.try_emplace(tag, tag).first->second.c_str();
+}
+
+string lua_caller_tag(lua_State *L, int &line) {
+  line = 0;
+  lua_Debug ar;
+  for (int level = 1; lua_getstack(L, level, &ar) != 0; ++level) {
+    if (lua_getinfo(L, "Sl", &ar) == 0)
+      continue;
+    if (ar.what != nullptr && strcmp(ar.what, "C") == 0)
+      continue;
+    const char *src = ar.source;
+    if (src == nullptr || src[0] == '\0')
+      continue;
+    const int call_line = ar.currentline > 0 ? ar.currentline : 0;
+    if (src[0] != '@' && src[0] != '=') {
+      line = call_line;
+      return "console"; // anonymous chunk: source is the code text itself
+    }
+    string name(src + 1);
+    const std::string::size_type slash = name.find_last_of("\\/");
+    if (slash != std::string::npos)
+      name = name.substr(slash + 1);
+    if (name.size() > 4 && name.compare(name.size() - 4, 4, ".lua") == 0)
+      name.resize(name.size() - 4);
+    if (!name.empty()) {
+      line = call_line;
+      return name;
+    }
+  }
+  return "lua";
+}
+
 int lua_log_impl(lua_State *L, spdlog::level::level_enum level, int first) {
+  int tag_line = 0;
+  const string tag = lua_caller_tag(L, tag_line);
   string message;
   bool formatted = false;
   // string.format semantics: first arg is the format string, rest substitute
@@ -267,7 +315,8 @@ int lua_log_impl(lua_State *L, spdlog::level::level_enum level, int first) {
   }
   if (!formatted)
     message = lua_stack_args_to_string(L, first);
-  spdlog::log(level, "{}", message);
+  spdlog::log(spdlog::source_loc{intern_log_tag(tag), tag_line, ""}, level,
+              "{}", message);
   return 0;
 }
 
@@ -309,13 +358,47 @@ public:
     const double secs =
         std::chrono::duration<double>(msg.time - start_).count();
     char buf[32];
-    const int n = std::snprintf(buf, sizeof(buf), "%9.3f", secs);
+    const int n = std::snprintf(buf, sizeof(buf), "%.3f", secs);
     for (int i = 0; i < n; i++)
       dest.push_back(buf[i]);
   }
 
 private:
   spdlog::log_clock::time_point start_ = spdlog::log_clock::now();
+};
+
+// --- source tag: %s overridden (custom flags win over built-ins in
+// pattern_formatter). Native lines print basename:line; Lua lines carry
+// a mod tag filename + call-site line (see lua_caller_tag) and print
+// tag:line (tag only when line is 0); no filename at all prints "lua"
+class source_tag_formatter final : public spdlog::custom_flag_formatter {
+public:
+  std::unique_ptr<spdlog::custom_flag_formatter> clone() const override {
+    return std::make_unique<source_tag_formatter>(*this);
+  }
+
+  void format(const spdlog::details::log_msg &msg, const std::tm &,
+              spdlog::memory_buf_t &dest) {
+    const char *file = msg.source.filename;
+    if (file == nullptr || file[0] == '\0') {
+      for (const char *p = "lua"; *p != '\0'; ++p)
+        dest.push_back(*p);
+      return;
+    }
+    const char *base = file;
+    for (const char *p = file; *p != '\0'; ++p)
+      if (*p == '\\' || *p == '/')
+        base = p + 1;
+    for (const char *p = base; *p != '\0'; ++p)
+      dest.push_back(*p);
+    if (msg.source.line > 0) {
+      dest.push_back(':');
+      char buf[16];
+      const int n = std::snprintf(buf, sizeof(buf), "%d", msg.source.line);
+      for (int i = 0; i < n; i++)
+        dest.push_back(buf[i]);
+    }
+  }
 };
 
 void wmtk_init_logging_and_lua() {
@@ -328,17 +411,20 @@ void wmtk_init_logging_and_lua() {
       std::make_shared<spdlog::sinks::wincolor_stdout_sink_mt>();
   auto rotating_file_sink =
       std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-          "logs/wmtk.txt", 1024ull * 1024ull * 1024ull, 5, true);
+          ".wmtk/logs/wmtk.log", 1024ull * 1024ull * 1024ull, 5, true);
   auto ringbuffer_sink =
       std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(8192);
 
   auto logger = std::make_shared<spdlog::logger>(spdlog::logger(
       "wmtk_logger", {console_sink, rotating_file_sink, ringbuffer_sink}));
   // %+ pattern minus [%n] logger name, %P = seconds since logger creation
+  // (unpadded), %L = stock short level (T/D/I/W/E/C/O),
+  // %s = source_tag_formatter (file:line native, [mod:line] Lua)
   spdlog::pattern_formatter::custom_flags custom_flags;
   custom_flags.emplace('P', std::make_unique<elapsed_since_start_formatter>());
+  custom_flags.emplace('s', std::make_unique<source_tag_formatter>());
   logger->set_formatter(std::make_unique<spdlog::pattern_formatter>(
-      "[%P] [%l] [%s:%#] %v", spdlog::pattern_time_type::local,
+      "[%P] [%L] [%s] %v", spdlog::pattern_time_type::local,
       spdlog::details::os::default_eol, std::move(custom_flags)));
   // Logger at trace so the ringbuffer sink captures every line; the
   // console sink carries the user level (Console LogLevel, default info),
@@ -380,6 +466,7 @@ void wmtk_init_logging_and_lua() {
 
   // Thin primitives (exec/mem/addr/...) - see bind.cpp
   wmtk_bind::register_all(lua);
+  trace::register_all(lua);
 
   lua["print"] = lua["wmtk"]["log"]["info"];
 }
@@ -658,6 +745,7 @@ void ensure_scripts_loaded() {
   for (size_t i = 0; i < args.size(); ++i)
     argt[i + 1] = args[i];
   lua["arg"] = argt;
+  trace::install(args); // no-op unless --trace present (see trace.cpp)
 
   // Load every mod from <dll_dir>\mods (fallback: .\mods)
   std::wstring mods_dir;

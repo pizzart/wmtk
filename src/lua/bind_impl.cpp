@@ -456,16 +456,21 @@ sol::table debug_player_impl(sol::this_state ts, int slot0) {
   return t;
 }
 
-// --- Snippet files under <exe dir>/.wmtk ---
-// write_snippet(name, text) stores arbitrary text (often a Lua snippet)
-// in .wmtk/<name>; read_snippet(name) executes the file when it is valid
+// --- Snippet files under <exe dir>/.wmtk/snips ---
+// write_snip(name, text) stores arbitrary text (often a Lua snip)
+// in .wmtk/snips/<name>; load_snip(name) executes the file when it is valid
 // Lua and returns its first return value (true when it returns nothing),
 // otherwise returns the file text as a plain string. Missing file -> nil.
 // Names may be any string: bytes outside [A-Za-z0-9._-] are %-encoded
-// (empty name rejected), so the on-disk name never escapes .wmtk.
+// (empty name rejected), so the on-disk name never escapes .wmtk/snips.
+// note_last_command (called by the console after each Lua line runs)
+// remembers that line in memory only - it never writes files. Lines that
+// only call the last-snip helpers stay transparent, so rerunning "last"
+// does not replace the remembered command. write_last is the sole writer:
+// stores the remembered line as snip "last" (default) or a chosen name
 namespace {
 
-std::string snippet_dir_path() {
+std::string snip_dir_path() {
   char exe[MAX_PATH] = {};
   if (GetModuleFileNameA(nullptr, exe, MAX_PATH) == 0) {
     return {};
@@ -478,10 +483,12 @@ std::string snippet_dir_path() {
   dir.resize(pos + 1);
   dir += ".wmtk";
   CreateDirectoryA(dir.c_str(), nullptr);
+  dir += "\\snips";
+  CreateDirectoryA(dir.c_str(), nullptr);
   return dir;
 }
 
-std::string snippet_encode(const std::string &name) {
+std::string snip_encode(const std::string &name) {
   const bool dot_only = name == "." || name == "..";
   static constexpr char kHex[] = "0123456789ABCDEF";
   std::string out;
@@ -500,12 +507,12 @@ std::string snippet_encode(const std::string &name) {
   return out;
 }
 
-std::string snippet_path(const std::string &name) {
-  const std::string dir = snippet_dir_path();
+std::string snip_path(const std::string &name) {
+  const std::string dir = snip_dir_path();
   if (dir.empty()) {
     return {};
   }
-  return dir + "\\" + snippet_encode(name);
+  return dir + "\\" + snip_encode(name);
 }
 
 bool read_whole_file(const std::string &path, std::string &out) {
@@ -525,44 +532,44 @@ bool read_whole_file(const std::string &path, std::string &out) {
 
 } // namespace
 
-std::string snippet_dir_impl() { return snippet_dir_path(); }
+std::string snip_dir_impl() { return snip_dir_path(); }
 
-sol::optional<std::string> write_snippet_impl(const std::string &name,
-                                              const std::string &text) {
+sol::optional<std::string> write_snip_impl(const std::string &name,
+                                           const std::string &text) {
   if (name.empty()) {
-    SPDLOG_WARN("wmtk.write_snippet: empty name");
+    SPDLOG_WARN("wmtk.write_snip: empty name");
     return sol::nullopt;
   }
-  const std::string path = snippet_path(name);
+  const std::string path = snip_path(name);
   if (path.empty()) {
     return sol::nullopt;
   }
   FILE *f = std::fopen(path.c_str(), "wb");
   if (f == nullptr) {
-    SPDLOG_WARN("wmtk.write_snippet: cannot open {}", path);
+    SPDLOG_WARN("wmtk.write_snip: cannot open {}", path);
     return sol::nullopt;
   }
   const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
   std::fclose(f);
   if (!ok) {
-    SPDLOG_WARN("wmtk.write_snippet: write failed for {}", path);
+    SPDLOG_WARN("wmtk.write_snip: write failed for {}", path);
     return sol::nullopt;
   }
   return path;
 }
 
-sol::object read_snippet_impl(sol::this_state ts, const std::string &name) {
+sol::object load_snip_impl(sol::this_state ts, const std::string &name) {
   sol::state_view lua(ts);
   lua_State *L = lua.lua_state();
   if (name.empty()) {
     return sol::make_object(lua, sol::nil);
   }
   std::string text;
-  if (!read_whole_file(snippet_path(name), text)) {
+  if (!read_whole_file(snip_path(name), text)) {
     return sol::make_object(lua, sol::nil);
   }
   const int base = lua_gettop(L);
-  const std::string srcname = "@.wmtk/" + name;
+  const std::string srcname = "@.wmtk/snips/" + name;
   if (luaL_loadbufferx(L, text.data(), text.size(), srcname.c_str(), nullptr) !=
       LUA_OK) {
     lua_pop(L, 1);
@@ -570,7 +577,7 @@ sol::object read_snippet_impl(sol::this_state ts, const std::string &name) {
   }
   if (lua_pcall(L, 0, LUA_MULTRET, 0) != LUA_OK) {
     const char *err = lua_tostring(L, -1);
-    SPDLOG_WARN("wmtk.read_snippet('{}'): {}", name,
+    SPDLOG_WARN("wmtk.load_snip('{}'): {}", name,
                 err != nullptr ? err : "(lua error)");
     lua_pop(L, 1);
     return sol::make_object(lua, sol::nil);
@@ -582,6 +589,47 @@ sol::object read_snippet_impl(sol::this_state ts, const std::string &name) {
   sol::object first = sol::object(L, base + 1);
   lua_settop(L, base);
   return first;
+}
+
+namespace {
+
+std::string &last_command_store() {
+  static std::string last;
+  return last;
+}
+
+bool is_last_helper_call(const std::string &line) {
+  return line.find("write_last") != std::string::npos ||
+         line.find(".wl(") != std::string::npos ||
+         line.find("load_last") != std::string::npos ||
+         line.find(".ll(") != std::string::npos ||
+         line.find("last_command") != std::string::npos ||
+         line.find(".last(") != std::string::npos ||
+         line.find("\"last\"") != std::string::npos ||
+         line.find("'last'") != std::string::npos;
+}
+
+} // namespace
+
+sol::optional<std::string> last_command_impl() {
+  const std::string &last = last_command_store();
+  if (last.empty())
+    return sol::nullopt;
+  return last;
+}
+
+sol::optional<std::string> write_last_impl(sol::optional<std::string> name) {
+  if (last_command_store().empty()) {
+    SPDLOG_WARN("wmtk.write_last: no command run yet");
+    return sol::nullopt;
+  }
+  return write_snip_impl(name ? *name : "last", last_command_store());
+}
+
+void note_last_command(const std::string &line) {
+  if (line.empty() || is_last_helper_call(line))
+    return;
+  last_command_store() = line;
 }
 
 } // namespace wmtk_bind

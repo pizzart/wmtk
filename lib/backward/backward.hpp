@@ -142,7 +142,7 @@
 //    - function name
 //    - source filename
 //    - line and column numbers
-//    - source code snippet (assuming the file is accessible)
+//    - source code snip (assuming the file is accessible)
 //    - variable names (if not optimized out)
 //    - variable values (not supported by backward-cpp)
 //  - You need to link with the lib "dw":
@@ -155,7 +155,7 @@
 //    - function name
 //    - source filename
 //    - line numbers
-//    - source code snippet (assuming the file is accessible)
+//    - source code snip (assuming the file is accessible)
 //  - You need to link with the lib "bfd":
 //    - apt-get install binutils-dev
 //    - g++/clang++ -lbfd ...
@@ -166,7 +166,7 @@
 //    - function name
 //    - source filename
 //    - line and column numbers
-//    - source code snippet (assuming the file is accessible)
+//    - source code snip (assuming the file is accessible)
 //    - variable names (if not optimized out)
 //    - variable values (not supported by backward-cpp)
 //  - You need to link with the lib "dwarf":
@@ -3757,7 +3757,7 @@ public:
     //	2) read lines one by one and discard until line_start
     //	3) read line one by one until line_start + line_count
     //
-    // If you are getting snippets many time from the same file, it is
+    // If you are getting snips many time from the same file, it is
     // somewhat a waste of CPU, feel free to benchmark and propose a
     // better solution ;)
 
@@ -3878,7 +3878,7 @@ class SnippetFactory {
 public:
   typedef SourceFile::lines_t lines_t;
 
-  lines_t get_snippet(const std::string &filename, unsigned line_start,
+  lines_t get_snip(const std::string &filename, unsigned line_start,
                       unsigned context_size) {
 
     SourceFile &src_file = get_src_file(filename);
@@ -3886,7 +3886,7 @@ public:
     return src_file.get_lines(start, context_size);
   }
 
-  lines_t get_combined_snippet(const std::string &filename_a, unsigned line_a,
+  lines_t get_combined_snip(const std::string &filename_a, unsigned line_a,
                                const std::string &filename_b, unsigned line_b,
                                unsigned context_size) {
     SourceFile &src_file_a = get_src_file(filename_a);
@@ -3898,7 +3898,7 @@ public:
     return lines;
   }
 
-  lines_t get_coalesced_snippet(const std::string &filename, unsigned line_a,
+  lines_t get_coalesced_snip(const std::string &filename, unsigned line_a,
                                 unsigned line_b, unsigned context_size) {
     SourceFile &src_file = get_src_file(filename);
 
@@ -4027,7 +4027,7 @@ public:
 
 class Printer {
 public:
-  bool snippet;
+  bool snip;
   ColorMode::type color_mode;
   bool address;
   bool object;
@@ -4036,7 +4036,7 @@ public:
   bool reverse;
 
   Printer()
-      : snippet(true), color_mode(ColorMode::automatic), address(false),
+      : snip(true), color_mode(ColorMode::automatic), address(false),
         object(false), inliner_context_size(5), trace_context_size(7),
         reverse(true) {}
 
@@ -4079,7 +4079,7 @@ public:
 
 private:
   TraceResolver _resolver;
-  SnippetFactory _snippets;
+  SnippetFactory _snips;
 
   template <typename ST>
   void print_stacktrace(ST &st, std::ostream &os, Colorize &colorize) {
@@ -4132,8 +4132,8 @@ private:
       const ResolvedTrace::SourceLoc &inliner_loc =
           trace.inliners[inliner_idx - 1];
       print_source_loc(os, " | ", inliner_loc);
-      if (snippet) {
-        print_snippet(os, "    | ", inliner_loc, colorize, Color::purple,
+      if (snip) {
+        print_snip(os, "    | ", inliner_loc, colorize, Color::purple,
                       inliner_context_size);
       }
       already_indented = false;
@@ -4144,21 +4144,21 @@ private:
         os << "   ";
       }
       print_source_loc(os, "   ", trace.source, trace.addr);
-      if (snippet) {
-        print_snippet(os, "      ", trace.source, colorize, Color::yellow,
+      if (snip) {
+        print_snip(os, "      ", trace.source, colorize, Color::yellow,
                       trace_context_size);
       }
     }
   }
 
-  void print_snippet(std::ostream &os, const char *indent,
+  void print_snip(std::ostream &os, const char *indent,
                      const ResolvedTrace::SourceLoc &source_loc,
                      Colorize &colorize, Color::type color_code,
                      int context_size) {
     using namespace std;
     typedef SnippetFactory::lines_t lines_t;
 
-    lines_t lines = _snippets.get_snippet(source_loc.filename, source_loc.line,
+    lines_t lines = _snips.get_snip(source_loc.filename, source_loc.line,
                                           static_cast<unsigned>(context_size));
 
     for (lines_t::const_iterator it = lines.begin(); it != lines.end(); ++it) {

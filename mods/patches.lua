@@ -106,7 +106,12 @@ local function cave_patch(name, site, expect, patchlen, cavesize, buildfn)
 		warn("wmtk.%sfix: no code cave found", name)
 		return false
 	end
-	if not wmtk.mem.write_bytes(cave, buildfn(cave)) then
+	local code = buildfn(cave)
+	if #code > cavesize then
+		warn("wmtk.%sfix: cave overflow %d > %d bytes (%s)", name, #code, cavesize, name)
+		return false
+	end
+	if not wmtk.mem.write_bytes(cave, code) then
 		warn("wmtk.%sfix: cave write failed", name)
 		return false
 	end
@@ -1509,10 +1514,1106 @@ function M.camgates()
 	return true
 end
 
+-- ---------------------------------------------------------------------------
+-- leveltransition: ChangeLevelVolumeAgent_G::Entering (0x6c5100) WITHMENU
+-- branch fetches GetMainPlayer(0) (ebx=0 pushed at 0x6c51bb) and calls
+-- Player_G::CallMenuPause on player 0's mid, so when P2 enters a level
+-- transition volume the pause/change-level sequence (mid+0x154=5 state,
+-- dialog on that player's viewport) runs on P1 instead of the entering
+-- player. The entering pawn handle is a1 (&handle in edi, loaded at
+-- 0x6c511e; pawn+0x5c&8 was already verified at 0x6c5149).
+-- Fix: cave at the GetMainPlayer site resolves the entering pawn and
+-- pushes its +0x128 index (guarded <=3, else 0) instead of ebx. The
+-- other two site pushes (0xf, &var_124h) stay untouched: GetMainPlayer
+-- ret 4 cleans only the slot push, they are CallMenuPause's ret 8 args.
+-- SP identity: entering pawn idx is 0 there, same call as before.
+--   0x6c51ae  mov ecx,[gd]; lea edx,[esp+0x10]; push edx; push 0xf;
+--   push ebx; call GetMainPlayer  ->  JMP cave (back = 0x6c51c1)
+-- ---------------------------------------------------------------------------
+
+function M.leveltransition()
+	local gd = va(0x52e74c) -- VA 0x92e74c (ScriptManager_G::dat_92e74c)
+	local hm = va(0x52e740) -- VA 0x92e740 (HandleManager_Z::dat_92e740)
+	local gmp = va(0x2b3740) -- VA 0x6b3740 (ScriptManager_G::GetMainPlayer)
+	local getptr = va(0x186a70) -- VA 0x586a70 (HandleManager_Z::GetPtr)
+	if gd == 0 or hm == 0 or gmp == 0 or getptr == 0 then
+		warn("wmtk.leveltransitionfix: exe base unresolved")
+		return false
+	end
+	local site = va(0x2c51ae) -- VA 0x6c51ae (Entering WITHMENU GetMainPlayer site)
+	local back = va(0x2c51c1) -- VA 0x6c51c1 (mov ecx,eax after the call)
+	return cave_patch("leveltransition", site, "\x8B\x0D\x4C\xE7\x92\x00\x8D\x54\x24\x10\x52\x6A\x0F\x53\xE8\x7F\xE5\xFE\xFF", 19, 128, function(cave)
+		local b = asm.build(cave)
+		b:push("eax")
+		b:push("ecx")
+		b:push("edx")
+		b:push("edi") -- saved slots: [esp]=edi,[esp+4]=edx,[esp+8]=ecx,[esp+0xC]=eax
+		b:mov_abs("ecx", hm)
+		b:push("edi") -- &entering handle (edi = arg_4h, callee-saved across the site path)
+		b:call(getptr) -- eax = entering pawn
+		b:test_jz("eax", "def0")
+		b:test_mem_jz("eax", 0x5C, 8, "def0") -- player-pawn flag, same gate as slot42 store
+		b:mov("eax", "eax", 0x128) -- pawn index
+		b:cmpi_jcc("eax", 3, "ja", "def0")
+		b:jmp("have")
+		b:label("def0")
+		b:xor("eax", "eax")
+		b:label("have")
+		b:mov_store("esp", 0xC, "eax") -- idx into saved-eax slot; pops restore eax=idx (eax dead at site, back insn overwrites ecx from GMP result)
+		b:pop("edi")
+		b:pop("edx")
+		b:pop("ecx")
+		b:pop("eax") -- eax = entering player index, esp back to site esp
+		b:mov_abs("ecx", gd) -- replicate site
+		b:lea("edx", "esp", 0x10)
+		b:push("edx") -- CallMenuPause arg2 (&var_124h)
+		b:push_imm(0xF) -- CallMenuPause arg1
+		b:push("eax") -- GetMainPlayer slot (was push ebx; ebx is xor-zeroed at Entering entry)
+		b:call(gmp) -- ret 4: cleans only the slot push
+		b:jmp(back)
+		return b:build()
+	end)
+end
+
+-- ---------------------------------------------------------------------------
+-- rtctransition: VolumeRTC_G volumes preload an RTC on player enter
+-- (slot36 0x6cb2a0, gated vol+0x70) and start a 1s move timer on player
+-- exit (slot38 0x6cb3a0 -> VolumeRTCMove_G::Update -> sub_6cb400 starts
+-- the pushed RTCs). The RTC then binds the protagonist hard to player 0
+-- (GetFirstCreature P0/P1-name tail calls, PauseProtagonist slotArr[0],
+-- RtcScripted Update and friends all fetch GetMainPlayer(0)), so a P2
+-- trigger plays the whole transition animation/movement on P1.
+-- Fix: store caves at slot36/slot38 entry, at EvenementVolAgent Inside
+-- entry (slot37, pawn just entered), and at the sub_6c6380 fire choke
+-- point capture the triggering pawn index (pawn+0x5c&8, +0x128 guarded
+-- <=3) to actidx/actvalid/armed. Captures latch at RtcScriptAgent::Start
+-- entry (locked=1, armed consumed; last capture before Start wins —
+-- poll fires per inside pawn in array order, so P1-then-P2 in one poll
+-- attributes the RTC to P2, and mid-RTC recaptures are blocked).
+-- EndRTC entry clears valid/locked/armed. Bind caves at every
+-- GetMainPlayer(0) site in the RTC agent path push actidx while
+-- actvalid is set (else the original immediate, incl. P1-name tail
+-- def=1).
+-- PauseProtagonist (0x69718a) indexes world slotArr by the same byte.
+-- Camera cell sites (driver sub_696730, Start save, EndRTC restore x2)
+-- index the cameras[] cell by actidx while valid (camcell caves).
+-- Lifetime: clearend entry sets ending=1 (captures blocked) but keeps
+-- valid through the EndRTC body (EndSetup unpause, camera restore,
+-- EndOfDeathRtc bind all stay on the activator); the endclear cave at
+-- the EndRTC epilogue (single ret site) clears valid/locked/ending.
+-- GOTO handler cave rewrites record+4 to the activator mid handle at
+-- dispatch (goto list append + case15 compare then see the activator).
+-- ---------------------------------------------------------------------------
+
+function M.rtctransition()
+	if already("rtctransition") then
+		return true
+	end
+
+	local gd = va(0x52e74c) -- VA 0x92e74c (ScriptManager_G::dat_92e74c)
+	local hm = va(0x52e740) -- VA 0x92e740 (HandleManager_Z::dat_92e740)
+	local gmp = va(0x2b3740) -- VA 0x6b3740 (ScriptManager_G::GetMainPlayer)
+	local getptr = va(0x186a70) -- VA 0x586a70 (HandleManager_Z::GetPtr)
+	if gd == 0 or hm == 0 or gmp == 0 or getptr == 0 then
+		warn("wmtk.rtctransitionfix: exe base unresolved")
+		return false
+	end
+
+	local state = P.code_cave(256) -- actidx=state+0, actvalid=state+1 (zero-init page; re-zeroed below)
+	if state == 0 then
+		warn("wmtk.rtctransitionfix: no code cave found")
+		return false
+	end
+	local actidx = state
+	local actvalid = state + 1
+	local actlocked = state + 3 -- temp diagnostic (zzrtcprobe reads it too)
+	local actarmed = state + 4
+	local probe2 = P.code_cave(1024) -- temp diagnostic dump: +0 agent, +4 reccount, +8 opcodes, +256 subobjects (16B each)
+	if probe2 == 0 then
+		warn("wmtk.rtctransitionfix: no probe cave found")
+		return false
+	end
+
+	-- sites: {site, back, expect, overwrite_len, name, kind, defimm}
+	local sites = {
+		{ va(0x2cb2a0), va(0x2cb2b4), "\x81\xEC\x84\x00\x00\x00\xA1\x40\x6D\x8C\x00\x33\xC4\x89\x84\x24\x80\x00\x00\x00", 20, "vol36", "store36" },
+		{ va(0x2cb3a0), va(0x2cb3a9), "\x56\x8B\xF1\x8B\x0D\x40\xE7\x92\x00", 9, "vol38", "store38" },
+		{ va(0x2c6380), va(0x2c6386), "\x56\x57\x8B\x7C\x24\x0C", 6, "ev6380", "store6380" }, -- EvenementVol fire choke point sub_6c6380(vol,&entering): PLAYRTC volumes (PLAN_T1R) trigger here, not via VolumeRTC slots
+		{ va(0x296c7d), va(0x296c8a), "\x8B\x0D\x4C\xE7\x92\x00\x6A\x00\xE8\xB6\xCA\x01\x00", 13, "gfc_ref1", "classic" },
+		{ va(0x296e84), va(0x296e91), "\x8B\x0D\x4C\xE7\x92\x00\x6A\x00\xE8\xAF\xC8\x01\x00", 13, "gfc_ref2", "classic" },
+		{ va(0x296ae0), va(0x296aee), "\xC7\x44\x24\x04\x00\x00\x00\x00\x8B\x0D\x4C\xE7\x92\x00\xE9\x4D\xCC\x01\x00", 19, "gfc_p0", "tail", 0 },
+		{ va(0x296b0a), va(0x296b18), "\xC7\x44\x24\x04\x01\x00\x00\x00\x8B\x0D\x4C\xE7\x92\x00\xE9\x23\xCC\x01\x00", 19, "gfc_p1", "tail", 1 },
+		{ va(0x296f21), va(0x296f2f), "\xC7\x44\x24\x04\x00\x00\x00\x00\x8B\x0D\x4C\xE7\x92\x00\xE9\x0C\xC8\x01\x00", 19, "gfc_def", "tail", 0 },
+		{ va(0x294c9d), va(0x294ca7), "\x56\x8B\xE8\x33\xDB\xE8\x99\xEA\x01\x00", 10, "gflod", "gflod" },
+		{ va(0x299878), va(0x299885), "\x8B\x0D\x4C\xE7\x92\x00\x6A\x00\xE8\xBB\x9E\x01\x00", 13, "endrtc", "classicclear" },
+		{ va(0x2999e4), va(0x2999f0), "\x8B\x0D\x4C\xE7\x92\x00\x53\xE8\x50\x9D\x01\x00", 12, "gtm153", "classic" },
+		{ va(0x299a20), va(0x299a2c), "\x8B\x0D\x4C\xE7\x92\x00\x53\xE8\x14\x9D\x01\x00", 12, "gtm154", "classic" },
+		{ va(0x299b85), va(0x299b91), "\x8B\x0D\x4C\xE7\x92\x00\x53\xE8\xAF\x9B\x01\x00", 12, "gtm162", "classic" },
+		{ va(0x295ac7), va(0x295ad6), "\x8B\x0D\x4C\xE7\x92\x00\x6A\x00\x8B\xF8\xE8\x6A\xDC\x01\x00", 15, "hmc15", "hmc" },
+		{ va(0x29b5d7), va(0x29b5e7), "\x8B\x0D\x4C\xE7\x92\x00\x33\xED\x55\x8B\xF0\xE8\x59\x81\x01\x00", 16, "endsetup1", "endsetup1" },
+		{ va(0x29b63d), va(0x29b649), "\x8B\x0D\x4C\xE7\x92\x00\x55\xE8\xF7\x80\x01\x00", 12, "endsetup2", "classic" },
+		{ va(0x29b69b), va(0x29b6a7), "\x8B\x0D\x4C\xE7\x92\x00\x55\xE8\x99\x80\x01\x00", 12, "endsetup3", "classic" },
+		{ va(0x29c973), va(0x29c981), "\x8B\x0D\x4C\xE7\x92\x00\x33\xED\x55\xE8\xBF\x6D\x01\x00", 14, "v9a", "v9a" },
+		{ va(0x29c992), va(0x29c9a4), "\x8B\x0D\x4C\xE7\x92\x00\x8B\xF8\x55\x89\x7C\x24\x1C\xE8\x9C\x6D\x01\x00", 18, "v9b", "v9b" },
+		{ va(0x29d493), va(0x29d4a2), "\x8B\x0D\x4C\xE7\x92\x00\x53\x57\x6A\x00\xE8\x9E\x62\x01\x00", 15, "upd1", "upd1" },
+		{ va(0x29ec72), va(0x29ec86), "\x8B\x0D\x4C\xE7\x92\x00\x68\xFF\x00\x00\x00\x6A\x01\x6A\x00\xE8\xBA\x4A\x01\x00", 20, "upd2", "upd2" },
+		{ va(0x29718a), va(0x297190), "\x8B\x80\x28\x01\x00\x00", 6, "pauseprot", "pp" },
+		{ va(0x2c6ad0), va(0x2c6ae4), "\x81\xEC\x20\x01\x00\x00\xA1\x40\x6D\x8C\x00\x33\xC4\x89\x84\x24\x1C\x01\x00\x00", 20, "evinside", "storeinside" },
+		{ va(0x298fb0), va(0x298fba), "\x8B\x44\x24\x04\x85\xC0\x56\x57\x8B\xF1", 10, "rtcstart", "lockstart" },
+		{ va(0x299170), va(0x29917c), "\x83\xEC\x08\xA1\x3C\xE7\x92\x00\x53\x55\x56\x57", 12, "rtcend", "clearend" },
+		{ va(0x296aa0), va(0x296aaa), "\x83\xEC\x18\x53\x55\x56\x8B\x74\x24\x28", 10, "gfc_entry", "countergfc" },
+		{ va(0x1eb330), va(0x1eb33a), "\x51\x53\x8B\xD9\x8B\x0D\x40\xE7\x92\x00", 10, "dotele", "countertele" },
+		{ va(0x29be71), va(0x29be7d), "\x8B\x0D\x40\xE7\x92\x00\x57\xE8\xF3\xAB\xEE\xFF", 12, "trackmove1", "tracksub" },
+		{ va(0x29be97), va(0x29bea3), "\x8B\x0D\x40\xE7\x92\x00\x57\xE8\xCD\xAB\xEE\xFF", 12, "trackmove2", "tracksub" },
+		{ va(0x29bb00), va(0x29bb09), "\x81\xEC\xB8\x00\x00\x00\x56\x8B\xF1", 9, "bbentry", "counterbb" },
+		{ va(0x29be66), va(0x29be6d), "\x8B\xCE\xE8\xB3\xF9\xFF\xFF", 7, "br30", "counterbr30" },
+		{ va(0x29be31), va(0x29be3b), "\x8B\x0D\x40\xE7\x92\x00\x8D\x44\x24\x34", 9, "br2c", "counterbr2c" },
+		{ va(0x29baf0), va(0x29baf8), "\x56\x8B\xF1\xE8\x88\xFD\xFF\xFF", 8, "baf0", "counterbaf0" },
+		{ va(0x29b880), va(0x29b889), "\x81\xEC\x94\x00\x00\x00\x56\x8B\xF1", 9, "b880", "counterb880" },
+		{ va(0x1edd20), va(0x1edd2a), "\x83\xEC\x10\x8B\x44\x24\x18\x56\x8B\xF1", 10, "smpr", "countersmpr" },
+		{ va(0x29d460), va(0x29d46f), "\xD9\x44\x24\x04\x83\xEC\x08\x55\x56\x51\xD9\x1C\x24\x8B\xF1", 14, "updrewrite", "rewriteupd" },
+		{ va(0x29581b), va(0x295823), "\x8B\x55\x04\x3B\x50\x54\x75\x50", 8, "gotocheck", "gotocheck" },
+		{ va(0x29e1b0), va(0x29e1ba), "\x80\x7C\x24\x04\x00\x56\x8B\xF2\x75\x4E", 10, "gotostart", "gotohandler2" },
+		{ va(0x1ede80), va(0x1ede88), "\x56\x8B\xF1\xE8\x28\xF4\xFF\xFF", 8, "noninter", "counternoninter" },
+		{ va(0x29d514), va(0x29d51a), "\x83\x3C\x11\x03\x75\x1E", 6, "send77", "countersend" },
+		{ va(0x2957a2), va(0x2957ab), "\x6A\x77\x8B\xCE\xE8\xE5\x38\xD9\xFF", 9, "gotohandler", "counterhandler" },
+		{ va(0x294a50), va(0x294a56), "\x53\x56\x8B\xF1\x32\xDB", 6, "interp", "interp" },
+		{ va(0x29674a), va(0x296758), "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\x18\x03\xEF\xFF", 14, "camdrv", "camcell" }, -- sub_696730 camera transition driver cell resolve
+		{ va(0x29907f), va(0x299091), "\x8B\x80\x18\x01\x00\x00\x8B\x0D\x40\xE7\x92\x00\x50\xE8\xDF\xD9\xEE\xFF", 18, "startcam", "camcell" }, -- Start camera save cell resolve
+		{ va(0x2993e1), va(0x2993ef), "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\x81\xD6\xEE\xFF", 14, "endcam1", "camcell" }, -- EndRTC camera restore cell resolve
+		{ va(0x299653), va(0x299661), "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\x0F\xD4\xEE\xFF", 14, "endcam2", "camcell" }, -- EndRTC second cell resolve
+		{ va(0x2998bc), 0, "\x5F\x5E\x5D\x5B\x83\xC4\x08\xC2\x08\x00", 10, "endclear", "endclear" }, -- EndRTC epilogue: clear attribution at the single ret site
+		{ va(0x2970a0), va(0x2970aa), "\x83\xEC\x08\x55\x56\x57\x89\x4C\x24\x10", 10, "ppentry", "counterpp" }, -- temp diagnostic: PauseProtagonist entry (agent + pause arg)
+		{ va(0x1ef020), va(0x1ef028), "\x56\x8B\xF1\xE8\x88\xE2\xFF\xFF", 8, "interact", "counterinter" }, -- temp diagnostic: StartMissionInteractiveState entry
+		{ va(0x29dd60), va(0x29dd6a), "\x55\x57\x8B\xF9\x8B\x0D\x40\xE7\x92\x00", 10, "handler0f", "handler0f" }, -- opcode 0xf GOTO-to-node handler: record+4 creature rewrite (PLAN_T1R leg2)
+	}
+	if not sites_ok(sites, 3, 5, "rtctransition") then
+		return false
+	end
+
+	-- push the GetMainPlayer slot: actidx when actvalid (guarded <=3), else defimm
+	local function emit_idx_push(b, defimm)
+		b:movzx_abs("eax", actvalid)
+		b:test_jz("eax", "def")
+		b:movzx_abs("eax", actidx)
+		b:cmpi_jcc("eax", 3, "ja", "def")
+		b:push("eax")
+		b:jmp("callg")
+		b:label("def")
+		b:push_imm(defimm or 0)
+		b:label("callg")
+	end
+
+	local function store_code(at, back, kind)
+		local b = asm.build(at)
+		b:push("eax")
+		b:push("ecx")
+		b:push("edx")
+		if kind == "store36" then
+			b:cmp_mem8("ecx", 0x70, 0) -- byte flag (dword cmp would read +0x71..73 too)
+			b:jne("skipstore") -- already fired: first entrant keeps the trigger
+		end
+		b:movzx_abs("eax", actlocked) -- RTC already started: attribution froze at Start
+		b:test_jz("eax", "lkfree")
+		b:jmp("skipstore")
+		b:label("lkfree")
+		b:movzx_abs("eax", state + 76) -- EndRTC body running (ending): keep body attribution stable
+		b:test_jz("eax", "dostore")
+		b:jmp("skipstore")
+		b:label("dostore")
+		b:mov("eax", "esp", 0x10) -- &entering handle (entry [esp+4], +3 pushes)
+		b:mov_abs("ecx", hm)
+		b:push("eax")
+		b:call(getptr) -- eax = entering pawn
+		b:test_jz("eax", "skipstore")
+		b:test_mem_jz("eax", 0x5C, 8, "skipstore")
+		b:mov("eax", "eax", 0x128)
+		b:cmpi_jcc("eax", 3, "ja", "skipstore")
+		b:mov_abs_al(actidx)
+		b:mov_store_abs_imm8(actvalid, 1)
+		b:mov_store_abs_imm8(actarmed, 1)
+		b:mov_store_abs_imm8(state + 5, ({ store36 = 1, store38 = 2, store6380 = 3, storeinside = 4 })[kind] or 0) -- temp diagnostic: last capture site id
+		b:movzx_abs("eax", state + 2) -- capture counter (zzrtcprobe; remove after diagnosis)
+		b:inc("eax")
+		b:mov_abs_al(state + 2)
+		b:label("skipstore")
+		b:pop("edx")
+		b:pop("ecx")
+		b:pop("eax")
+		if kind == "store36" then
+			b:sub("esp", 0x84) -- replicate overwritten prologue incl. stack cookie
+			b:mov_abs("eax", va(0x4c6d40)) -- VA 0x8c6d40 cookie global (mov eax,[addr] form)
+			b:xor("eax", "esp")
+			b:mov_store("esp", 0x80, "eax")
+		elseif kind == "store6380" then
+			b:push("esi") -- replicate overwritten push esi / push edi / mov edi,[esp+0xc]
+			b:push("edi")
+			b:mov("edi", "esp", 0xC)
+		elseif kind == "storeinside" then
+			b:sub("esp", 0x120) -- replicate overwritten prologue incl. stack cookie
+			b:mov_abs("eax", va(0x4c6d40))
+			b:xor("eax", "esp")
+			b:mov_store("esp", 0x11C, "eax")
+		else
+			b:push("esi") -- replicate overwritten push esi / mov esi,ecx / mov ecx,[hm]
+			b:mov("esi", "ecx")
+			b:mov_abs("ecx", hm)
+		end
+		b:jmp(back)
+		return b:build()
+	end
+
+	local function build_code(s, at)
+		local b = asm.build(at)
+		local kind = s[6]
+		local defimm = s[7] or 0
+		if kind == "store36" or kind == "store38" or kind == "store6380" or kind == "storeinside" then
+			return store_code(at, s[2], kind)
+		elseif kind == "lockstart" then
+			-- RtcScriptAgent::Start entry: freeze attribution (logic first, flags end with replicated test)
+			b:mov_store_abs_imm8(actlocked, 1)
+			b:mov_store_abs_imm8(state + 76, 0) -- ending flag reset (clearend cave)
+			b:mov_store_abs_imm8(state + 7, 0) -- rewritten flag reset (updrewrite cave)
+			b:mov_store_abs_imm8(state + 75, 0) -- recdone flag reset (interp cave)
+			b:movzx_abs("eax", actarmed)
+			b:test_jz("eax", "locknostale")
+			b:mov_store_abs_imm8(actarmed, 0) -- consumed: captured idx stands for this RTC
+			b:jmp("lockdone")
+			b:label("locknostale")
+			b:mov_store_abs_imm8(actvalid, 0) -- no capture since last end: drop stale idx
+			b:label("lockdone")
+			b:mov("eax", "esp", 4) -- replicate overwritten mov eax,[esp+4] / test / push esi / push edi / mov esi,ecx
+			b:test("eax", "eax")
+			b:push("esi")
+			b:push("edi")
+			b:mov("esi", "ecx")
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "clearend" then
+			-- RtcScriptAgent::EndRTC entry: block new captures (ending=1) but keep
+			-- valid through the body so EndSetup unpause / camera restore /
+			-- EndOfDeathRtc stay on the activator; endclear cave clears at ret
+			b:mov_store_abs_imm8(actlocked, 0)
+			b:mov_store_abs_imm8(state + 76, 1)
+			b:mov_store_abs_imm8(actarmed, 0)
+			b:mov_store_abs_imm8(state + 7, 0)
+			b:mov_store_abs_imm8(state + 75, 0)
+			b:sub("esp", 8) -- replicate overwritten prologue (mov eax,[0x92e73c] is renderer; back insn does add eax,0x20)
+			b:mov_abs("eax", va(0x52e73c))
+			b:push("ebx")
+			b:push("ebp")
+			b:push("esi")
+			b:push("edi")
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "countergfc" then
+			b:push("eax") -- temp diagnostic: GetFirstCreature entry counter
+			b:movzx_abs("eax", s.ctr)
+			b:inc("eax")
+			b:mov_abs_al(s.ctr)
+			b:pop("eax")
+			b:sub("esp", 0x18) -- replicate overwritten prologue
+			b:push("ebx")
+			b:push("ebp")
+			b:push("esi")
+			b:mov("esi", "esp", 0x28)
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "countertele" then
+			b:push("eax") -- temp diagnostic: DoTeleportTo entity + counter (zzrtcprobe reads state+8/+12)
+			b:mov_store_abs(state + 8, "ecx")
+			b:movzx_abs("eax", state + 12)
+			b:inc("eax")
+			b:mov_abs_al(state + 12)
+			b:pop("eax")
+			b:push("ecx") -- replicate overwritten push ecx / push ebx / mov ebx,ecx / mov ecx,[hm]
+			b:push("ebx")
+			b:mov("ebx", "ecx")
+			b:mov_abs("ecx", hm)
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "tail" then
+			b:push("eax") -- temp diagnostic: per-site hit counter (zzrtcprobe)
+			b:movzx_abs("eax", s.ctr)
+			b:inc("eax")
+			b:mov_abs_al(s.ctr)
+			b:pop("eax")
+			b:mov_abs("ecx", gd)
+			b:movzx_abs("eax", actvalid)
+			b:test_jz("eax", "def")
+			b:movzx_abs("eax", actidx)
+			b:cmpi_jcc("eax", 3, "ja", "def")
+			b:jmp("store")
+			b:label("def")
+			b:mov_imm("eax", defimm)
+			b:label("store")
+			b:mov_store("esp", 4, "eax") -- tail-call arg slot ([esp]=retaddr, [esp+4]=arg)
+			b:jmp(gmp)
+			return b:build()
+		elseif kind == "pp" then
+			b:mov("eax", "eax", 0x128) -- world slotArr ptr (replicate)
+			b:push("eax") -- temp diagnostic: per-site hit counter (zzrtcprobe)
+			b:movzx_abs("eax", s.ctr)
+			b:inc("eax")
+			b:mov_abs_al(s.ctr)
+			b:pop("eax")
+			b:movzx_abs("ecx", actvalid)
+			b:test_jz("ecx", "back")
+			b:movzx_abs("ecx", actidx)
+			b:cmpi_jcc("ecx", 3, "ja", "back")
+			b:lea_scaled("eax", "eax", "ecx", 4) -- &slotArr[actidx]
+			b:label("back")
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "counterbb" or kind == "counterbr30" or kind == "counterbr2c" or kind == "counterbaf0" or kind == "counterb880" or kind == "countersmpr" then
+			-- temp diagnostic counters (zzrtcprobe; remove after diagnosis)
+			b:push("eax")
+			if kind == "countersmpr" then
+				b:mov_store_abs(state + 52, "ecx") -- last SetMyPosAndRot agent
+			end
+			b:movzx_abs("eax", s.ctr)
+			b:inc("eax")
+			b:mov_abs_al(s.ctr)
+			b:pop("eax")
+			if kind == "counterbb" then
+				b:sub("esp", 0xB8)
+				b:push("esi")
+				b:mov("esi", "ecx")
+			elseif kind == "counterbr30" then
+				b:mov("ecx", "esi")
+				b:call(va(0x29b820))
+			elseif kind == "counterbr2c" then
+				b:mov_abs("ecx", hm)
+				b:lea("eax", "esp", 0x34)
+			elseif kind == "counterbaf0" then
+				b:push("esi")
+				b:mov("esi", "ecx")
+				b:call(va(0x29b880))
+			elseif kind == "counterb880" then
+				b:sub("esp", 0x94)
+				b:push("esi")
+				b:mov("esi", "ecx")
+			else -- countersmpr
+				b:sub("esp", 0x10)
+				b:mov("eax", "esp", 0x18)
+				b:push("esi")
+				b:mov("esi", "ecx")
+			end
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "gotocheck" then
+			-- CheckEndOfGoto compare (record+4 vs resolved+0x54): pass/fail counters
+			-- at state+96/+97; operands dumped to state+88 (record handle) / +92 ([eax+0x54])
+			b:mov("edx", "ebp", 4)
+			b:mov_store_abs(state + 88, "edx")
+			b:mov("ecx", "eax", 0x54)
+			b:mov_store_abs(state + 92, "ecx")
+			b:raw("\x3B\x50\x54") -- cmp edx,[eax+0x54]
+			b:jz("gpass")
+			b:push("eax") -- fail counter (eax dead on both paths: back reloads)
+			b:movzx_abs("eax", state + 97)
+			b:inc("eax")
+			b:mov_abs_al(state + 97)
+			b:pop("eax")
+			b:jmp(va(0x295873)) -- original jne target
+			b:label("gpass")
+			b:push("eax")
+			b:movzx_abs("eax", state + 96)
+			b:inc("eax")
+			b:mov_abs_al(state + 96)
+			b:pop("eax")
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "gotohandler2" then
+			-- GOTO command handler (0x69e1b0): ecx=record, edx=agent, [esp+4]=skip flag.
+			-- When locked to an activator, rewrite record+4 (creature handle) to the
+			-- activator mid handle before the handler resolves it: the goto-list
+			-- append and the CheckEndOfGoto case15 compare then see the activator.
+			-- Saves: push eax/ecx/edx -> [esp]=edx [esp+4]=ecx(record) [esp+8]=eax, flag at [esp+0x10]
+			local gethandle = va(0x5a30) -- VA 0x405a30 (BaseObject_Z::GetHandle)
+			b:push("eax")
+			b:push("ecx")
+			b:push("edx")
+			b:movzx_abs("eax", state + 80) -- temp diagnostic: GOTO handler hits (flag==0 path counted below via hit-all)
+			b:inc("eax")
+			b:mov_abs_al(state + 80)
+			b:cmp_mem8("esp", 0x10, 0) -- skip flag: handler bails to cleanup when set
+			b:jne("gdone")
+			b:movzx_abs("eax", actvalid)
+			b:test_jz("eax", "gdone")
+			b:movzx_abs("eax", actlocked)
+			b:test_jz("eax", "gdone")
+			b:mov("eax", "esp", 4) -- record
+			b:lea("eax", "eax", 4)
+			b:push("eax")
+			b:mov_abs("ecx", hm)
+			b:call(getptr) -- eax = record creature
+			b:test_jz("eax", "gdone")
+			b:test_mem_jz("eax", 0x5C, 8, "gdone") -- player creature?
+			b:mov("edx", "eax", 0x128) -- stored player idx
+			b:movzx_abs("eax", actidx)
+			b:cmp_rr("eax", "edx")
+			b:jz("gdone") -- already the activator
+			b:cmpi_jcc("eax", 3, "ja", "gdone")
+			b:push("eax")
+			b:mov_abs("ecx", gd)
+			b:call(gmp) -- eax = activator mid
+			b:test_jz("eax", "gdone")
+			b:mov("ecx", "eax")
+			b:call(gethandle) -- eax = &handle storage
+			b:test_jz("eax", "gdone")
+			b:mov("eax", "eax", 0) -- activator mid handle value
+			b:mov("ecx", "esp", 4) -- record
+			b:mov_store("ecx", 4, "eax")
+			b:movzx_abs("eax", state + 81) -- temp diagnostic: record rewrites
+			b:inc("eax")
+			b:mov_abs_al(state + 81)
+			b:label("gdone")
+			b:pop("edx")
+			b:pop("ecx")
+			b:pop("eax")
+			b:cmp_mem8("esp", 4, 0) -- replicate cmp byte [esp+4],0 (flags for jne below)
+			b:push("esi")
+			b:mov("esi", "edx")
+			b:jne(va(0x29e208)) -- original jne target (phase!=0 cleanup)
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "handler0f" then
+			-- opcode 0xf handler (0x69dd60): ecx=record, edx=agent. Resolves
+			-- record+4 creature, appends its agent handle to the goto list and
+			-- issues the walk-to-node PCom command (flag=0) or the snap teleport
+			-- (flag=1). Rewrite record+4 to the activator mid when locked, same
+			-- as gotohandler2. Saves: [esp]=edx [esp+4]=ecx(record) [esp+8]=eax
+			local gethandle = va(0x5a30) -- VA 0x405a30 (BaseObject_Z::GetHandle)
+			b:push("eax")
+			b:push("ecx")
+			b:push("edx")
+			b:movzx_abs("eax", state + 113) -- temp diagnostic: handler0f hits
+			b:inc("eax")
+			b:mov_abs_al(state + 113)
+			b:movzx_abs("eax", actvalid)
+			b:test_jz("eax", "hdone")
+			b:movzx_abs("eax", actlocked)
+			b:test_jz("eax", "hdone")
+			b:mov("eax", "esp", 4) -- record
+			b:lea("eax", "eax", 4)
+			b:push("eax")
+			b:mov_abs("ecx", hm)
+			b:call(getptr) -- eax = record creature
+			b:test_jz("eax", "hdone")
+			b:test_mem_jz("eax", 0x5C, 8, "hdone") -- player creature?
+			b:mov("edx", "eax", 0x128) -- stored player idx
+			b:movzx_abs("eax", actidx)
+			b:cmp_rr("eax", "edx")
+			b:jz("hdone") -- already the activator
+			b:cmpi_jcc("eax", 3, "ja", "hdone")
+			b:push("eax")
+			b:mov_abs("ecx", gd)
+			b:call(gmp) -- eax = activator mid
+			b:test_jz("eax", "hdone")
+			b:mov("ecx", "eax")
+			b:call(gethandle) -- eax = &handle storage
+			b:test_jz("eax", "hdone")
+			b:mov("eax", "eax", 0) -- activator mid handle value
+			b:mov("ecx", "esp", 4) -- record
+			b:mov_store("ecx", 4, "eax")
+			b:movzx_abs("eax", state + 114) -- temp diagnostic: handler0f rewrites
+			b:inc("eax")
+			b:mov_abs_al(state + 114)
+			b:label("hdone")
+			b:pop("edx")
+			b:pop("ecx")
+			b:pop("eax")
+			b:push("ebp") -- replicate overwritten prologue
+			b:push("edi")
+			b:mov("edi", "ecx")
+			b:mov_abs("ecx", hm)
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "counternoninter" then
+			b:push("eax")
+			b:mov_store_abs(state + 104, "ecx") -- temp diagnostic: last NonInteractive agent
+			b:mov("eax", "esp", 8)
+			b:mov_abs_al(state + 108) -- temp diagnostic: args a1..a4 (entry [esp+4..0x10], +4 for the push)
+			b:mov("eax", "esp", 0xC)
+			b:mov_abs_al(state + 109)
+			b:mov("eax", "esp", 0x10)
+			b:mov_abs_al(state + 110)
+			b:mov("eax", "esp", 0x14)
+			b:mov_abs_al(state + 111)
+			b:movzx_abs("eax", s.ctr)
+			b:inc("eax")
+			b:mov_abs_al(s.ctr)
+			b:movzx_abs("eax", state + 112)
+			b:inc("eax")
+			b:mov_abs_al(state + 112)
+			b:pop("eax")
+			b:push("esi") -- replicate overwritten push esi / mov esi,ecx / call UpdateFastPtrs
+			b:mov("esi", "ecx")
+			b:call(va(0x1ed2b0))
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "countersend" then
+			b:push("eax")
+			b:movzx_abs("eax", s.ctr)
+			b:inc("eax")
+			b:mov_abs_al(s.ctr)
+			b:pop("eax")
+			b:raw("\x83\x3C\x11\x03") -- cmp dword [ecx+edx],3 (replicate; SIB form has no builder encoder)
+			b:raw("\x75\x1C") -- jne +0x1c -> 0x69d538 (original rel8 target)
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "counterhandler" then
+			b:push("eax")
+			b:mov_store_abs(state + 84, "esi") -- temp diagnostic: case15-block agent (this)
+			b:movzx_abs("eax", state + 82) -- temp diagnostic: case15-block entries
+			b:inc("eax")
+			b:mov_abs_al(state + 82)
+			b:pop("eax")
+			b:push_imm(0x77) -- replicate push 0x77 / mov ecx,esi / call FlushMessage
+			b:mov("ecx", "esi")
+			b:call(va(0x29090)) -- VA 0x429090 ABC_Agent::FlushMessage
+			b:mov("eax", "esi", 0x118) -- current record idx
+			b:mov("ecx", "eax")
+			b:raw("\xC1\xE1\x03") -- shl ecx,3
+			b:sub_rr("ecx", "eax") -- idx*7
+			b:mov("edx", "esi", 0x84) -- records base
+			b:lea_scaled("eax", "edx", "ecx", 4) -- &record
+			b:mov("eax", "eax", 0)
+			b:mov_store_abs(state + 124, "eax") -- temp diagnostic: last handler record type
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "interp" then
+			-- InterpNextCommand entry: retry record-handle rewrite until first hit
+			-- (record +4 handles are zero at Start, filled by setup during Start).
+			b:push("ebx") -- replicate overwritten push ebx / push esi / mov esi,ecx / xor bl,bl
+			b:push("esi")
+			b:mov("esi", "ecx")
+			b:xor("ebx", "ebx")
+			b:push("eax") -- temp diagnostic: InterpNextCommand entries
+			b:movzx_abs("eax", state + 115)
+			b:inc("eax")
+			b:mov_abs_al(state + 115)
+			b:pop("eax")
+			b:movzx_abs("eax", actvalid)
+			b:test_jz("eax", "skipall")
+			b:movzx_abs("eax", actlocked)
+			b:test_jz("eax", "skipall")
+			-- temp diagnostic dump: agent records opcodes + scripted subobject
+			-- handles (probe2: +0 agent, +4 count, +8 opcodes, +256 subs 16B each:
+			-- +0x30,+0x2c,+0x34 handles, +0x38 byte. Frame: push edi/edx/ecx/eax,
+			-- sub esp,20 -> scratch [esp]=i [esp+4]=count [esp+8]=rdst
+			-- [esp+12]=sdst [esp+16]=scripted; saved regs at esp+20..35)
+			b:push("eax") -- temp diagnostic: dump block entries (state+128)
+			b:movzx_abs("eax", state + 128)
+			b:inc("eax")
+			b:mov_abs_al(state + 128)
+			b:pop("eax")
+			b:mov_store_abs(probe2, "esi")
+			b:push("edi")
+			b:push("edx")
+			b:push("ecx")
+			b:push("eax")
+			b:sub("esp", 20)
+			b:mov("eax", "esi", 0x80)
+			b:raw("\xC1\xE8\x0E") -- shr eax,14 (record count)
+			b:mov_store_abs(probe2 + 4, "eax")
+			b:mov_store("esp", 4, "eax") -- count
+			b:xor("eax", "eax")
+			b:mov_store("esp", 0, "eax") -- i=0
+			b:mov_imm("eax", probe2 + 8)
+			b:mov_store("esp", 8, "eax") -- rdst
+			b:mov("edi", "esi", 0x84) -- records base
+			b:label("rdloop")
+			b:mov("eax", "esp", 0)
+			b:cmpi_jcc("eax", 240, "jae", "rddone")
+			b:mov("eax", "esp", 0)
+			b:mov("edx", "esp", 4)
+			b:cmp_rr("eax", "edx")
+			b:jae("rddone")
+			b:mov("eax", "edi", 0) -- opcode dword (low byte valid)
+			b:mov("ecx", "esp", 8)
+			b:mov_store("ecx", 0, "eax")
+			b:mov("eax", "esp", 8)
+			b:inc("eax")
+			b:mov_store("esp", 8, "eax")
+			b:add("edi", 0x1C)
+			b:mov("eax", "esp", 0)
+			b:inc("eax")
+			b:mov_store("esp", 0, "eax")
+			b:jmp("rdloop")
+			b:label("rddone")
+			b:lea("eax", "esi", 0x68)
+			b:push("eax")
+			b:mov_abs("ecx", hm)
+			b:call(getptr) -- eax = scripted object
+			b:test_jz("eax", "dskip")
+			b:mov_store("esp", 16, "eax") -- scripted
+			b:add("eax", 0x118)
+			b:mov("edi", "eax") -- &subobject[0]
+			b:mov_imm("eax", probe2 + 256)
+			b:mov_store("esp", 12, "eax") -- sdst
+			b:xor("eax", "eax") -- i=0
+			b:mov_store("esp", 0, "eax")
+			b:label("sdloop")
+			b:mov("eax", "esp", 0)
+			b:cmpi_jcc("eax", 16, "jae", "sddone")
+			b:mov("ecx", "esp", 12)
+			b:mov("eax", "edi", 0x30)
+			b:mov_store("ecx", 0, "eax")
+			b:mov("eax", "edi", 0x2C)
+			b:mov_store("ecx", 4, "eax")
+			b:mov("eax", "edi", 0x34)
+			b:mov_store("ecx", 8, "eax")
+			b:movzx("eax", "edi", 0x38)
+			b:mov_store("ecx", 12, "eax")
+			b:mov("eax", "esp", 12)
+			b:add("eax", 16)
+			b:mov_store("esp", 12, "eax")
+			b:add("edi", 0x3C)
+			b:mov("eax", "esp", 0)
+			b:inc("eax")
+			b:mov_store("esp", 0, "eax")
+			b:jmp("sdloop")
+			b:label("sddone")
+			b:label("dskip")
+			b:add("esp", 20)
+			b:pop("eax")
+			b:pop("ecx")
+			b:pop("edx")
+			b:pop("edi")
+			b:movzx_abs("eax", state + 75)
+			b:test_jnz("eax", "skipall")
+			b:push("eax")
+			b:push("ecx")
+			b:push("edx")
+			b:push("edi")
+			b:sub("esp", 44)
+			b:mov_store("esp", 32, "esi") -- agent
+			b:mov_abs("ecx", gd)
+			b:push_imm(0)
+			b:call(gmp)
+			b:mov_store("esp", 0, "eax") -- mid0
+			b:mov_abs("ecx", gd)
+			b:push_imm(1)
+			b:call(gmp)
+			b:mov_store("esp", 4, "eax") -- mid1
+			b:movzx_abs("eax", actidx)
+			b:test_jz("eax", "sel0")
+			b:mov("eax", "esp", 4)
+			b:mov_store("esp", 16, "eax")
+			b:jmp("seldone")
+			b:label("sel0")
+			b:mov("eax", "esp", 0)
+			b:mov_store("esp", 16, "eax")
+			b:label("seldone")
+			b:mov("ecx", "esp", 16)
+			b:test_jz("ecx", "h24z")
+			b:call(va(0x5a30)) -- GetHandle
+			b:test_jz("eax", "h24z")
+			b:mov("eax", "eax", 0)
+			b:mov_store("esp", 24, "eax") -- h_mid
+			b:jmp("h24d")
+			b:label("h24z")
+			b:xor("eax", "eax")
+			b:mov_store("esp", 24, "eax")
+			b:label("h24d")
+			b:mov("edi", "esp", 32)
+			b:mov("edi", "edi", 0x84) -- records base
+			b:mov("eax", "esp", 32)
+			b:mov("eax", "eax", 0x80)
+			b:raw("\xC1\xE8\x0E") -- shr eax,14
+			b:mov_store("esp", 40, "eax") -- count
+			b:xor("eax", "eax")
+			b:mov_store("esp", 36, "eax") -- i=0
+			b:label("rwloop")
+			b:mov("eax", "esp", 36)
+			b:mov("edx", "esp", 40)
+			b:cmp_rr("eax", "edx")
+			b:jae("rwdone")
+			b:cmp_mem_jcc("edi", 4, 0, "jz", "rwnext")
+			b:mov_abs("ecx", hm)
+			b:lea("eax", "edi", 4)
+			b:push("eax")
+			b:call(getptr)
+			b:test_jz("eax", "rwnext")
+			b:movzx_abs("edx", state + 74) -- temp diagnostic: dump first record creature
+			b:cmpi_jcc("edx", 1, "jz", "rwdumpdone")
+			b:mov_store_abs(state + 68, "eax")
+			b:mov("edx", "eax")
+			b:movzx("eax", "edx", 0x5C)
+			b:mov_abs_al(state + 72)
+			b:mov_abs("edx", state + 68)
+			b:mov("eax", "edx", 0x128)
+			b:mov_abs_al(state + 73)
+			b:mov_abs("eax", state + 68)
+			b:mov_store_abs_imm8(state + 74, 1)
+			b:label("rwdumpdone")
+			b:test_mem("eax", 0x5C, 8)
+			b:jz("rwnext")
+			b:mov("edx", "eax", 0x128)
+			b:movzx_abs("eax", actidx)
+			b:cmp_rr("eax", "edx")
+			b:jz("rwnext")
+			b:mov("eax", "esp", 24) -- h_mid
+			b:mov_store("edi", 4, "eax")
+			b:mov_store_abs_imm8(state + 75, 1) -- recdone latch
+			b:push("eax") -- temp diagnostic: record rewrite hit (state+58)
+			b:movzx_abs("eax", state + 58)
+			b:inc("eax")
+			b:mov_abs_al(state + 58)
+			b:pop("eax")
+			b:label("rwnext")
+			b:add("edi", 0x1C)
+			b:mov("eax", "esp", 36)
+			b:inc("eax")
+			b:mov_store("esp", 36, "eax")
+			b:jmp("rwloop")
+			b:label("rwdone")
+			b:add("esp", 44)
+			b:pop("edi")
+			b:pop("edx")
+			b:pop("ecx")
+			b:pop("eax")
+			b:label("skipall")
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "rewriteupd" then
+			-- RtcScripted_G::Update entry: once per locked RTC, rewrite stored track
+			-- creature handles (16 subobjects at this+0x118 stride 0x3c, +0x30 storage)
+			-- from player0 to the activator (mid or pawn type preserved). Scratch
+			-- frame after 4 pushes + sub 44: [esp]=mid0 [4]=mid1 [8]=pawn0 [12]=pawn1
+			-- [16]=actmid [20]=actpawn [24]=h_mid [28]=h_pawn [32]=base [36]=i [40]=creature
+			local gethandle = va(0x5a30) -- VA 0x405a30 (BaseObject_Z::GetHandle)
+			b:raw("\xD9\x44\x24\x04") -- fld [esp+4] (replicate, before any push)
+			b:sub("esp", 8)
+			b:push("ebp")
+			b:push("esi")
+			b:push("ecx")
+			b:raw("\xD9\x1C\x24") -- fstp [esp]
+			b:mov("esi", "ecx") -- esi = scripted this (replicate)
+			b:movzx_abs("eax", actvalid)
+			b:test_jz("eax", "skipall")
+			b:movzx_abs("eax", actlocked)
+			b:test_jz("eax", "skipall")
+			b:movzx_abs("eax", state + 7)
+			b:test_jnz("eax", "skipall")
+			b:push("eax")
+			b:push("ecx")
+			b:push("edx")
+			b:push("edi")
+			b:sub("esp", 44)
+			b:mov_store("esp", 32, "esi") -- base = scripted this
+			b:mov_abs("ecx", gd)
+			b:push_imm(0)
+			b:call(gmp)
+			b:mov_store("esp", 0, "eax") -- mid0
+			b:mov_abs("ecx", gd)
+			b:push_imm(1)
+			b:call(gmp)
+			b:mov_store("esp", 4, "eax") -- mid1
+			for slot = 0, 1 do
+				local ms, ps = slot * 4, 8 + slot * 4
+				b:mov("eax", "esp", ms)
+				b:test_jz("eax", "p" .. slot .. "z")
+				b:mov("eax", "eax", 0x84) -- agent ptr
+				b:test_jz("eax", "p" .. slot .. "z")
+				b:mov("eax", "eax", 0x4A4) -- pawn ptr
+				b:mov_store("esp", ps, "eax")
+				b:jmp("p" .. slot .. "d")
+				b:label("p" .. slot .. "z")
+				b:mov_store("esp", ps, "eax") -- eax==0 here on zero paths (mid/agent null); pawn may be partial, zero it below
+				b:xor("eax", "eax")
+				b:mov_store("esp", ps, "eax")
+				b:label("p" .. slot .. "d")
+			end
+			b:movzx_abs("eax", actidx)
+			b:test_jz("eax", "sel0")
+			b:mov("eax", "esp", 4)
+			b:mov_store("esp", 16, "eax")
+			b:mov("eax", "esp", 12)
+			b:mov_store("esp", 20, "eax")
+			b:jmp("seldone")
+			b:label("sel0")
+			b:mov("eax", "esp", 0)
+			b:mov_store("esp", 16, "eax")
+			b:mov("eax", "esp", 8)
+			b:mov_store("esp", 20, "eax")
+			b:label("seldone")
+			for _, hp in ipairs({ { 24, 16 }, { 28, 20 } }) do
+				local hs, ps = hp[1], hp[2]
+				b:mov("ecx", "esp", ps)
+				b:test_jz("ecx", "h" .. hs .. "z")
+				b:call(gethandle) -- eax = &handle storage
+				b:test_jz("eax", "h" .. hs .. "z")
+				b:mov("eax", "eax", 0)
+				b:mov_store("esp", hs, "eax")
+				b:jmp("h" .. hs .. "d")
+				b:label("h" .. hs .. "z")
+				b:xor("eax", "eax")
+				b:mov_store("esp", hs, "eax")
+				b:label("h" .. hs .. "d")
+			end
+			b:xor("eax", "eax")
+			b:mov_store("esp", 36, "eax") -- i = 0
+			b:mov("edi", "esp", 32)
+			b:add("edi", 0x118) -- &subobject[0]
+			b:label("loop")
+			b:mov("eax", "esp", 36)
+			b:cmpi_jcc("eax", 16, "jae", "loopdone")
+			b:cmp_mem_jcc("edi", 0x30, 0, "jz", "next") -- stored handle null?
+			b:mov_abs("ecx", hm)
+			b:lea("eax", "edi", 0x30)
+			b:push("eax")
+			b:call(getptr) -- eax = stored creature
+			b:test_jz("eax", "next")
+			b:mov_store("esp", 40, "eax") -- creature temp
+			b:movzx_abs("eax", state + 6) -- temp diagnostic: dump first stored creature once (state+6 done, +8 ptr, +12 flags5c, +13 idx128, +14 matchmid0, +15 matchpawn0)
+			b:cmpi_jcc("eax", 1, "jz", "dumpdone")
+			b:mov("eax", "esp", 40)
+			b:mov_store_abs(state + 8, "eax")
+			b:mov("edx", "esp", 40)
+			b:movzx("eax", "edx", 0x5C)
+			b:mov_abs_al(state + 12)
+			b:mov("edx", "esp", 40)
+			b:mov("eax", "edx", 0x128)
+			b:mov_abs_al(state + 13)
+			b:mov("edx", "esp", 0)
+			b:mov("eax", "esp", 40)
+			b:cmp_rr("eax", "edx")
+			b:jnz("nomid")
+			b:mov_store_abs_imm8(state + 14, 1)
+			b:label("nomid")
+			b:mov("edx", "esp", 8)
+			b:mov("eax", "esp", 40)
+			b:cmp_rr("eax", "edx")
+			b:jnz("nopawn")
+			b:mov_store_abs_imm8(state + 15, 1)
+			b:label("nopawn")
+			b:mov_store_abs_imm8(state + 6, 1)
+			b:label("dumpdone")
+			b:mov("edx", "esp", 40)
+			b:test_mem("edx", 0x5C, 8) -- player creature? (stored type is enumeration creature, not mid/pawn ptr)
+			b:jz("next")
+			b:mov("eax", "esp", 40)
+			b:mov("edx", "eax", 0x128) -- stored player idx
+			b:movzx_abs("eax", actidx)
+			b:cmp_rr("eax", "edx")
+			b:jz("next") -- already activator
+			b:mov("eax", "esp", 24) -- h_mid (activator mid handle; SP goto/track paths accept mid type)
+			b:mov_store("edi", 0x30, "eax")
+			b:mov_store_abs_imm8(state + 7, 1) -- rewritten latch: only on actual rewrite (handles may fill mid-RTC)
+			b:push("eax") -- temp diagnostic: track rewrite hit (state+59)
+			b:movzx_abs("eax", state + 59)
+			b:inc("eax")
+			b:mov_abs_al(state + 59)
+			b:pop("eax")
+			b:label("next")
+			b:add("edi", 0x3C)
+			b:mov("eax", "esp", 36)
+			b:inc("eax")
+			b:mov_store("esp", 36, "eax")
+			b:jmp("loop")
+			b:label("loopdone")
+			b:add("esp", 44)
+			b:pop("edi")
+			b:pop("edx")
+			b:pop("ecx")
+			b:pop("eax")
+			b:label("skipall")
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "tracksub" then
+			-- sub_69bb00 track mover: stored creature (subobj+0x30) resolved at RTC load.
+			-- When locked to an activator, substitute the activator mid for player
+			-- tracks (mid+0x84 == agent ptr, verified by probe dump; pawn+0x84 is
+			-- agent by construction of the original code). Non-player tracks untouched.
+			b:push("eax")
+			b:push("ecx")
+			b:push("edx")
+			b:push("edi") -- [esp]=edi,[esp+4]=edx,[esp+8]=ecx,[esp+0xC]=eax
+			b:mov_abs("ecx", hm)
+			b:push("edi")
+			b:call(getptr) -- eax = stored creature
+			b:mov_store("esp", 0xC, "eax") -- orig creature into saved-eax slot (null stays null)
+			b:test_jz("eax", "done")
+			b:test_mem_jz("eax", 0x5C, 8, "done") -- player flag
+			b:mov("edx", "eax", 0x128) -- stored creature player idx
+			b:movzx_abs("eax", actvalid)
+			b:test_jz("eax", "done")
+			b:movzx_abs("eax", actlocked)
+			b:test_jz("eax", "done")
+			b:movzx_abs("eax", actidx)
+			b:cmp_rr("eax", "edx")
+			b:jz("done") -- already the activator
+			b:movzx_abs("eax", actidx)
+			b:push("eax")
+			b:mov_abs("ecx", gd)
+			b:call(gmp) -- eax = activator mid
+			b:test_jz("eax", "done") -- null: keep orig (saved slot still holds stored creature... eax overwritten by call; restore below)
+			b:mov_store("esp", 0xC, "eax") -- substitute mid into saved-eax slot
+			b:label("done")
+			b:pop("edi")
+			b:pop("edx")
+			b:pop("ecx")
+			b:pop("eax") -- eax = desired creature
+			b:push("eax") -- temp diagnostic hit counter (zzrtcprobe)
+			b:movzx_abs("eax", s.ctr)
+			b:inc("eax")
+			b:mov_abs_al(s.ctr)
+			b:pop("eax")
+			b:mov_abs("ecx", hm) -- replicate site head only: site call already performed above (ret4-balanced); back expects post-call stack
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "camcell" then
+			-- camera cell resolve: entry eax=entity, cell=[entity+0x118] (&cameras[0]).
+			-- Push &cameras[actidx] while valid (covers running + EndRTC body; valid
+			-- clears at the epilogue cave), else the original cell. Site call replicated.
+			-- temp diagnostic counters: per-site byte at state+122/123/77/78, slot>0 at +79
+			local camctr = ({ camdrv = 122, startcam = 123, endcam1 = 77, endcam2 = 78 })[s[5]]
+			b:push("eax")
+			b:movzx_abs("eax", state + camctr)
+			b:inc("eax")
+			b:mov_abs_al(state + camctr)
+			b:pop("eax")
+			b:mov("edx", "eax", 0x118) -- cellptr
+			b:test_jz("edx", "pushorig")
+			b:movzx_abs("ecx", actvalid)
+			b:test_jz("ecx", "slot0")
+			b:movzx_abs("ecx", actidx)
+			b:cmpi_jcc("ecx", 3, "ja", "slot0")
+			b:jmp("slotok")
+			b:label("slot0")
+			b:xor("ecx", "ecx")
+			b:label("slotok")
+			b:test_jz("ecx", "lea1") -- temp diagnostic: slot>0 path taken
+			b:push("eax")
+			b:movzx_abs("eax", state + 79)
+			b:inc("eax")
+			b:mov_abs_al(state + 79)
+			b:pop("eax")
+			b:label("lea1")
+			b:lea_scaled("eax", "edx", "ecx", 4) -- &cameras[slot]
+			b:jmp("docall")
+			b:label("pushorig")
+			b:mov("eax", "edx") -- null cell: original semantics (push 0)
+			b:label("docall")
+			b:push("eax")
+			b:mov_abs("ecx", hm)
+			b:call(getptr)
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "endclear" then
+			-- EndRTC epilogue (pop edi/esi/ebp/ebx; add esp,8; ret 8): clear attribution
+			-- then replicate the epilogue itself (no jmp back; all EndRTC exits funnel here)
+			b:mov_store_abs_imm8(actvalid, 0)
+			b:mov_store_abs_imm8(actlocked, 0)
+			b:mov_store_abs_imm8(actarmed, 0)
+			b:mov_store_abs_imm8(state + 76, 0)
+			b:mov_store_abs_imm8(state + 7, 0)
+			b:mov_store_abs_imm8(state + 75, 0)
+			b:pop("edi")
+			b:pop("esi")
+			b:pop("ebp")
+			b:pop("ebx")
+			b:add("esp", 8)
+			b:ret(8)
+			return b:build()
+		elseif kind == "counterpp" then
+			-- temp diagnostic: PauseProtagonist entry (ecx=agent, [esp+4]=pause arg)
+			b:push("eax")
+			b:mov_store_abs(state + 100, "ecx")
+			b:mov("eax", "esp", 8)
+			b:mov_abs_al(state + 98) -- last pause arg (entry [esp+4], +4 for the push)
+			b:movzx_abs("eax", state + 99)
+			b:inc("eax")
+			b:mov_abs_al(state + 99)
+			b:pop("eax")
+			b:sub("esp", 8) -- replicate overwritten prologue
+			b:push("ebp")
+			b:push("esi")
+			b:push("edi")
+			b:mov_store("esp", 0x10, "ecx")
+			b:jmp(s[2])
+			return b:build()
+		elseif kind == "counterinter" then
+			-- temp diagnostic: StartMissionInteractiveState entry (ecx=agent, [esp+4]=arg)
+			b:push("eax")
+			b:mov_store_abs(state + 116, "ecx")
+			b:mov("eax", "esp", 8)
+			b:mov_abs_al(state + 120) -- last arg (entry [esp+4], +4 for the push)
+			b:movzx_abs("eax", state + 121)
+			b:inc("eax")
+			b:mov_abs_al(state + 121)
+			b:pop("eax")
+			b:push("esi") -- replicate overwritten push esi / mov esi,ecx / call UpdateFastPtrs
+			b:mov("esi", "ecx")
+			b:call(va(0x1ed2b0))
+			b:jmp(s[2])
+			return b:build()
+		end
+		-- push-form binds: replicate site prefix (eax consumers first), then idx push + call
+		b:mov_abs("ecx", gd)
+		if kind == "gflod" then
+			b:mov("ebp", "eax")
+			b:xor("ebx", "ebx")
+		elseif kind == "hmc" then
+			b:mov("edi", "eax")
+		elseif kind == "endsetup1" then
+			b:xor("ebp", "ebp")
+			b:mov("esi", "eax")
+		elseif kind == "v9a" then
+			b:xor("ebp", "ebp")
+		elseif kind == "v9b" then
+			b:mov("edi", "eax")
+			b:mov_store("esp", 0x18, "edi") -- orig stores at [esp+0x1c] after its push ebp (site esp-4); same absolute slot here
+		elseif kind == "upd1" then
+			b:push("ebx")
+			b:push("edi")
+		elseif kind == "upd2" then
+			b:push_imm(255)
+			b:push_imm(1)
+		end
+		emit_idx_push(b, defimm)
+		b:call(gmp)
+		b:push("eax") -- temp diagnostic: per-site hit counter (zzrtcprobe)
+		b:movzx_abs("eax", s.ctr)
+		b:inc("eax")
+		b:mov_abs_al(s.ctr)
+		b:pop("eax")
+		if kind == "classicclear" then
+			b:mov_store_abs_imm8(actvalid, 0) -- RTC ending: next RTC starts clean
+		end
+		b:jmp(s[2])
+		return b:build()
+	end
+
+	if not wmtk.mem.write_bytes(state, string.rep("\x00", 256)) then
+		warn("wmtk.rtctransitionfix: state init failed")
+		return false
+	end
+	wmtk.mem.write_bytes(probe2, string.rep("\x00", 1024)) -- temp diagnostic dump block (zero-init page anyway)
+	for i, s in ipairs(sites) do
+		s.ctr = state + 16 + (i - 1) -- temp diagnostic hit counters (zzrtcprobe)
+		local cavesz = (s[6] == "rewriteupd" or s[6] == "lockstart" or s[6] == "interp") and 768 or ((string.sub(s[6], 1, 5) == "store" or s[6] == "tracksub" or s[6] == "gotohandler2" or s[6] == "handler0f") and 256 or 192)
+		if not cave_patch("rtctransition_" .. s[5], s[1], s[3], s[4], cavesz, function(cave)
+			return build_code(s, cave)
+		end) then
+			warn("wmtk.rtctransitionfix: cave failed (%s)", s[5])
+			return false
+		end
+	end
+	wmtk.log.debug("wmtk.rtctransitionfix: patched state=0x%X", state)
+	wmtk.patches.rtc_state = state -- actidx/actvalid bytes, console-readable for capture checks
+	wmtk.patches.rtc_probe2 = probe2 -- temp diagnostic dump block (zzrtcprobe)
+	mark("rtctransition")
+	return true
+end
+
 function wmtk.hooks.on_init()
 	-- Engine crash patches are defined by mods/patches.lua and applied here
 	-- once the engine globals exist. Each patch verifies the site bytes first
-	for _, name in ipairs({ "sound", "camera", "gameclip", "mission", "copyblock", "handle130", "fpv", "missiontemplates", "health", "nrjshared", "nrjhud", "allbreak", "p2panels", "camgates" }) do
+	for _, name in ipairs({ "sound", "camera", "gameclip", "mission", "copyblock", "handle130", "fpv", "missiontemplates", "health", "nrjshared", "nrjhud", "allbreak", "p2panels", "camgates", "leveltransition", "rtctransition" }) do
 		local fn = M[name]
 		if type(fn) == "function" then
 			local ok, res = pcall(fn)

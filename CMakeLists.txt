@@ -66,12 +66,13 @@ add_library(wmtk SHARED
   src/lua/bind.cpp
   src/lua/bind_impl.cpp
   src/patch_asm.cpp
+  src/trace.cpp
   src/lua/imgui_bind.cpp
   src/dinput8.def
 )
 set_target_properties(wmtk PROPERTIES OUTPUT_NAME "dinput8" PREFIX "")
 target_include_directories(wmtk PRIVATE src)
-target_link_libraries(wmtk PUBLIC imgui spdlog libluajit sol2 DXSDK backward d3d9 dinput8 xinput dbghelp dwmapi)
+target_link_libraries(wmtk PUBLIC imgui spdlog libluajit sol2 DXSDK backward d3d9 dinput8 xinput dbghelp dwmapi zstd)
 
 # Regenerate wmtk.d.lua (EmmyLua/LuaLS annotations) whenever the binding
 # sources or the generator change.

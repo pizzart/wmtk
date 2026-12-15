@@ -30,6 +30,7 @@
 #include "hooks_internal.h"
 #include "mem.h"
 #include "patch_asm.h"
+#include "trace.h"
 
 using std::string;
 
@@ -420,6 +421,7 @@ bool install() {
 }
 
 void shutdown() {
+  trace::stop(); // close zstd frame cleanly on process exit (no-op if idle)
   wmtk_shutdown();
   // Best effort: restore WndProc if we still own it
   if (g_orig_wndproc != nullptr && g_orig_wndproc_owner != nullptr) {

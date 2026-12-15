@@ -56,6 +56,27 @@ function wmtk.get_position(slot) end
 ---@return any
 function wmtk.hwnd() end
 
+--- Most recent Lua console line (nil before the first one), remembered
+--- in memory only. write_last is the sole writer of snip "last":
+--- stores that line under an optional name (default "last"), returns
+--- path or nil. load_last executes snip "last"
+---@return any
+function wmtk.last_command() end
+
+---@return any
+function wmtk.ll() end
+
+---@return any
+function wmtk.load_last() end
+
+---@param name string
+---@return any
+function wmtk.load_snip(name) end
+
+---@param name string
+---@return any
+function wmtk.ls(name) end
+
 ---@return boolean
 function wmtk.overlay_open() end
 
@@ -69,10 +90,6 @@ function wmtk.player_count() end
 ---@return number
 function wmtk.ptr(name) end
 
----@param name string
----@return any
-function wmtk.read_snippet(name) end
-
 --- destroy the HUD dialog lists ("RemoveAllDialogs")
 ---@return number
 function wmtk.remove_all_dialogs() end
@@ -84,14 +101,10 @@ function wmtk.remove_all_dialogs() end
 ---@return any
 function wmtk.resolve_handle(h) end
 
----@param name string
+--- Snippet store under <exe dir>/.wmtk/snips: write arbitrary text by name,
+--- load it back executing it when valid Lua (else returns the text)
 ---@return any
-function wmtk.rs(name) end
-
---- Snippet store under <exe dir>/.wmtk: write arbitrary text by name,
---- read it back executing it when valid Lua (else returns the text)
----@return any
-function wmtk.snippet_dir() end
+function wmtk.snip_dir() end
 
 --- Teleport via native engine function
 --- slot: 0-based player index, nil = all. set_spawn: dest becomes the
@@ -108,10 +121,18 @@ function wmtk.teleport(x, y, z, slot, set_spawn) end
 ---@return boolean
 function wmtk.test_log(msg) end
 
+---@param name string|nil
+---@return any
+function wmtk.wl(name) end
+
+---@param name string|nil
+---@return any
+function wmtk.write_last(name) end
+
 ---@param name string
 ---@param text string
 ---@return any
-function wmtk.write_snippet(name, text) end
+function wmtk.write_snip(name, text) end
 
 --- Short aliases for console use
 ---@param name string

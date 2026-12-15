@@ -50,24 +50,44 @@ inline constexpr LuaSignature kLuaSignatures[] = {
         "wmtk.debug_player(slot: number) -> any",
     },
     {
-        "wmtk.snippet_dir",
-        "wmtk.snippet_dir() -> any",
+        "wmtk.snip_dir",
+        "wmtk.snip_dir() -> any",
     },
     {
-        "wmtk.write_snippet",
-        "wmtk.write_snippet(name: string, text: string) -> any",
+        "wmtk.write_snip",
+        "wmtk.write_snip(name: string, text: string) -> any",
     },
     {
-        "wmtk.read_snippet",
-        "wmtk.read_snippet(name: string) -> any",
+        "wmtk.load_snip",
+        "wmtk.load_snip(name: string) -> any",
     },
     {
         "wmtk.ws",
         "wmtk.ws(name: string, text: string) -> any",
     },
     {
-        "wmtk.rs",
-        "wmtk.rs(name: string) -> any",
+        "wmtk.ls",
+        "wmtk.ls(name: string) -> any",
+    },
+    {
+        "wmtk.last_command",
+        "wmtk.last_command() -> any",
+    },
+    {
+        "wmtk.write_last",
+        "wmtk.write_last(name: string|nil) -> any",
+    },
+    {
+        "wmtk.wl",
+        "wmtk.wl(name: string|nil) -> any",
+    },
+    {
+        "wmtk.load_last",
+        "wmtk.load_last() -> any",
+    },
+    {
+        "wmtk.ll",
+        "wmtk.ll() -> any",
     },
     {
         "wmtk.overlay_open",
@@ -1150,16 +1170,8 @@ inline constexpr LuaSignature kLuaSignatures[] = {
         "dbg.hexdump(addr: any, n: any)",
     },
     {
-        "dbg.write_snippet",
-        "dbg.write_snippet(name: any, text: any)",
-    },
-    {
-        "dbg.read_snippet",
-        "dbg.read_snippet(name: any)",
-    },
-    {
-        "dbg.snippet_dir",
-        "dbg.snippet_dir()",
+        "wmtk.hooks.on_frame",
+        "wmtk.hooks.on_frame()",
     },
 };
 

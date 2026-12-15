@@ -19,6 +19,9 @@ add_subdirectory(sol2 EXCLUDE_FROM_ALL SYSTEM)
 # LuaJIT
 add_subdirectory(LuaJIT EXCLUDE_FROM_ALL SYSTEM)
 
+# zstd (vendored single-file amalgamation, see zstd/CMakeLists.txt)
+add_subdirectory(zstd EXCLUDE_FROM_ALL SYSTEM)
+
 # spdlog
 set(SPDLOG_WCHAR_TO_UTF8_SUPPORT ON CACHE BOOL "" FORCE)
 add_subdirectory(spdlog EXCLUDE_FROM_ALL SYSTEM)
