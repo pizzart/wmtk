@@ -22,6 +22,7 @@
 #include "hooks/hooks.h"
 #include "imgui_bind.h"
 #include "mem.h"
+#include "mixin.h"
 #include "patch_asm.h"
 
 using std::string;
@@ -55,9 +56,14 @@ void register_all(sol::state &lua) {
   // executes a command through the console interpreter (Console_Z::PushCommand)
   wmtk.set_function("exec_console",
                     [](const char *cmd) { return exec_console_command(cmd); });
-  // destroy the HUD dialog lists ("RemoveAllDialogs")
+  // close all visible menu dialog windows through the engine's normal
+  // state transition (safe; never frees dialog objects)
   wmtk.set_function("remove_all_dialogs",
-                    []() { return clear_dialog_agents(); });
+                    []() { return close_menu_dialogs(); });
+  wmtk.set_function("close_menu_dialogs",
+                    []() { return close_menu_dialogs(); });
+  // number of drawn menu dialogs (poll after close_menu_dialogs)
+  wmtk.set_function("menu_dialog_count", []() { return menu_dialog_count(); });
   wmtk.set_function("engine_ready", []() { return we::engine_ready(); });
   // Number of active players in the current level (engine
   // ScriptManager_G::GetNbPlayer) NOTE: split_mgr+0x18>>14 is the *world*
@@ -293,6 +299,10 @@ void register_all(sol::state &lua) {
 
   // --- patch encoders (patch_asm.cpp)
   patch_asm::register_all(lua);
+
+  // --- mixin library (src/mixin.cpp) + C patch handlers (mods/*.cpp)
+  patches_mixin::register_handlers();
+  mixin::register_all(lua);
 
   // --- deferred coroutines
   auto thr = lua.create_table();

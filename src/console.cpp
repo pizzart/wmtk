@@ -172,12 +172,13 @@ void wmtk_imgui_init() {
   io.IniFilename = ".wmtk\\conf\\imgui.ini";
   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
   io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
-  io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
   // Window moves from the title bar only: dragging on empty space (log
   // text is not an item) must reach drag-selection, not window move
   io.ConfigWindowsMoveFromTitleBarOnly = true;
 
+  ImGuiStyle &style = ImGui::GetStyle();
   ImGui::StyleColorsDark();
+  style.FontSizeBase = 14.0f;
 
   ImGui_ImplWin32_Init(we::g_hwnd);
   ImGui_ImplDX9_Init(static_cast<IDirect3DDevice9 *>(we::g_d3d_device));
@@ -1047,6 +1048,8 @@ struct Console {
       ImGui::Checkbox("Log TSC Commands", &g_log_tsc_commands);
       {
         bool consume = wmtk_hooks::consume_input();
+        ImGui::SetNextItemShortcut(ImGuiMod_Ctrl | ImGuiKey_I,
+                                   ImGuiInputFlags_Tooltip);
         if (ImGui::Checkbox("Consume Input", &consume))
           wmtk_hooks::set_consume_input(consume);
       }
@@ -1082,7 +1085,7 @@ struct Console {
     ImGui::Separator();
 
     ImGui::SameLine();
-    Filter.Draw("Filter (\"incl,-excl\") (\"error\")", 180);
+    Filter.Draw("Filter", 180);
     ImGui::Separator();
 
     // Reserve enough left-over height for 1 separator + 1 input text
@@ -1272,7 +1275,7 @@ struct Console {
           ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
           ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
           ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoFocusOnAppearing |
-          ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoDocking;
+          ImGuiWindowFlags_NoBringToFrontOnFocus;
       ImGui::SetNextWindowPos(popup_owner->CompletionPos);
       const float line_h = ImGui::GetTextLineHeightWithSpacing();
       const int shown =
@@ -1390,9 +1393,6 @@ void wmtk_imgui_frame(bool scripts_loaded) {
   ImGui_ImplWin32_NewFrame();
   poll_imgui_mouse();
   ImGui::NewFrame();
-
-  ImGui::DockSpaceOverViewport(0, nullptr,
-                               ImGuiDockNodeFlags_PassthruCentralNode);
 
   if (g_show_overlay) {
     static Console console;

@@ -12,7 +12,8 @@
 namespace wmtk_bind {
 
 uintptr_t named_addr(const char *name);
-int clear_dialog_agents();
+int close_menu_dialogs();
+int menu_dialog_count();
 std::string current_world_impl();
 bool world_is_active();
 int player_count_impl();

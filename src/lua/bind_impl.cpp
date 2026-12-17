@@ -31,65 +31,215 @@ uintptr_t named_addr(const char *name) {
   return addr_of(we::at(e->va));
 }
 
-// --- Dialog cleanup
-// HUD dialogs cache level handles that teardown invalidates; their update
-// then copies through null (sub_704e30 REP MOVSD from this+4). Destroy the
-// lists first (as the pause-menu path does) by walking the level handle
-// table (level+0x8, 0x10-byte entries) for agents whose vfunc_19 slot
-// (0x4c) is a known dialog-clear vfunc
+uint32_t find_player_mid(int slot0, uintptr_t *world_out);
 
-constexpr uintptr_t kDialogAgentVfuncs[] = {
-    0x632430, // BaseInGameDatas_G::vfunc_19
-    0x6384d0, // FrontGlobalInGameData_G::vfunc_19 (resGIGD.tsc)
-    0x638d50, // InGamePlayer_G::vfunc_19 (ResGame.tsc HUD)
-    0x706ac0, // MenuManager_G::vfunc_19 (menus)
-};
+// --- Menu dialogs
+// Close visible menu dialog windows through the engine's normal state
+// transition (Dialog_G::ChangeState(dialog, 2), the same path used by
+// DialogMenu_G::CloseDialog's non-alert branch). Never free dialog objects:
+// HUD dialogs live in persistent manager arrays and engine code dereferences
+// them later (e.g. PlayerSaveStruct_G::ResetForChapter -> UnlockAbility
+// resolves igp dialog 4 and crashes on null after destructive teardown)
 
-bool is_dialog_agent(void *obj) {
-  if (!region_ok(obj, 0xa0))
-    return false;
-  auto *vt = *reinterpret_cast<uintptr_t *const *>(obj);
-  if (vt == nullptr || !region_ok(vt, 0x50))
-    return false;
-  const uintptr_t slot = vt[0x4c / 4];
-  for (uintptr_t v : kDialogAgentVfuncs)
-    if (slot == addr_of(we::at(v)))
-      return true;
-  return false;
+constexpr uintptr_t kMenuManagerUnregVa =
+    0x706ac0; // MenuManager_G::UnRegisterFromGame
+constexpr uintptr_t kMaxMenuDialogs = 512;
+
+typedef void *GetDialogImpl(void *mgr, int index) WMTK_THISCALL;
+typedef void ChangeDialogStateImpl(void *dialog, int state) WMTK_THISCALL;
+typedef uint8_t DialogIsToBeDrawnImpl(void *dialog) WMTK_THISCALL;
+
+template <typename Fn> Fn resolve_fn(const char *name) {
+  if (!we::resolve_exe_module())
+    return nullptr;
+  uintptr_t pref = we::resolve_named_va(name);
+  if (pref == 0)
+    return nullptr;
+  return reinterpret_cast<Fn>(we::at(pref));
 }
 
-int clear_dialog_agents() {
-  void *lvl = we::level();
-  if (lvl == nullptr || we::clear_agent_dialogs == nullptr)
-    return 0;
+void *resolve_game_object(uintptr_t gd_off) {
+  void *gd = we::game_data();
+  if (gd == nullptr || we::level() == nullptr || we::resolve_handle == nullptr)
+    return nullptr;
+  uint32_t handle = 0;
+  if (!mem_read(addr_of(gd) + gd_off, handle) || handle == 0)
+    return nullptr;
+  uint32_t obj = we::resolve_handle(we::level(), &handle);
+  return reinterpret_cast<void *>(static_cast<uintptr_t>(obj));
+}
 
-  auto *tbl = *byte_at<uint8_t *>(lvl, 0x8);
-  if (tbl == nullptr)
-    return 0;
+bool is_menu_manager(void *obj) {
+  if (obj == nullptr || !region_ok(obj, 0x1444))
+    return false;
+  uintptr_t vt = *reinterpret_cast<uintptr_t *>(obj);
+  if (vt == 0 || !region_ok(ptr_at<const void>(vt), 0x50))
+    return false;
+  return *ptr_at<const uintptr_t>(vt + 0x4c) ==
+         addr_of(we::at(kMenuManagerUnregVa));
+}
 
-  int cleared = 0;
-  for (uint32_t slot = 1; slot < 0x2000; ++slot) {
-    uint8_t *e = tbl + slot * 0x10;
-    if (!region_ok(e, 0x10))
-      break;
-    const uint8_t tag = e[0];
-    if (tag == 0)
-      continue; // free slot
-    const uint8_t flags = e[1];
-    const uint16_t fw = *byte_at<uint16_t>(e, 0xe);
-    if (fw < 0x8000 && (flags & 3) >= 2)
-      continue; // engine slow-resolve path, entry+4 is not the object
-    void *obj = *byte_at<void *>(e, 4);
-    if (!is_dialog_agent(obj))
-      continue;
-    const uint32_t before = *byte_at<uint32_t>(obj, 0x98) >> 14;
-    we::clear_agent_dialogs(obj);
-    const uint32_t after = *byte_at<uint32_t>(obj, 0x98) >> 14;
-    SPDLOG_INFO("wmtk.clear_dialogs: slot=0x{:X} obj=0x{:08X} dialogs {} -> {}",
-                slot, static_cast<unsigned>(addr_of(obj)), before, after);
-    ++cleared;
+void collect_menu_managers(std::vector<void *> &out) {
+  auto add = [&](void *mgr) {
+    if (!is_menu_manager(mgr))
+      return;
+    for (void *seen : out)
+      if (seen == mgr)
+        return;
+    out.push_back(mgr);
+  };
+
+  void *gd = we::game_data();
+  if (gd == nullptr)
+    return;
+  uint32_t packed = 0, arr = 0;
+  if (mem_read(addr_of(gd) + 0x2d8, packed) &&
+      mem_read(addr_of(gd) + 0x2dc, arr)) {
+    uint32_t count = packed >> 14;
+    if (count > 64)
+      count = 64;
+    if (arr != 0 && count != 0 &&
+        region_ok(ptr_at<const void>(arr), count * 4)) {
+      for (uint32_t i = 0; i < count; ++i) {
+        uint32_t handle = *ptr_at<const uint32_t>(arr + i * 4);
+        if (handle == 0 || we::level() == nullptr ||
+            we::resolve_handle == nullptr)
+          continue;
+        void *agent = reinterpret_cast<void *>(
+            static_cast<uintptr_t>(we::resolve_handle(we::level(), &handle)));
+        if (agent == nullptr || !region_ok(agent, 0x70))
+          continue;
+        uint32_t mgr_handle = 0;
+        if (!mem_read(addr_of(agent) + 0x6c, mgr_handle) || mgr_handle == 0)
+          continue;
+        void *mgr = reinterpret_cast<void *>(static_cast<uintptr_t>(
+            we::resolve_handle(we::level(), &mgr_handle)));
+        add(mgr);
+      }
+    }
   }
-  return cleared;
+  add(resolve_game_object(0x400));
+}
+
+void *menu_dialog_at(void *mgr, uint32_t index, uint32_t count) {
+  if (index >= count || index >= kMaxMenuDialogs)
+    return nullptr;
+  uint32_t arr = 0;
+  if (!mem_read(addr_of(mgr) + 0x9c, arr) || arr == 0 ||
+      !region_ok(ptr_at<const void>(arr), count * 4))
+    return nullptr;
+  uint32_t ptr = 0;
+  if (!mem_read(arr + index * 4, ptr) || ptr == 0 ||
+      !region_ok(ptr_at<const void>(ptr), 0xa0))
+    return nullptr;
+  return reinterpret_cast<void *>(static_cast<uintptr_t>(ptr));
+}
+
+bool menu_manager_count(void *mgr, uint32_t &count) {
+  count = 0;
+  uint32_t packed = 0, arr = 0;
+  if (!mem_read(addr_of(mgr) + 0x98, packed) ||
+      !mem_read(addr_of(mgr) + 0x9c, arr))
+    return false;
+  count = packed >> 14;
+  if (count > kMaxMenuDialogs)
+    return false;
+  if (count != 0 &&
+      (arr == 0 || !region_ok(ptr_at<const void>(arr), count * 4)))
+    return false;
+  return true;
+}
+
+void resume_after_dialog_close(void *mgr) {
+  mem_write<uint8_t>(addr_of(mgr) + 0x13f9, 1);
+  mem_write<uint8_t>(addr_of(mgr) + 0x12a0, 0);
+
+  auto change_state =
+      resolve_fn<ChangeDialogStateImpl *>("Dialog_G::ChangeState");
+  if (change_state != nullptr) {
+    void *gdmgr = resolve_game_object(0x400);
+    if (gdmgr != nullptr && region_ok(gdmgr, 0xa0)) {
+      uint32_t count = 0;
+      if (menu_manager_count(gdmgr, count) && count > 1) {
+        void *dialog1 = menu_dialog_at(gdmgr, 1, count);
+        if (dialog1 != nullptr)
+          change_state(dialog1, 4);
+      }
+    }
+  }
+
+  uint32_t mid = find_player_mid(0, nullptr);
+  if (mid != 0) {
+    uint32_t agent = 0;
+    if (mem_read(mid + 0x84, agent) && agent != 0 &&
+        region_ok(ptr_at<const void>(agent), 0xd84))
+      mem_write<uint8_t>(agent + 0xd80, 1);
+  }
+}
+
+int close_menu_dialogs() {
+  auto change_state =
+      resolve_fn<ChangeDialogStateImpl *>("Dialog_G::ChangeState");
+  auto is_to_be_drawn =
+      resolve_fn<DialogIsToBeDrawnImpl *>("Dialog_G::IsToBeDrawn");
+  if (change_state == nullptr)
+    return 0;
+
+  std::vector<void *> managers;
+  collect_menu_managers(managers);
+  int closed = 0;
+  for (void *mgr : managers) {
+    uint32_t count = 0;
+    if (!menu_manager_count(mgr, count))
+      continue;
+    bool touched = false;
+    for (uint32_t i = 0; i < count; ++i) {
+      void *dialog = menu_dialog_at(mgr, i, count);
+      if (dialog == nullptr)
+        continue;
+      uint32_t state = 0;
+      if (!mem_read(addr_of(dialog) + 0x44, state))
+        continue;
+      bool drawn = is_to_be_drawn != nullptr ? is_to_be_drawn(dialog) != 0
+                                             : (state != 0 && state != 7);
+      if (!drawn)
+        continue;
+      touched = true;
+      if (state != 2) {
+        change_state(dialog, 2);
+        ++closed;
+      }
+    }
+    if (touched)
+      resume_after_dialog_close(mgr);
+  }
+  return closed;
+}
+
+int menu_dialog_count() {
+  auto is_to_be_drawn =
+      resolve_fn<DialogIsToBeDrawnImpl *>("Dialog_G::IsToBeDrawn");
+  std::vector<void *> managers;
+  collect_menu_managers(managers);
+  int drawn = 0;
+  for (void *mgr : managers) {
+    uint32_t count = 0;
+    if (!menu_manager_count(mgr, count))
+      continue;
+    for (uint32_t i = 0; i < count; ++i) {
+      void *dialog = menu_dialog_at(mgr, i, count);
+      if (dialog == nullptr)
+        continue;
+      uint32_t state = 0;
+      if (!mem_read(addr_of(dialog) + 0x44, state))
+        continue;
+      bool active = is_to_be_drawn != nullptr ? is_to_be_drawn(dialog) != 0
+                                              : (state != 0 && state != 7);
+      if (active)
+        ++drawn;
+    }
+  }
+  return drawn;
 }
 
 // --- World detection

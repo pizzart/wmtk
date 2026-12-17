@@ -138,6 +138,35 @@ void wmtk_dump_stack(HANDLE hThread, DWORD tid, CONTEXT *ctx, int max_frames) {
 LONG WINAPI wmtk_unhandled_filter(EXCEPTION_POINTERS *ep) {
   auto *er = ep->ExceptionRecord;
   auto *c = ep->ContextRecord;
+  uint16_t old_cw = 0, old_sw = 0;
+  uint32_t old_mx = 0;
+  uint8_t old_env[28]{};
+  __asm__ volatile("fnstcw %0" : "=m"(old_cw));
+  __asm__ volatile("fnstsw %0" : "=m"(old_sw));
+  __asm__ volatile("stmxcsr %0" : "=m"(old_mx));
+  __asm__ volatile("fnstenv %0" : "=m"(old_env));
+  uint16_t old_tag = 0;
+  std::memcpy(&old_tag, old_env + 8, 2);
+  uint16_t mask_cw = 0x027f;
+  uint32_t mask_mx = 0x1f80;
+  __asm__ volatile("fldcw %0" : : "m"(mask_cw));
+  __asm__ volatile("ldmxcsr %0" : : "m"(mask_mx));
+  uint32_t ei0 = 0, ei1 = 0, ei2 = 0, ei3 = 0;
+  if (er->NumberParameters > 0)
+    ei0 = static_cast<uint32_t>(er->ExceptionInformation[0]);
+  if (er->NumberParameters > 1)
+    ei1 = static_cast<uint32_t>(er->ExceptionInformation[1]);
+  if (er->NumberParameters > 2)
+    ei2 = static_cast<uint32_t>(er->ExceptionInformation[2]);
+  if (er->NumberParameters > 3)
+    ei3 = static_cast<uint32_t>(er->ExceptionInformation[3]);
+  SPDLOG_CRITICAL("wmtk: EXC FPU cw=0x{:04X} sw=0x{:04X} top={} tag=0x{:04X} "
+                  "mxcsr=0x{:08X} exccode=0x{:08X} nparams={} "
+                  "info=0x{:X},0x{:X},0x{:X},0x{:X}",
+                  old_cw, old_sw, (old_sw >> 11) & 7, old_tag, old_mx,
+                  static_cast<unsigned>(er->ExceptionCode),
+                  static_cast<unsigned>(er->NumberParameters), ei0, ei1, ei2,
+                  ei3);
   SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME);
   SymInitialize(GetCurrentProcess(), nullptr, TRUE);
 
@@ -156,9 +185,8 @@ LONG WINAPI wmtk_unhandled_filter(EXCEPTION_POINTERS *ep) {
       "wmtk: UNHANDLED exception code=0x{:08X} addr={} "
       "eip=0x{:08X} eax=0x{:08X} ebx=0x{:08X} ecx=0x{:08X} edx=0x{:08X} "
       "esi=0x{:08X} edi=0x{:08X} ebp=0x{:08X} esp=0x{:08X}",
-      er->ExceptionCode, where,
-      static_cast<unsigned>(addr_of(er->ExceptionAddress)), c->Eip, c->Eax,
-      c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
+      er->ExceptionCode, where, c->Eip, c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi,
+      c->Edi, c->Ebp, c->Esp);
   SPDLOG_CRITICAL("wmtk: faulting stack:");
   CONTEXT ctx = *c;
   wmtk_dump_stack(GetCurrentThread(), GetCurrentThreadId(), &ctx, 48);
@@ -787,6 +815,29 @@ void lua_frame_tick(double dt) {
   call_lua("on_frame", dt);
   wmtk_bind::tick_deferred(theLua());
   wmtk_bind::tick_teleport();
+  {
+    static uint16_t last_cw = 0x027f;
+    static uint16_t last_top = 0;
+    static uint32_t last_mx = 0x1f80;
+    uint16_t cw = 0, sw = 0;
+    uint32_t mx = 0;
+    uint8_t env[28]{};
+    __asm__ volatile("fnstcw %0" : "=m"(cw));
+    __asm__ volatile("fnstsw %0" : "=m"(sw));
+    __asm__ volatile("stmxcsr %0" : "=m"(mx));
+    __asm__ volatile("fnstenv %0" : "=m"(env));
+    uint16_t tag = 0;
+    std::memcpy(&tag, env + 8, 2);
+    uint16_t top = (sw >> 11) & 7;
+    if (cw != last_cw || top != last_top || mx != last_mx || tag != 0xFFFF) {
+      SPDLOG_DEBUG("wmtk: FPU after frame cw=0x{:04X} sw=0x{:04X} "
+                   "tag=0x{:04X} top={} mxcsr=0x{:08X}",
+                   cw, sw, tag, top, mx);
+      last_cw = cw;
+      last_top = top;
+      last_mx = mx;
+    }
+  }
 
   // Drain observed TSC commands (capped per frame) into the log + on_command
   // hook

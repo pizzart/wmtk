@@ -171,7 +171,7 @@ const std::unordered_map<string, ImGuiKey> &key_names() {
     add("mod_alt", ImGuiMod_Alt);
     add("mod_super", ImGuiMod_Super);
     add("count", ImGuiKey_COUNT);
-    add("mod_shortcut", ImGuiMod_Shortcut);
+    add("mod_shortcut", ImGuiMod_Ctrl);
     add("mod_mask", ImGuiMod_Mask_);
     return t;
   }();
@@ -290,7 +290,7 @@ void register_all(sol::state &lua) {
                         sol::optional<int> flags) {
         if (!ui_ready())
           return false;
-        ImGuiChildFlags cf = border.value_or(false) ? ImGuiChildFlags_Border
+        ImGuiChildFlags cf = border.value_or(false) ? ImGuiChildFlags_Borders
                                                     : ImGuiChildFlags_None;
         return ImGui::BeginChild(
             id.as<string>().c_str(),
@@ -1183,16 +1183,12 @@ void register_all(sol::state &lua) {
   col["nav_windowing_dim_bg"] = ImGuiCol_NavWindowingDimBg;
   col["nav_windowing_highlight"] = ImGuiCol_NavWindowingHighlight;
   col["modal_window_dim_bg"] = ImGuiCol_ModalWindowDimBg;
-  col["dock_space_bg"] = ImGuiCol_DockingEmptyBg;
-  col["dock_space_preview"] = ImGuiCol_DockingPreview;
   col["input_text_cursor"] = ImGuiCol_InputTextCursor;
   col["tab_selected"] = ImGuiCol_TabSelected;
   col["tab_selected_overline"] = ImGuiCol_TabSelectedOverline;
   col["tab_dimmed"] = ImGuiCol_TabDimmed;
   col["tab_dimmed_selected"] = ImGuiCol_TabDimmedSelected;
   col["tab_dimmed_selected_overline"] = ImGuiCol_TabDimmedSelectedOverline;
-  col["docking_preview"] = ImGuiCol_DockingPreview;
-  col["docking_empty_bg"] = ImGuiCol_DockingEmptyBg;
   col["tree_lines"] = ImGuiCol_TreeLines;
   col["count"] = ImGuiCol_COUNT;
   col["nav_highlight"] = ImGuiCol_NavHighlight;
@@ -1227,7 +1223,6 @@ void register_all(sol::state &lua) {
   sv["separator_text_border_size"] = ImGuiStyleVar_SeparatorTextBorderSize;
   sv["separator_text_align"] = ImGuiStyleVar_SeparatorTextAlign;
   sv["separator_text_padding"] = ImGuiStyleVar_SeparatorTextPadding;
-  sv["dock_space_separator_size"] = ImGuiStyleVar_DockingSeparatorSize;
   sv["tab_bar_border_size"] = ImGuiStyleVar_TabBarBorderSize;
   sv["tab_bar_overline_size"] = ImGuiStyleVar_TabBarOverlineSize;
   sv["tab_border_size"] = ImGuiStyleVar_TabBorderSize;
@@ -1240,7 +1235,6 @@ void register_all(sol::state &lua) {
   sv["table_angled_headers_angle"] = ImGuiStyleVar_TableAngledHeadersAngle;
   sv["table_angled_headers_text_align"] =
       ImGuiStyleVar_TableAngledHeadersTextAlign;
-  sv["docking_separator_size"] = ImGuiStyleVar_DockingSeparatorSize;
   ui["style_var"] = sv;
 
   auto wf = lua.create_table();
@@ -1262,7 +1256,6 @@ void register_all(sol::state &lua) {
       ImGuiWindowFlags_AlwaysHorizontalScrollbar;
   wf["no_nav"] = ImGuiWindowFlags_NoNav;
   wf["no_decoration"] = ImGuiWindowFlags_NoDecoration;
-  wf["no_docking"] = ImGuiWindowFlags_NoDocking;
   wf["unsaved_document"] = ImGuiWindowFlags_UnsavedDocument;
   wf["tooltip"] = ImGuiWindowFlags_Tooltip;
   wf["popup"] = ImGuiWindowFlags_Popup;
@@ -1272,16 +1265,13 @@ void register_all(sol::state &lua) {
   wf["horizontal_scrollbar"] = ImGuiWindowFlags_HorizontalScrollbar;
   wf["no_nav_inputs"] = ImGuiWindowFlags_NoNavInputs;
   wf["no_nav_focus"] = ImGuiWindowFlags_NoNavFocus;
-  wf["dock_node_host"] = ImGuiWindowFlags_DockNodeHost;
   wf["child_window"] = ImGuiWindowFlags_ChildWindow;
   wf["child_menu"] = ImGuiWindowFlags_ChildMenu;
-  wf["nav_flattened"] = ImGuiWindowFlags_NavFlattened;
-  wf["always_use_window_padding"] = ImGuiWindowFlags_AlwaysUseWindowPadding;
   ui["window_flags"] = wf;
 
   auto cf = lua.create_table();
   cf["none"] = ImGuiChildFlags_None;
-  cf["border"] = ImGuiChildFlags_Border;
+  cf["border"] = ImGuiChildFlags_Borders;
   cf["borders"] = ImGuiChildFlags_Borders;
   cf["always_use_window_padding"] = ImGuiChildFlags_AlwaysUseWindowPadding;
   cf["resize_x"] = ImGuiChildFlags_ResizeX;
@@ -1341,7 +1331,7 @@ void register_all(sol::state &lua) {
   auto tnf = lua.create_table();
   tnf["leaf"] = ImGuiTreeNodeFlags_Leaf;
   tnf["framed"] = ImGuiTreeNodeFlags_Framed;
-  tnf["allow_item_overlap"] = ImGuiTreeNodeFlags_AllowItemOverlap;
+  tnf["allow_item_overlap"] = ImGuiTreeNodeFlags_AllowOverlap;
   tnf["no_tree_push_on_open"] = ImGuiTreeNodeFlags_NoTreePushOnOpen;
   tnf["no_auto_open_on_log"] = ImGuiTreeNodeFlags_NoAutoOpenOnLog;
   tnf["default_open"] = ImGuiTreeNodeFlags_DefaultOpen;
@@ -1364,7 +1354,7 @@ void register_all(sol::state &lua) {
   tnf["draw_lines_full"] = ImGuiTreeNodeFlags_DrawLinesFull;
   tnf["draw_lines_to_nodes"] = ImGuiTreeNodeFlags_DrawLinesToNodes;
   tnf["nav_left_jumps_back_here"] = ImGuiTreeNodeFlags_NavLeftJumpsBackHere;
-  tnf["span_text_width"] = ImGuiTreeNodeFlags_SpanTextWidth;
+  tnf["span_text_width"] = ImGuiTreeNodeFlags_SpanLabelWidth;
   ui["tree_node_flags"] = tnf;
 
   auto item_flags = lua.create_table();
@@ -1383,7 +1373,6 @@ void register_all(sol::state &lua) {
   popup_flags["mouse_button_right"] = ImGuiPopupFlags_MouseButtonRight;
   popup_flags["mouse_button_middle"] = ImGuiPopupFlags_MouseButtonMiddle;
   popup_flags["mouse_button_mask"] = ImGuiPopupFlags_MouseButtonMask_;
-  popup_flags["mouse_button_default"] = ImGuiPopupFlags_MouseButtonDefault_;
   popup_flags["no_reopen"] = ImGuiPopupFlags_NoReopen;
   popup_flags["no_open_over_existing_popup"] =
       ImGuiPopupFlags_NoOpenOverExistingPopup;
@@ -1404,9 +1393,9 @@ void register_all(sol::state &lua) {
   selectable_flags["allow_overlap"] = ImGuiSelectableFlags_AllowOverlap;
   selectable_flags["highlight"] = ImGuiSelectableFlags_Highlight;
   selectable_flags["select_on_nav"] = ImGuiSelectableFlags_SelectOnNav;
-  selectable_flags["dont_close_popups"] = ImGuiSelectableFlags_DontClosePopups;
-  selectable_flags["allow_item_overlap"] =
-      ImGuiSelectableFlags_AllowItemOverlap;
+  selectable_flags["dont_close_popups"] =
+      ImGuiSelectableFlags_NoAutoClosePopups;
+  selectable_flags["allow_item_overlap"] = ImGuiSelectableFlags_AllowOverlap;
   ui["selectable_flags"] = selectable_flags;
 
   auto combo_flags = lua.create_table();
@@ -1464,7 +1453,6 @@ void register_all(sol::state &lua) {
   focused_flags["root_window"] = ImGuiFocusedFlags_RootWindow;
   focused_flags["any_window"] = ImGuiFocusedFlags_AnyWindow;
   focused_flags["no_popup_hierarchy"] = ImGuiFocusedFlags_NoPopupHierarchy;
-  focused_flags["dock_hierarchy"] = ImGuiFocusedFlags_DockHierarchy;
   focused_flags["root_and_child_windows"] =
       ImGuiFocusedFlags_RootAndChildWindows;
   ui["focused_flags"] = focused_flags;
@@ -1475,7 +1463,6 @@ void register_all(sol::state &lua) {
   hovered_flags["root_window"] = ImGuiHoveredFlags_RootWindow;
   hovered_flags["any_window"] = ImGuiHoveredFlags_AnyWindow;
   hovered_flags["no_popup_hierarchy"] = ImGuiHoveredFlags_NoPopupHierarchy;
-  hovered_flags["dock_hierarchy"] = ImGuiHoveredFlags_DockHierarchy;
   hovered_flags["allow_when_blocked_by_popup"] =
       ImGuiHoveredFlags_AllowWhenBlockedByPopup;
   hovered_flags["allow_when_blocked_by_active_item"] =
@@ -1498,22 +1485,6 @@ void register_all(sol::state &lua) {
   hovered_flags["delay_normal"] = ImGuiHoveredFlags_DelayNormal;
   hovered_flags["no_shared_delay"] = ImGuiHoveredFlags_NoSharedDelay;
   ui["hovered_flags"] = hovered_flags;
-
-  auto dock_node_flags = lua.create_table();
-  dock_node_flags["none"] = ImGuiDockNodeFlags_None;
-  dock_node_flags["keep_alive_only"] = ImGuiDockNodeFlags_KeepAliveOnly;
-  dock_node_flags["no_docking_over_central_node"] =
-      ImGuiDockNodeFlags_NoDockingOverCentralNode;
-  dock_node_flags["passthru_central_node"] =
-      ImGuiDockNodeFlags_PassthruCentralNode;
-  dock_node_flags["no_docking_split"] = ImGuiDockNodeFlags_NoDockingSplit;
-  dock_node_flags["no_resize"] = ImGuiDockNodeFlags_NoResize;
-  dock_node_flags["auto_hide_tab_bar"] = ImGuiDockNodeFlags_AutoHideTabBar;
-  dock_node_flags["no_undocking"] = ImGuiDockNodeFlags_NoUndocking;
-  dock_node_flags["no_split"] = ImGuiDockNodeFlags_NoSplit;
-  dock_node_flags["no_docking_in_central_node"] =
-      ImGuiDockNodeFlags_NoDockingInCentralNode;
-  ui["dock_node_flags"] = dock_node_flags;
 
   auto drag_drop_flags = lua.create_table();
   drag_drop_flags["none"] = ImGuiDragDropFlags_None;
@@ -1539,7 +1510,7 @@ void register_all(sol::state &lua) {
       ImGuiDragDropFlags_AcceptNoPreviewTooltip;
   drag_drop_flags["accept_peek_only"] = ImGuiDragDropFlags_AcceptPeekOnly;
   drag_drop_flags["source_auto_expire_payload"] =
-      ImGuiDragDropFlags_SourceAutoExpirePayload;
+      ImGuiDragDropFlags_PayloadAutoExpire;
   ui["drag_drop_flags"] = drag_drop_flags;
 
   auto data_type = lua.create_table();
@@ -1584,17 +1555,12 @@ void register_all(sol::state &lua) {
   config_flags["no_mouse"] = ImGuiConfigFlags_NoMouse;
   config_flags["no_mouse_cursor_change"] = ImGuiConfigFlags_NoMouseCursorChange;
   config_flags["no_keyboard"] = ImGuiConfigFlags_NoKeyboard;
-  config_flags["docking_enable"] = ImGuiConfigFlags_DockingEnable;
-  config_flags["viewports_enable"] = ImGuiConfigFlags_ViewportsEnable;
   config_flags["is_srgb"] = ImGuiConfigFlags_IsSRGB;
   config_flags["is_touch_screen"] = ImGuiConfigFlags_IsTouchScreen;
   config_flags["nav_enable_set_mouse_pos"] =
       ImGuiConfigFlags_NavEnableSetMousePos;
   config_flags["nav_no_capture_keyboard"] =
       ImGuiConfigFlags_NavNoCaptureKeyboard;
-  config_flags["dpi_enable_scale_fonts"] = ImGuiConfigFlags_DpiEnableScaleFonts;
-  config_flags["dpi_enable_scale_viewports"] =
-      ImGuiConfigFlags_DpiEnableScaleViewports;
   ui["config_flags"] = config_flags;
 
   auto backend_flags = lua.create_table();
@@ -1606,12 +1572,6 @@ void register_all(sol::state &lua) {
       ImGuiBackendFlags_RendererHasVtxOffset;
   backend_flags["renderer_has_textures"] =
       ImGuiBackendFlags_RendererHasTextures;
-  backend_flags["platform_has_viewports"] =
-      ImGuiBackendFlags_PlatformHasViewports;
-  backend_flags["has_mouse_hovered_viewport"] =
-      ImGuiBackendFlags_HasMouseHoveredViewport;
-  backend_flags["renderer_has_viewports"] =
-      ImGuiBackendFlags_RendererHasViewports;
   ui["backend_flags"] = backend_flags;
 
   auto button_flags = lua.create_table();
@@ -1830,19 +1790,6 @@ void register_all(sol::state &lua) {
   viewport_flags["is_platform_window"] = ImGuiViewportFlags_IsPlatformWindow;
   viewport_flags["is_platform_monitor"] = ImGuiViewportFlags_IsPlatformMonitor;
   viewport_flags["owned_by_app"] = ImGuiViewportFlags_OwnedByApp;
-  viewport_flags["no_decoration"] = ImGuiViewportFlags_NoDecoration;
-  viewport_flags["no_task_bar_icon"] = ImGuiViewportFlags_NoTaskBarIcon;
-  viewport_flags["no_focus_on_appearing"] =
-      ImGuiViewportFlags_NoFocusOnAppearing;
-  viewport_flags["no_focus_on_click"] = ImGuiViewportFlags_NoFocusOnClick;
-  viewport_flags["no_inputs"] = ImGuiViewportFlags_NoInputs;
-  viewport_flags["no_renderer_clear"] = ImGuiViewportFlags_NoRendererClear;
-  viewport_flags["no_auto_merge"] = ImGuiViewportFlags_NoAutoMerge;
-  viewport_flags["top_most"] = ImGuiViewportFlags_TopMost;
-  viewport_flags["can_host_other_windows"] =
-      ImGuiViewportFlags_CanHostOtherWindows;
-  viewport_flags["is_minimized"] = ImGuiViewportFlags_IsMinimized;
-  viewport_flags["is_focused"] = ImGuiViewportFlags_IsFocused;
   ui["viewport_flags"] = viewport_flags;
 
   // --- Lua-side convenience wrappers

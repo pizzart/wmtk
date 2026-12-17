@@ -61,6 +61,23 @@ local level_fixes = {
 	-- }
 }
 
+-- PlayLevelMulti does not start loading until dialog menus are
+-- closed: close visible menu windows through the engine's normal
+-- state transition and wait for the close animation/state to finish
+-- (engine queues the load itself while an RTC plays, so no kill/wait
+-- is needed - and a KillRTC'd RTC leaves the load crashing in template
+-- teardown)
+local function prepare_level_load()
+	for _ = 1, 40 do
+		if wmtk.menu_dialog_count() == 0 then
+			break
+		end
+		wmtk.close_menu_dialogs()
+		wmtk.thread.wait(0.05)
+	end
+	wmtk.thread.wait(0.1)
+end
+
 function coop.start()
 	local w = current_world()
 	local chars = {}
@@ -75,6 +92,7 @@ function coop.start()
 	local cmd = table.concat(parts, " ")
 
 	wmtk.thread.defer(function()
+		prepare_level_load()
 		-- load "chapter" instead of just "level"
 		local flag = wmtk.exe_base() + 0x4c05ff -- VA 0x8c05ff - 0x400000
 		wmtk.mem.write_u8(flag, 1)
@@ -99,9 +117,12 @@ end
 function coop.stop()
 	local w = current_world()
 	if w then
-		wmtk.exec_console(string.format("SwitchGameToMono %s", w))
+		wmtk.thread.defer(function()
+			prepare_level_load()
+			wmtk.exec_console(string.format("SwitchGameToMono %s", w))
+			log("wmtk: co-op disabled")
+		end)
 	end
-	log("wmtk: co-op disabled")
 end
 
 -- Teleport through the game's own teleport request (does not rubber-band)

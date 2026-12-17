@@ -25,7 +25,15 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.remove_all_dialogs",
-        "wmtk.remove_all_dialogs() -> number",
+        "wmtk.remove_all_dialogs() -> any",
+    },
+    {
+        "wmtk.close_menu_dialogs",
+        "wmtk.close_menu_dialogs() -> any",
+    },
+    {
+        "wmtk.menu_dialog_count",
+        "wmtk.menu_dialog_count() -> any",
     },
     {
         "wmtk.engine_ready",
@@ -415,6 +423,55 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     {
         "asm.code_cave",
         "asm.code_cave(n: number) -> number",
+    },
+    {
+        "mixin.inject",
+        "mixin.inject(target: any, spec: table, fn: function) -> any",
+    },
+    {
+        "mixin.inject_c",
+        "mixin.inject_c(target: any, spec: table, handler: string, params: "
+        "table) -> any",
+    },
+    {
+        "mixin.bytes",
+        "mixin.bytes(site_o: any, expect: string, repl: string) -> boolean",
+    },
+    {
+        "mixin.alloc",
+        "mixin.alloc(size: number) -> boolean",
+    },
+    {
+        "mixin.resolve",
+        "mixin.resolve(name: string) -> boolean",
+    },
+    {
+        "mixin.set_params",
+        "mixin.set_params(id: number, params: table) -> boolean",
+    },
+    {
+        "wmtk.call",
+        "wmtk.call(args: any) -> any",
+    },
+    {
+        "wmtk.call_thiscall",
+        "wmtk.call_thiscall(args: any) -> any",
+    },
+    {
+        "wmtk.call_cdecl",
+        "wmtk.call_cdecl(args: any) -> any",
+    },
+    {
+        "wmtk.state_block",
+        "wmtk.state_block(name: string, size: number) -> number",
+    },
+    {
+        "wmtk.panel_set",
+        "wmtk.panel_set(want: number, saved: number, active: boolean)",
+    },
+    {
+        "wmtk.panel_get",
+        "wmtk.panel_get() -> boolean",
     },
     {
         "wmtk.ui.begin",
@@ -1171,7 +1228,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.hooks.on_frame",
-        "wmtk.hooks.on_frame()",
+        "wmtk.hooks.on_frame(dt: any)",
     },
 };
 

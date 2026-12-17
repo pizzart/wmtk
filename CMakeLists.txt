@@ -66,12 +66,14 @@ add_library(wmtk SHARED
   src/lua/bind.cpp
   src/lua/bind_impl.cpp
   src/patch_asm.cpp
+  src/mixin.cpp
+  mods/patches_mixin.cpp
   src/trace.cpp
   src/lua/imgui_bind.cpp
   src/dinput8.def
 )
 set_target_properties(wmtk PROPERTIES OUTPUT_NAME "dinput8" PREFIX "")
-target_include_directories(wmtk PRIVATE src)
+target_include_directories(wmtk PRIVATE src include)
 target_link_libraries(wmtk PUBLIC imgui spdlog libluajit sol2 DXSDK backward d3d9 dinput8 xinput dbghelp dwmapi zstd)
 
 # Regenerate wmtk.d.lua (EmmyLua/LuaLS annotations) whenever the binding
@@ -82,7 +84,7 @@ if(Python3_Interpreter_FOUND)
 		OUTPUT ${CMAKE_SOURCE_DIR}/wmtk.d.lua ${CMAKE_SOURCE_DIR}/src/lua/lua_signatures.h
 		COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/gen_wmtk_d.py
 			-o ${CMAKE_SOURCE_DIR}/wmtk.d.lua
-		DEPENDS src/lua/bind.cpp src/patch_asm.cpp src/lua/imgui_bind.cpp tools/gen_wmtk_d.py
+		DEPENDS src/lua/bind.cpp src/patch_asm.cpp src/mixin.cpp src/lua/imgui_bind.cpp tools/gen_wmtk_d.py
 			mods/coop.lua mods/dbg.lua mods/patches.lua
 		COMMENT "Generating wmtk.d.lua (LuaLS annotations) + lua_signatures.h"
 		VERBATIM)
@@ -91,13 +93,13 @@ if(Python3_Interpreter_FOUND)
 	add_dependencies(wmtk wmtk_lua_ls)
 
 	# Regenerate src/tsc_commands.h + the tsc_commands.md table from
-	# tsc_commands.csv (the source of truth) whenever the CSV or generator
+	# data/tsc_commands.csv (the source of truth) whenever the CSV or generator
 	# changes. The header is compiled into the DLL, so build it first.
 	add_custom_command(
 		OUTPUT ${CMAKE_SOURCE_DIR}/src/tsc_commands.h ${CMAKE_SOURCE_DIR}/tsc_commands.md
 		COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/gen_tsc_commands.py
-		DEPENDS tsc_commands.csv tools/gen_tsc_commands.py
-		COMMENT "Generating tsc_commands.h + tsc_commands.md table from tsc_commands.csv"
+		DEPENDS data/tsc_commands.csv tools/gen_tsc_commands.py
+		COMMENT "Generating tsc_commands.h + tsc_commands.md table from data/tsc_commands.csv"
 		VERBATIM)
 	add_custom_target(wmtk_tsc_gen ALL DEPENDS ${CMAKE_SOURCE_DIR}/src/tsc_commands.h ${CMAKE_SOURCE_DIR}/tsc_commands.md)
 	add_dependencies(wmtk wmtk_tsc_gen)

@@ -13,6 +13,21 @@ wmtk = {}
 ---@return number
 function wmtk.addr(name) end
 
+---@param args any
+---@return any
+function wmtk.call(args) end
+
+---@param args any
+---@return any
+function wmtk.call_cdecl(args) end
+
+---@param args any
+---@return any
+function wmtk.call_thiscall(args) end
+
+---@return any
+function wmtk.close_menu_dialogs() end
+
 ---@return any
 function wmtk.d3d_device() end
 
@@ -77,8 +92,20 @@ function wmtk.load_snip(name) end
 ---@return any
 function wmtk.ls(name) end
 
+--- number of drawn menu dialogs (poll after close_menu_dialogs)
+---@return any
+function wmtk.menu_dialog_count() end
+
 ---@return boolean
 function wmtk.overlay_open() end
+
+---@return boolean
+function wmtk.panel_get() end
+
+---@param want number
+---@param saved number
+---@param active boolean
+function wmtk.panel_set(want, saved, active) end
 
 --- Number of active players in the current level (engine
 --- ScriptManager_G::GetNbPlayer) NOTE: split_mgr+0x18>>14 is the *world*
@@ -90,8 +117,9 @@ function wmtk.player_count() end
 ---@return number
 function wmtk.ptr(name) end
 
---- destroy the HUD dialog lists ("RemoveAllDialogs")
----@return number
+--- close all visible menu dialog windows through the engine's normal
+--- state transition (safe; never frees dialog objects)
+---@return any
 function wmtk.remove_all_dialogs() end
 
 --- Engine handle -> object resolution via HandleManager_Z::GetPtr (level()
@@ -105,6 +133,11 @@ function wmtk.resolve_handle(h) end
 --- load it back executing it when valid Lua (else returns the text)
 ---@return any
 function wmtk.snip_dir() end
+
+---@param name string
+---@param size number
+---@return number
+function wmtk.state_block(name, size) end
 
 --- Teleport via native engine function
 --- slot: 0-based player index, nil = all. set_spawn: dest becomes the
@@ -354,7 +387,8 @@ function wmtk.ui._separator_text(label) end
 
 --- --- text (Lua-wrapped for string.format)
 --- Widgets: Text
---- raw text without formatting. Roughly equivalent to Text("%s", text) but: A) doesn't require null terminated string if 'text_end' is specified, B) it's faster, no memory copy is done, no buffer size limits, recommended for long chunks of text.
+--- - Note that all functions taking format strings in the API may be passed ("%s", text) or ("%.*s", text_len, text): which will automatically bypass the formatter.
+--- raw text without formatting. Practically equivalent to 'Text("%s", text)' but doesn't require null terminated string if 'text_end' is specified.
 ---@param s any
 function wmtk.ui._text(s) end
 
@@ -395,33 +429,33 @@ function wmtk.ui.arrow_button(id, dir) end
 --- Windows
 --- - Begin() = push window to the stack and start appending to it. End() = pop window from the stack.
 --- - Passing 'bool* p_open != NULL' shows a window-closing widget in the upper-right corner of the window,
---- which clicking will set the boolean to false when clicked.
+--- which will set the boolean to false when clicked.
 --- - You may append multiple times to the same window during the same frame by calling Begin()/End() pairs multiple times.
 --- Some information such as 'flags' or 'p_open' will only be considered by the first call to Begin().
---- - Begin() return false to indicate the window is collapsed or fully clipped, so you may early out and omit submitting
+--- - Begin() returns false to indicate the window is collapsed or fully clipped, so you may early out and omit submitting
 --- anything to the window. Always call a matching End() for each Begin() call, regardless of its return value!
---- [Important: due to legacy reason, Begin/End and BeginChild/EndChild are inconsistent with all other functions
+--- [Important: due to legacy reasons, Begin/End and BeginChild/EndChild are inconsistent with all other functions
 --- such as BeginMenu/EndMenu, BeginPopup/EndPopup, etc. where the EndXXX call should only be called if the corresponding
 --- BeginXXX function returned true. Begin and BeginChild are the only odd ones out. Will be fixed in a future update.]
---- - Note that the bottom of window stack always contains a window called "Debug".
+--- - Note that the bottom of the window stack always contains a window called "Debug".
 ---@param name any
 ---@param flags number|nil
 ---@return boolean
 function wmtk.ui.begin(name, flags) end
 
 --- Child Windows
---- - Use child windows to begin into a self-contained independent scrolling/clipping regions within a host window. Child windows can embed their own child.
+--- - Use child windows to begin into self-contained independent scrolling/clipping regions within a host window. Child windows can embed their own children.
 --- - Before 1.90 (November 2023), the "ImGuiChildFlags child_flags = 0" parameter was "bool border = false".
 --- This API is backward compatible with old code, as we guarantee that ImGuiChildFlags_Borders == true.
 --- Consider updating your old code:
---- BeginChild("Name", size, false)   -> Begin("Name", size, 0); or Begin("Name", size, ImGuiChildFlags_None);
---- BeginChild("Name", size, true)    -> Begin("Name", size, ImGuiChildFlags_Borders);
+--- BeginChild("Name", size, false)   -> BeginChild("Name", size, 0); or BeginChild("Name", size, ImGuiChildFlags_None);
+--- BeginChild("Name", size, true)    -> BeginChild("Name", size, ImGuiChildFlags_Borders);
 --- - Manual sizing (each axis can use a different setting e.g. ImVec2(0.0f, 400.0f)):
 --- == 0.0f: use remaining parent window size for this axis.
 --- > 0.0f: use specified size for this axis.
 --- < 0.0f: right/bottom-align to specified distance from available content boundaries.
 --- - Specifying ImGuiChildFlags_AutoResizeX or ImGuiChildFlags_AutoResizeY makes the sizing automatic based on child contents.
---- Combining both ImGuiChildFlags_AutoResizeX _and_ ImGuiChildFlags_AutoResizeY defeats purpose of a scrolling region and is NOT recommended.
+--- Combining both ImGuiChildFlags_AutoResizeX _and_ ImGuiChildFlags_AutoResizeY defeats the purpose of a scrolling region and is NOT recommended.
 --- - BeginChild() returns false to indicate the window is collapsed or fully clipped, so you may early out and omit submitting
 ---@param id any
 ---@param w number|nil
@@ -444,11 +478,11 @@ function wmtk.ui.begin_menu(label, enabled) end
 
 --- Popups, Modals
 --- - They block normal mouse hovering detection (and therefore most mouse interactions) behind them.
---- - If not modal: they can be closed by clicking anywhere outside them, or by pressing ESCAPE.
+--- - If not modal: they can be closed by clicking anywhere outside them, or by pressing Escape (call 'Shortcut(ImGuiKey_Escape)' to claim a higher-priority shortcut).
 --- - Their visibility state (~bool) is held internally instead of being held by the programmer as we are used to with regular Begin*() calls.
---- - The 3 properties above are related: we need to retain popup visibility state in the library because popups may be closed as any time.
+--- - The 3 properties above are related: we need to retain popup visibility state in the library because popups may be closed at any time.
 --- - You can bypass the hovering restriction by using ImGuiHoveredFlags_AllowWhenBlockedByPopup when calling IsItemHovered() or IsWindowHovered().
---- - IMPORTANT: Popup identifiers are relative to the current ID stack, so OpenPopup and BeginPopup generally needs to be at the same level of the stack.
+--- - IMPORTANT: Popup identifiers are relative to the current ID stack, so OpenPopup and BeginPopup generally need to be at the same level of the stack.
 --- This is sometimes leading to confusing mistakes. May rework this in the future.
 --- - BeginPopup(): query popup state, if open start appending into the window. Call EndPopup() afterwards if returned true. ImGuiWindowFlags are forwarded to the window.
 --- - BeginPopupModal(): block every interaction behind the window, cannot be closed by user, add a dimming background, has a title bar.
@@ -570,13 +604,13 @@ function wmtk.ui.columns(count, id, borders) end
 function wmtk.ui.combo(label, current, items, popup_h) end
 
 --- Widgets: Drag Sliders
---- - CTRL+Click on any drag box to turn them into an input box. Manually input values aren't clamped by default and can go off-bounds. Use ImGuiSliderFlags_AlwaysClamp to always clamp.
+--- - Ctrl+Click on any drag box to turn it into an input box. Manually input values aren't clamped by default and can go off-bounds. Use ImGuiSliderFlags_AlwaysClamp to always clamp.
 --- - For all the Float2/Float3/Float4/Int2/Int3/Int4 versions of every function, note that a 'float v[X]' function argument is the same as 'float* v',
---- the array syntax is just a way to document the number of elements that are expected to be accessible. You can pass address of your first element out of a contiguous set, e.g. &myvector.x
+--- the array syntax is just a way to document the number of elements that are expected to be accessible. You can pass the address of your first element out of a contiguous set, e.g. &myvector.x
 --- - Adjust format string to decorate the value with a prefix, a suffix, or adapt the editing and display precision e.g. "%.3f" -> 1.234; "%5.2f secs" -> 01.23 secs; "Biscuit: %.0f" -> Biscuit: 1; etc.
 --- - Format string may also be set to NULL or use the default format ("%f" or "%d").
---- - Speed are per-pixel of mouse movement (v_speed=0.2f: mouse needs to move by 5 pixels to increase value by 1). For keyboard/gamepad navigation, minimum speed is Max(v_speed, minimum_step_at_given_precision).
---- - Use v_min < v_max to clamp edits to given limits. Note that CTRL+Click manual input can override those limits if ImGuiSliderFlags_AlwaysClamp is not used.
+--- - Speeds are per-pixel of mouse movement (v_speed=0.2f: mouse needs to move by 5 pixels to increase value by 1). For keyboard/gamepad navigation, minimum speed is Max(v_speed, minimum_step_at_given_precision).
+--- - Use v_min < v_max to clamp edits to given limits. Note that Ctrl+Click manual input can override those limits if ImGuiSliderFlags_AlwaysClamp is not used.
 --- - Use v_max = FLT_MAX / INT_MAX etc to avoid clamping to a maximum, same with v_min = -FLT_MAX / INT_MIN to avoid clamping to a minimum.
 --- - We use the same sets of flags for DragXXX() and SliderXXX() functions as the features are the same and it makes it easier to swap them.
 --- - Legacy: Pre-1.78 there are DragXXX() function signatures that take a final `float power=1.0f' argument instead of the `ImGuiSliderFlags flags=0' argument.
@@ -657,14 +691,15 @@ function wmtk.ui.get_cursor_pos() end
 
 --- Layout cursor positioning
 --- - By "cursor" we mean the current output position.
---- - The typical widget behavior is to output themselves at the current cursor position, then move the cursor one line down.
+--- - The typical widget behavior is to output itself at the current cursor position, then move the cursor one line down.
 --- - You can call SameLine() between widgets to undo the last carriage return and output at the right of the preceding widget.
 --- - YOU CAN DO 99% OF WHAT YOU NEED WITH ONLY GetCursorScreenPos() and GetContentRegionAvail().
 --- - Attention! We currently have inconsistencies between window-local and absolute positions we will aim to fix with future API:
---- - Absolute coordinate:        GetCursorScreenPos(), SetCursorScreenPos(), all ImDrawList:: functions. -> this is the preferred way forward.
---- - Window-local coordinates:   SameLine(offset), GetCursorPos(), SetCursorPos(), GetCursorStartPos(), PushTextWrapPos()
+--- - Absolute coordinate:        GetCursorScreenPos(), SetCursorScreenPos(), all ImDrawList:: functions.         --> this is the preferred way forward.
+--- - Window-local coordinates:   GetCursorPos(), SetCursorPos(), GetCursorStartPos(), PushTextWrapPos()          --> beware
 --- - Window-local coordinates:   GetContentRegionMax(), GetWindowContentRegionMin(), GetWindowContentRegionMax() --> all obsoleted. YOU DON'T NEED THEM.
---- - GetCursorScreenPos() = GetCursorPos() + GetWindowPos(). GetWindowPos() is almost only ever useful to convert from window-local to absolute coordinates. Try not to use it.
+--- - WorkRect-local coordinates: SameLine(offset != 0.0f)                                                        --> offset by current column/group. (#9057)
+--- - GetCursorScreenPos() = GetCursorPos() + GetWindowPos() - Scroll. GetWindowPos() is almost only ever useful to convert from window-local to absolute coordinates. Try not to use it.
 --- cursor position, absolute coordinates. THIS IS YOUR BEST FRIEND (prefer using this rather than GetCursorPos(), also more useful to work with ImDrawList API).
 ---@return number
 ---@return number
@@ -817,17 +852,17 @@ function wmtk.ui.is_item_hovered(flags) end
 ---@return boolean
 function wmtk.ui.is_item_visible() end
 
---- Inputs Utilities: Keyboard/Mouse/Gamepad
+--- Inputs Utilities: Raw Keyboard/Mouse/Gamepad Access
+--- - Consider using the Shortcut() function instead of IsKeyPressed()/IsKeyChordPressed()! Shortcut() is easier to use and better featured (can do focus routing check).
 --- - the ImGuiKey enum contains all possible keyboard, mouse and gamepad inputs (e.g. ImGuiKey_A, ImGuiKey_MouseLeft, ImGuiKey_GamepadDpadUp...).
---- - (legacy: before v1.87, we used ImGuiKey to carry native/user indices as defined by each backends. This was obsoleted in 1.87 (2022-02) and completely removed in 1.91.5 (2024-11). See https://github.com/ocornut/imgui/issues/4921)
---- - (legacy: any use of ImGuiKey will assert when key < 512 to detect passing legacy native/user indices)
+--- - (legacy: before v1.87 (2022-02), we used ImGuiKey < 512 values to carry native/user indices as defined by each backends. This was obsoleted in 1.87 (2022-02) and completely removed in 1.91.5 (2024-11). See https://github.com/ocornut/imgui/issues/4921)
 --- is key being held.
 ---@param key any
 ---@return boolean
 function wmtk.ui.is_key_down(key) end
 
 --- --- input state
---- was key pressed (went from !Down to Down)? if repeat=true, uses io.KeyRepeatDelay / KeyRepeatRate
+--- was key pressed (went from !Down to Down)? Repeat rate uses io.KeyRepeatDelay / KeyRepeatRate.
 ---@param key any
 ---@param repeat_ boolean|nil
 ---@return boolean
@@ -890,13 +925,14 @@ function wmtk.ui.new_line() end
 function wmtk.ui.next_column() end
 
 --- Popups: open/close functions
---- - OpenPopup(): set popup state to open. ImGuiPopupFlags are available for opening options.
+--- - OpenPopup(): set popup state to open (unless one of the specified ImGuiPopupFlags prevents opening).
+--- - OpenPopupXXX() functions return true when the popup is toggled open, which allows you to capture local state if needed.
+--- You may also call IsWindowAppearing() inside the later BeginPopup() scope if you need to prepare/compute data for the popup.
 --- - If not modal: they can be closed by clicking anywhere outside them, or by pressing ESCAPE.
 --- - CloseCurrentPopup(): use inside the BeginPopup()/EndPopup() scope to close manually.
 --- - CloseCurrentPopup() is called by default by Selectable()/MenuItem() when activated (FIXME: need some options).
 --- - Use ImGuiPopupFlags_NoOpenOverExistingPopup to avoid opening a popup if there's already one at the same level. This is equivalent to e.g. testing for !IsAnyPopupOpen() prior to OpenPopup().
 --- - Use IsWindowAppearing() after BeginPopup() to tell if a window just opened.
---- - IMPORTANT: Notice that for OpenPopupOnItemClick() we exceptionally default flags to 1 (== ImGuiPopupFlags_MouseButtonRight) for backward compatibility with older API taking 'int mouse_button = 1' parameter
 --- call to mark popup as open (don't call every frame!).
 ---@param id any
 function wmtk.ui.open_popup(id) end
@@ -953,7 +989,7 @@ function wmtk.ui.radio_button(label, active) end
 ---@return number
 function wmtk.ui.radio_button_int(label, v, btn) end
 
---- call between widgets or groups to layout them horizontally. X position given in window coordinates.
+--- call between widgets or groups to layout them horizontally. X position given in window coordinates and is a confusing/legacy mess. spacing is commonly useful.
 ---@param offset number|nil
 ---@param spacing number|nil
 function wmtk.ui.same_line(offset, spacing) end
@@ -1071,7 +1107,7 @@ function wmtk.ui.set_scroll_y(v) end
 
 --- --- value widgets
 --- Widgets: Regular Sliders
---- - CTRL+Click on any slider to turn them into an input box. Manually input values aren't clamped by default and can go off-bounds. Use ImGuiSliderFlags_AlwaysClamp to always clamp.
+--- - Ctrl+Click on any slider to turn them into an input box. Manually input values aren't clamped by default and can go off-bounds. Use ImGuiSliderFlags_AlwaysClamp to always clamp.
 --- - Adjust format string to decorate the value with a prefix, a suffix, or adapt the editing and display precision e.g. "%.3f" -> 1.234; "%5.2f secs" -> 01.23 secs; "Biscuit: %.0f" -> Biscuit: 1; etc.
 --- - Format string may also be set to NULL or use the default format ("%f" or "%d").
 --- - Legacy: Pre-1.78 there are SliderXXX() function signatures that take a final `float power=1.0f' argument instead of the `ImGuiSliderFlags flags=0' argument.
@@ -1111,7 +1147,7 @@ function wmtk.ui.table_headers_row() end
 --- append into the next column (or first column of next row if currently in last column). Return true when column is visible.
 function wmtk.ui.table_next_column() end
 
---- append into the first cell of a new row.
+--- append into the first cell of a new row. 'min_row_height' include the minimum top and bottom padding aka CellPadding.y * 2.0f.
 ---@param flags number|nil
 ---@param min_height number|nil
 function wmtk.ui.table_next_row(flags, min_height) end
@@ -1156,12 +1192,9 @@ function wmtk.ui.unindent(w) end
 wmtk.ui.backend_flags = {
     has_gamepad = 0b1, -- ImGuiBackendFlags_HasGamepad
     has_mouse_cursors = 0b10, -- ImGuiBackendFlags_HasMouseCursors
-    has_mouse_hovered_viewport = 0b100000000000, -- ImGuiBackendFlags_HasMouseHoveredViewport
     has_set_mouse_pos = 0b100, -- ImGuiBackendFlags_HasSetMousePos
     none = 0, -- ImGuiBackendFlags_None
-    platform_has_viewports = 0b10000000000, -- ImGuiBackendFlags_PlatformHasViewports
     renderer_has_textures = 0b10000, -- ImGuiBackendFlags_RendererHasTextures
-    renderer_has_viewports = 0b1000000000000, -- ImGuiBackendFlags_RendererHasViewports
     renderer_has_vtx_offset = 0b1000, -- ImGuiBackendFlags_RendererHasVtxOffset
 }
 wmtk.ui.button_flags = {
@@ -1179,7 +1212,7 @@ wmtk.ui.child_flags = {
     always_use_window_padding = 0b10, -- ImGuiChildFlags_AlwaysUseWindowPadding
     auto_resize_x = 0b10000, -- ImGuiChildFlags_AutoResizeX
     auto_resize_y = 0b100000, -- ImGuiChildFlags_AutoResizeY
-    border = 0b1, -- ImGuiChildFlags_Border
+    border = 0b1, -- ImGuiChildFlags_Borders
     borders = 0b1, -- ImGuiChildFlags_Borders
     frame_style = 0b10000000, -- ImGuiChildFlags_FrameStyle
     nav_flattened = 0b100000000, -- ImGuiChildFlags_NavFlattened
@@ -1192,90 +1225,86 @@ wmtk.ui.child_flags = {
 wmtk.ui.col = {
     border = 5, -- ImGuiCol_Border
     border_shadow = 6, -- ImGuiCol_BorderShadow
-    button = 21, -- ImGuiCol_Button
-    button_active = 23, -- ImGuiCol_ButtonActive
-    button_hovered = 22, -- ImGuiCol_ButtonHovered
+    button = 22, -- ImGuiCol_Button
+    button_active = 24, -- ImGuiCol_ButtonActive
+    button_hovered = 23, -- ImGuiCol_ButtonHovered
     check_mark = 18, -- ImGuiCol_CheckMark
     child_bg = 3, -- ImGuiCol_ChildBg
-    count = 60, -- ImGuiCol_COUNT
-    dock_space_bg = 42, -- ImGuiCol_DockingEmptyBg
-    dock_space_preview = 41, -- ImGuiCol_DockingPreview
-    docking_empty_bg = 42, -- ImGuiCol_DockingEmptyBg
-    docking_preview = 41, -- ImGuiCol_DockingPreview
-    drag_drop_target = 55, -- ImGuiCol_DragDropTarget
+    count = 61, -- ImGuiCol_COUNT
+    drag_drop_target = 54, -- ImGuiCol_DragDropTarget
     frame_bg = 7, -- ImGuiCol_FrameBg
     frame_bg_active = 9, -- ImGuiCol_FrameBgActive
     frame_bg_hovered = 8, -- ImGuiCol_FrameBgHovered
-    header = 24, -- ImGuiCol_Header
-    header_active = 26, -- ImGuiCol_HeaderActive
-    header_hovered = 25, -- ImGuiCol_HeaderHovered
-    input_text_cursor = 33, -- ImGuiCol_InputTextCursor
+    header = 25, -- ImGuiCol_Header
+    header_active = 27, -- ImGuiCol_HeaderActive
+    header_hovered = 26, -- ImGuiCol_HeaderHovered
+    input_text_cursor = 34, -- ImGuiCol_InputTextCursor
     menu_bar_bg = 13, -- ImGuiCol_MenuBarBg
-    modal_window_dim_bg = 59, -- ImGuiCol_ModalWindowDimBg
-    nav_cursor = 56, -- ImGuiCol_NavCursor
-    nav_highlight = 56, -- ImGuiCol_NavHighlight
-    nav_windowing_dim_bg = 58, -- ImGuiCol_NavWindowingDimBg
-    nav_windowing_highlight = 57, -- ImGuiCol_NavWindowingHighlight
-    plot_histogram = 45, -- ImGuiCol_PlotHistogram
-    plot_histogram_hovered = 46, -- ImGuiCol_PlotHistogramHovered
-    plot_lines = 43, -- ImGuiCol_PlotLines
-    plot_lines_hovered = 44, -- ImGuiCol_PlotLinesHovered
+    modal_window_dim_bg = 60, -- ImGuiCol_ModalWindowDimBg
+    nav_cursor = 57, -- ImGuiCol_NavCursor
+    nav_highlight = 57, -- ImGuiCol_NavHighlight
+    nav_windowing_dim_bg = 59, -- ImGuiCol_NavWindowingDimBg
+    nav_windowing_highlight = 58, -- ImGuiCol_NavWindowingHighlight
+    plot_histogram = 44, -- ImGuiCol_PlotHistogram
+    plot_histogram_hovered = 45, -- ImGuiCol_PlotHistogramHovered
+    plot_lines = 42, -- ImGuiCol_PlotLines
+    plot_lines_hovered = 43, -- ImGuiCol_PlotLinesHovered
     popup_bg = 4, -- ImGuiCol_PopupBg
-    resize_grip = 30, -- ImGuiCol_ResizeGrip
-    resize_grip_active = 32, -- ImGuiCol_ResizeGripActive
-    resize_grip_hovered = 31, -- ImGuiCol_ResizeGripHovered
+    resize_grip = 31, -- ImGuiCol_ResizeGrip
+    resize_grip_active = 33, -- ImGuiCol_ResizeGripActive
+    resize_grip_hovered = 32, -- ImGuiCol_ResizeGripHovered
     scrollbar_bg = 14, -- ImGuiCol_ScrollbarBg
     scrollbar_grab = 15, -- ImGuiCol_ScrollbarGrab
     scrollbar_grab_active = 17, -- ImGuiCol_ScrollbarGrabActive
     scrollbar_grab_hovered = 16, -- ImGuiCol_ScrollbarGrabHovered
-    separator = 27, -- ImGuiCol_Separator
-    separator_active = 29, -- ImGuiCol_SeparatorActive
-    separator_hovered = 28, -- ImGuiCol_SeparatorHovered
-    slider_grab = 19, -- ImGuiCol_SliderGrab
-    slider_grab_active = 20, -- ImGuiCol_SliderGrabActive
-    tab = 35, -- ImGuiCol_Tab
-    tab_active = 36, -- ImGuiCol_TabSelected
-    tab_dimmed = 38, -- ImGuiCol_TabDimmed
-    tab_dimmed_selected = 39, -- ImGuiCol_TabDimmedSelected
-    tab_dimmed_selected_overline = 40, -- ImGuiCol_TabDimmedSelectedOverline
-    tab_hovered = 34, -- ImGuiCol_TabHovered
-    tab_selected = 36, -- ImGuiCol_TabSelected
-    tab_selected_overline = 37, -- ImGuiCol_TabSelectedOverline
-    tab_unfocused = 38, -- ImGuiCol_TabDimmed
-    tab_unfocused_active = 39, -- ImGuiCol_TabDimmedSelected
-    table_border_light = 49, -- ImGuiCol_TableBorderLight
-    table_border_strong = 48, -- ImGuiCol_TableBorderStrong
-    table_header_bg = 47, -- ImGuiCol_TableHeaderBg
-    table_row_bg = 50, -- ImGuiCol_TableRowBg
-    table_row_bg_alt = 51, -- ImGuiCol_TableRowBgAlt
+    separator = 28, -- ImGuiCol_Separator
+    separator_active = 30, -- ImGuiCol_SeparatorActive
+    separator_hovered = 29, -- ImGuiCol_SeparatorHovered
+    slider_grab = 20, -- ImGuiCol_SliderGrab
+    slider_grab_active = 21, -- ImGuiCol_SliderGrabActive
+    tab = 36, -- ImGuiCol_Tab
+    tab_active = 37, -- ImGuiCol_TabSelected
+    tab_dimmed = 39, -- ImGuiCol_TabDimmed
+    tab_dimmed_selected = 40, -- ImGuiCol_TabDimmedSelected
+    tab_dimmed_selected_overline = 41, -- ImGuiCol_TabDimmedSelectedOverline
+    tab_hovered = 35, -- ImGuiCol_TabHovered
+    tab_selected = 37, -- ImGuiCol_TabSelected
+    tab_selected_overline = 38, -- ImGuiCol_TabSelectedOverline
+    tab_unfocused = 39, -- ImGuiCol_TabDimmed
+    tab_unfocused_active = 40, -- ImGuiCol_TabDimmedSelected
+    table_border_light = 48, -- ImGuiCol_TableBorderLight
+    table_border_strong = 47, -- ImGuiCol_TableBorderStrong
+    table_header_bg = 46, -- ImGuiCol_TableHeaderBg
+    table_row_bg = 49, -- ImGuiCol_TableRowBg
+    table_row_bg_alt = 50, -- ImGuiCol_TableRowBgAlt
     text = 0, -- ImGuiCol_Text
     text_disabled = 1, -- ImGuiCol_TextDisabled
-    text_link = 52, -- ImGuiCol_TextLink
-    text_selected_bg = 53, -- ImGuiCol_TextSelectedBg
+    text_link = 51, -- ImGuiCol_TextLink
+    text_selected_bg = 52, -- ImGuiCol_TextSelectedBg
     title_bg = 10, -- ImGuiCol_TitleBg
     title_bg_active = 11, -- ImGuiCol_TitleBgActive
     title_bg_collapsed = 12, -- ImGuiCol_TitleBgCollapsed
-    tree_lines = 54, -- ImGuiCol_TreeLines
+    tree_lines = 53, -- ImGuiCol_TreeLines
     window_bg = 2, -- ImGuiCol_WindowBg
 }
 wmtk.ui.color_edit_flags = {
-    alpha_bar = 0b10000000000000000, -- ImGuiColorEditFlags_AlphaBar
-    alpha_mask = 0b11100000000010, -- ImGuiColorEditFlags_AlphaMask_
-    alpha_no_bg = 0b1000000000000, -- ImGuiColorEditFlags_AlphaNoBg
-    alpha_opaque = 0b100000000000, -- ImGuiColorEditFlags_AlphaOpaque
+    alpha_bar = 0b1000000000000000000, -- ImGuiColorEditFlags_AlphaBar
+    alpha_mask = 0b111000000000010, -- ImGuiColorEditFlags_AlphaMask_
+    alpha_no_bg = 0b10000000000000, -- ImGuiColorEditFlags_AlphaNoBg
+    alpha_opaque = 0b1000000000000, -- ImGuiColorEditFlags_AlphaOpaque
     alpha_preview = 0, -- ImGuiColorEditFlags_AlphaPreview
-    alpha_preview_half = 0b10000000000000, -- ImGuiColorEditFlags_AlphaPreviewHalf
+    alpha_preview_half = 0b100000000000000, -- ImGuiColorEditFlags_AlphaPreviewHalf
     data_type_mask = 0b1100000000000000000000000, -- ImGuiColorEditFlags_DataTypeMask_
-    default_options = 0b1010100100000000000000000000, -- ImGuiColorEditFlags_DefaultOptions_
+    default_options = 0b10010100100000000000000000000, -- ImGuiColorEditFlags_DefaultOptions_
     display_hex = 0b10000000000000000000000, -- ImGuiColorEditFlags_DisplayHex
     display_hsv = 0b1000000000000000000000, -- ImGuiColorEditFlags_DisplayHSV
     display_mask = 0b11100000000000000000000, -- ImGuiColorEditFlags_DisplayMask_
     display_rgb = 0b100000000000000000000, -- ImGuiColorEditFlags_DisplayRGB
     float = 0b1000000000000000000000000, -- ImGuiColorEditFlags_Float
     hdr = 0b10000000000000000000, -- ImGuiColorEditFlags_HDR
-    input_hsv = 0b10000000000000000000000000000, -- ImGuiColorEditFlags_InputHSV
-    input_mask = 0b11000000000000000000000000000, -- ImGuiColorEditFlags_InputMask_
-    input_rgb = 0b1000000000000000000000000000, -- ImGuiColorEditFlags_InputRGB
+    input_hsv = 0b100000000000000000000000000000, -- ImGuiColorEditFlags_InputHSV
+    input_mask = 0b110000000000000000000000000000, -- ImGuiColorEditFlags_InputMask_
+    input_rgb = 0b10000000000000000000000000000, -- ImGuiColorEditFlags_InputRGB
     no_alpha = 0b10, -- ImGuiColorEditFlags_NoAlpha
     no_border = 0b10000000000, -- ImGuiColorEditFlags_NoBorder
     no_drag_drop = 0b1000000000, -- ImGuiColorEditFlags_NoDragDrop
@@ -1314,9 +1343,6 @@ wmtk.ui.cond = {
     once = 0b10, -- ImGuiCond_Once
 }
 wmtk.ui.config_flags = {
-    docking_enable = 0b10000000, -- ImGuiConfigFlags_DockingEnable
-    dpi_enable_scale_fonts = 0b100000000000000, -- ImGuiConfigFlags_DpiEnableScaleFonts
-    dpi_enable_scale_viewports = 0b1000000000000000, -- ImGuiConfigFlags_DpiEnableScaleViewports
     is_srgb = 0b100000000000000000000, -- ImGuiConfigFlags_IsSRGB
     is_touch_screen = 0b1000000000000000000000, -- ImGuiConfigFlags_IsTouchScreen
     nav_enable_gamepad = 0b10, -- ImGuiConfigFlags_NavEnableGamepad
@@ -1327,7 +1353,6 @@ wmtk.ui.config_flags = {
     no_mouse = 0b10000, -- ImGuiConfigFlags_NoMouse
     no_mouse_cursor_change = 0b100000, -- ImGuiConfigFlags_NoMouseCursorChange
     none = 0, -- ImGuiConfigFlags_None
-    viewports_enable = 0b10000000000, -- ImGuiConfigFlags_ViewportsEnable
 }
 wmtk.ui.data_type = {
     bool = 10, -- ImGuiDataType_Bool
@@ -1352,18 +1377,6 @@ wmtk.ui.dir = {
     right = 1, -- ImGuiDir_Right
     up = 2, -- ImGuiDir_Up
 }
-wmtk.ui.dock_node_flags = {
-    auto_hide_tab_bar = 0b1000000, -- ImGuiDockNodeFlags_AutoHideTabBar
-    keep_alive_only = 0b1, -- ImGuiDockNodeFlags_KeepAliveOnly
-    no_docking_in_central_node = 0b100, -- ImGuiDockNodeFlags_NoDockingInCentralNode
-    no_docking_over_central_node = 0b100, -- ImGuiDockNodeFlags_NoDockingOverCentralNode
-    no_docking_split = 0b10000, -- ImGuiDockNodeFlags_NoDockingSplit
-    no_resize = 0b100000, -- ImGuiDockNodeFlags_NoResize
-    no_split = 0b10000, -- ImGuiDockNodeFlags_NoSplit
-    no_undocking = 0b10000000, -- ImGuiDockNodeFlags_NoUndocking
-    none = 0, -- ImGuiDockNodeFlags_None
-    passthru_central_node = 0b1000, -- ImGuiDockNodeFlags_PassthruCentralNode
-}
 wmtk.ui.drag_drop_flags = {
     accept_before_delivery = 0b10000000000, -- ImGuiDragDropFlags_AcceptBeforeDelivery
     accept_no_draw_default_rect = 0b100000000000, -- ImGuiDragDropFlags_AcceptNoDrawDefaultRect
@@ -1374,7 +1387,7 @@ wmtk.ui.drag_drop_flags = {
     payload_no_cross_context = 0b1000000, -- ImGuiDragDropFlags_PayloadNoCrossContext
     payload_no_cross_process = 0b10000000, -- ImGuiDragDropFlags_PayloadNoCrossProcess
     source_allow_null_id = 0b1000, -- ImGuiDragDropFlags_SourceAllowNullID
-    source_auto_expire_payload = 0b100000, -- ImGuiDragDropFlags_SourceAutoExpirePayload
+    source_auto_expire_payload = 0b100000, -- ImGuiDragDropFlags_PayloadAutoExpire
     source_extern = 0b10000, -- ImGuiDragDropFlags_SourceExtern
     source_no_disable_hover = 0b10, -- ImGuiDragDropFlags_SourceNoDisableHover
     source_no_hold_to_open_others = 0b100, -- ImGuiDragDropFlags_SourceNoHoldToOpenOthers
@@ -1383,7 +1396,6 @@ wmtk.ui.drag_drop_flags = {
 wmtk.ui.focused_flags = {
     any_window = 0b100, -- ImGuiFocusedFlags_AnyWindow
     child_windows = 0b1, -- ImGuiFocusedFlags_ChildWindows
-    dock_hierarchy = 0b10000, -- ImGuiFocusedFlags_DockHierarchy
     no_popup_hierarchy = 0b1000, -- ImGuiFocusedFlags_NoPopupHierarchy
     none = 0, -- ImGuiFocusedFlags_None
     root_and_child_windows = 0b11, -- ImGuiFocusedFlags_RootAndChildWindows
@@ -1401,7 +1413,6 @@ wmtk.ui.hovered_flags = {
     delay_none = 0b100000000000000, -- ImGuiHoveredFlags_DelayNone
     delay_normal = 0b10000000000000000, -- ImGuiHoveredFlags_DelayNormal
     delay_short = 0b1000000000000000, -- ImGuiHoveredFlags_DelayShort
-    dock_hierarchy = 0b10000, -- ImGuiHoveredFlags_DockHierarchy
     for_tooltip = 0b1000000000000, -- ImGuiHoveredFlags_ForTooltip
     no_nav_override = 0b100000000000, -- ImGuiHoveredFlags_NoNavOverride
     no_popup_hierarchy = 0b1000, -- ImGuiHoveredFlags_NoPopupHierarchy
@@ -1668,18 +1679,17 @@ wmtk.ui.multi_select_flags = {
     scope_rect = 0b1000000000000, -- ImGuiMultiSelectFlags_ScopeRect
     scope_window = 0b100000000000, -- ImGuiMultiSelectFlags_ScopeWindow
     select_on_click = 0b10000000000000, -- ImGuiMultiSelectFlags_SelectOnClick
-    select_on_click_release = 0b100000000000000, -- ImGuiMultiSelectFlags_SelectOnClickRelease
+    select_on_click_release = 0b1000000000000000, -- ImGuiMultiSelectFlags_SelectOnClickRelease
     single_select = 0b1, -- ImGuiMultiSelectFlags_SingleSelect
 }
 wmtk.ui.popup_flags = {
     any_popup = 0b110000000000, -- ImGuiPopupFlags_AnyPopup
     any_popup_id = 0b10000000000, -- ImGuiPopupFlags_AnyPopupId
     any_popup_level = 0b100000000000, -- ImGuiPopupFlags_AnyPopupLevel
-    mouse_button_default = 1, -- ImGuiPopupFlags_MouseButtonDefault_
-    mouse_button_left = 0, -- ImGuiPopupFlags_MouseButtonLeft
-    mouse_button_mask = 0b11111, -- ImGuiPopupFlags_MouseButtonMask_
-    mouse_button_middle = 2, -- ImGuiPopupFlags_MouseButtonMiddle
-    mouse_button_right = 1, -- ImGuiPopupFlags_MouseButtonRight
+    mouse_button_left = 0b100, -- ImGuiPopupFlags_MouseButtonLeft
+    mouse_button_mask = 0b1100, -- ImGuiPopupFlags_MouseButtonMask_
+    mouse_button_middle = 0b1100, -- ImGuiPopupFlags_MouseButtonMiddle
+    mouse_button_right = 0b1000, -- ImGuiPopupFlags_MouseButtonRight
     no_open_over_existing_popup = 0b10000000, -- ImGuiPopupFlags_NoOpenOverExistingPopup
     no_open_over_items = 0b100000000, -- ImGuiPopupFlags_NoOpenOverItems
     no_reopen = 0b100000, -- ImGuiPopupFlags_NoReopen
@@ -1687,10 +1697,10 @@ wmtk.ui.popup_flags = {
 }
 wmtk.ui.selectable_flags = {
     allow_double_click = 0b100, -- ImGuiSelectableFlags_AllowDoubleClick
-    allow_item_overlap = 0b10000, -- ImGuiSelectableFlags_AllowItemOverlap
+    allow_item_overlap = 0b10000, -- ImGuiSelectableFlags_AllowOverlap
     allow_overlap = 0b10000, -- ImGuiSelectableFlags_AllowOverlap
     disabled = 0b1000, -- ImGuiSelectableFlags_Disabled
-    dont_close_popups = 0b1, -- ImGuiSelectableFlags_DontClosePopups
+    dont_close_popups = 0b1, -- ImGuiSelectableFlags_NoAutoClosePopups
     highlight = 0b100000, -- ImGuiSelectableFlags_Highlight
     no_auto_close_popups = 0b1, -- ImGuiSelectableFlags_NoAutoClosePopups
     none = 0, -- ImGuiSelectableFlags_None
@@ -1723,19 +1733,17 @@ wmtk.ui.sort_direction = {
 --- ImGuiStyleVar_* constants for push_style_var.
 wmtk.ui.style_var = {
     alpha = 0, -- ImGuiStyleVar_Alpha
-    button_text_align = 34, -- ImGuiStyleVar_ButtonTextAlign
+    button_text_align = 38, -- ImGuiStyleVar_ButtonTextAlign
     cell_padding = 17, -- ImGuiStyleVar_CellPadding
     child_border_size = 8, -- ImGuiStyleVar_ChildBorderSize
     child_rounding = 7, -- ImGuiStyleVar_ChildRounding
     disabled_alpha = 1, -- ImGuiStyleVar_DisabledAlpha
-    dock_space_separator_size = 39, -- ImGuiStyleVar_DockingSeparatorSize
-    docking_separator_size = 39, -- ImGuiStyleVar_DockingSeparatorSize
     frame_border_size = 13, -- ImGuiStyleVar_FrameBorderSize
     frame_padding = 11, -- ImGuiStyleVar_FramePadding
     frame_rounding = 12, -- ImGuiStyleVar_FrameRounding
     grab_min_size = 21, -- ImGuiStyleVar_GrabMinSize
     grab_rounding = 22, -- ImGuiStyleVar_GrabRounding
-    image_border_size = 23, -- ImGuiStyleVar_ImageBorderSize
+    image_border_size = 24, -- ImGuiStyleVar_ImageBorderSize
     indent_spacing = 16, -- ImGuiStyleVar_IndentSpacing
     item_inner_spacing = 15, -- ImGuiStyleVar_ItemInnerSpacing
     item_spacing = 14, -- ImGuiStyleVar_ItemSpacing
@@ -1744,20 +1752,20 @@ wmtk.ui.style_var = {
     scrollbar_padding = 20, -- ImGuiStyleVar_ScrollbarPadding
     scrollbar_rounding = 19, -- ImGuiStyleVar_ScrollbarRounding
     scrollbar_size = 18, -- ImGuiStyleVar_ScrollbarSize
-    selectable_text_align = 35, -- ImGuiStyleVar_SelectableTextAlign
-    separator_text_align = 37, -- ImGuiStyleVar_SeparatorTextAlign
-    separator_text_border_size = 36, -- ImGuiStyleVar_SeparatorTextBorderSize
-    separator_text_padding = 38, -- ImGuiStyleVar_SeparatorTextPadding
-    tab_bar_border_size = 28, -- ImGuiStyleVar_TabBarBorderSize
-    tab_bar_overline_size = 29, -- ImGuiStyleVar_TabBarOverlineSize
-    tab_border_size = 25, -- ImGuiStyleVar_TabBorderSize
-    tab_min_width_base = 26, -- ImGuiStyleVar_TabMinWidthBase
-    tab_min_width_shrink = 27, -- ImGuiStyleVar_TabMinWidthShrink
-    tab_rounding = 24, -- ImGuiStyleVar_TabRounding
-    table_angled_headers_angle = 30, -- ImGuiStyleVar_TableAngledHeadersAngle
-    table_angled_headers_text_align = 31, -- ImGuiStyleVar_TableAngledHeadersTextAlign
-    tree_lines_rounding = 33, -- ImGuiStyleVar_TreeLinesRounding
-    tree_lines_size = 32, -- ImGuiStyleVar_TreeLinesSize
+    selectable_text_align = 39, -- ImGuiStyleVar_SelectableTextAlign
+    separator_text_align = 42, -- ImGuiStyleVar_SeparatorTextAlign
+    separator_text_border_size = 41, -- ImGuiStyleVar_SeparatorTextBorderSize
+    separator_text_padding = 43, -- ImGuiStyleVar_SeparatorTextPadding
+    tab_bar_border_size = 29, -- ImGuiStyleVar_TabBarBorderSize
+    tab_bar_overline_size = 30, -- ImGuiStyleVar_TabBarOverlineSize
+    tab_border_size = 26, -- ImGuiStyleVar_TabBorderSize
+    tab_min_width_base = 27, -- ImGuiStyleVar_TabMinWidthBase
+    tab_min_width_shrink = 28, -- ImGuiStyleVar_TabMinWidthShrink
+    tab_rounding = 25, -- ImGuiStyleVar_TabRounding
+    table_angled_headers_angle = 31, -- ImGuiStyleVar_TableAngledHeadersAngle
+    table_angled_headers_text_align = 32, -- ImGuiStyleVar_TableAngledHeadersTextAlign
+    tree_lines_rounding = 34, -- ImGuiStyleVar_TreeLinesRounding
+    tree_lines_size = 33, -- ImGuiStyleVar_TreeLinesSize
     window_border_size = 4, -- ImGuiStyleVar_WindowBorderSize
     window_min_size = 5, -- ImGuiStyleVar_WindowMinSize
     window_padding = 2, -- ImGuiStyleVar_WindowPadding
@@ -1874,7 +1882,7 @@ wmtk.ui.table_row_flags = {
 --- ImGuiTreeNodeFlags_* for ui.tree_node/collapsing_header.
 --- ImGuiTreeNodeFlags_* for ui.tree_node/collapsing_header.
 wmtk.ui.tree_node_flags = {
-    allow_item_overlap = 0b100, -- ImGuiTreeNodeFlags_AllowItemOverlap
+    allow_item_overlap = 0b100, -- ImGuiTreeNodeFlags_AllowOverlap
     allow_overlap = 0b100, -- ImGuiTreeNodeFlags_AllowOverlap
     bullet = 0b1000000000, -- ImGuiTreeNodeFlags_Bullet
     collapsing_header = 0b11010, -- ImGuiTreeNodeFlags_CollapsingHeader
@@ -1899,44 +1907,29 @@ wmtk.ui.tree_node_flags = {
     span_avail_width = 0b100000000000, -- ImGuiTreeNodeFlags_SpanAvailWidth
     span_full_width = 0b1000000000000, -- ImGuiTreeNodeFlags_SpanFullWidth
     span_label_width = 0b10000000000000, -- ImGuiTreeNodeFlags_SpanLabelWidth
-    span_text_width = 0b10000000000000, -- ImGuiTreeNodeFlags_SpanTextWidth
+    span_text_width = 0b10000000000000, -- ImGuiTreeNodeFlags_SpanLabelWidth
 }
 wmtk.ui.viewport_flags = {
-    can_host_other_windows = 0b100000000000, -- ImGuiViewportFlags_CanHostOtherWindows
-    is_focused = 0b10000000000000, -- ImGuiViewportFlags_IsFocused
-    is_minimized = 0b1000000000000, -- ImGuiViewportFlags_IsMinimized
     is_platform_monitor = 0b10, -- ImGuiViewportFlags_IsPlatformMonitor
     is_platform_window = 0b1, -- ImGuiViewportFlags_IsPlatformWindow
-    no_auto_merge = 0b1000000000, -- ImGuiViewportFlags_NoAutoMerge
-    no_decoration = 0b1000, -- ImGuiViewportFlags_NoDecoration
-    no_focus_on_appearing = 0b100000, -- ImGuiViewportFlags_NoFocusOnAppearing
-    no_focus_on_click = 0b1000000, -- ImGuiViewportFlags_NoFocusOnClick
-    no_inputs = 0b10000000, -- ImGuiViewportFlags_NoInputs
-    no_renderer_clear = 0b100000000, -- ImGuiViewportFlags_NoRendererClear
-    no_task_bar_icon = 0b10000, -- ImGuiViewportFlags_NoTaskBarIcon
     none = 0, -- ImGuiViewportFlags_None
     owned_by_app = 0b100, -- ImGuiViewportFlags_OwnedByApp
-    top_most = 0b10000000000, -- ImGuiViewportFlags_TopMost
 }
 --- ImGuiWindowFlags_* for ui.begin/ui.begin_child.
 --- ImGuiWindowFlags_* for ui.begin/ui.begin_child.
 wmtk.ui.window_flags = {
     always_auto_resize = 0b1000000, -- ImGuiWindowFlags_AlwaysAutoResize
     always_horizontal_scrollbar = 0b1000000000000000, -- ImGuiWindowFlags_AlwaysHorizontalScrollbar
-    always_use_window_padding = 0b1000000000000000000000000000000, -- ImGuiWindowFlags_AlwaysUseWindowPadding
     always_vertical_scrollbar = 0b100000000000000, -- ImGuiWindowFlags_AlwaysVerticalScrollbar
     child_menu = 0b10000000000000000000000000000, -- ImGuiWindowFlags_ChildMenu
     child_window = 0b1000000000000000000000000, -- ImGuiWindowFlags_ChildWindow
-    dock_node_host = 0b100000000000000000000000, -- ImGuiWindowFlags_DockNodeHost
     horizontal_scrollbar = 0b100000000000, -- ImGuiWindowFlags_HorizontalScrollbar
     menu_bar = 0b10000000000, -- ImGuiWindowFlags_MenuBar
     modal = 0b1000000000000000000000000000, -- ImGuiWindowFlags_Modal
-    nav_flattened = 0b100000000000000000000000000000, -- ImGuiWindowFlags_NavFlattened
     no_background = 0b10000000, -- ImGuiWindowFlags_NoBackground
     no_bring_to_front_on_focus = 0b10000000000000, -- ImGuiWindowFlags_NoBringToFrontOnFocus
     no_collapse = 0b100000, -- ImGuiWindowFlags_NoCollapse
     no_decoration = 0b101011, -- ImGuiWindowFlags_NoDecoration
-    no_docking = 0b10000000000000000000, -- ImGuiWindowFlags_NoDocking
     no_focus_on_appearing = 0b1000000000000, -- ImGuiWindowFlags_NoFocusOnAppearing
     no_inputs = 0b110000001000000000, -- ImGuiWindowFlags_NoInputs
     no_mouse_inputs = 0b1000000000, -- ImGuiWindowFlags_NoMouseInputs
@@ -2250,4 +2243,37 @@ function asm.u32(n) end
 ---@param src string
 ---@return string
 function asm.xor(dst, src) end
+
+mixin = {}
+---@param size number
+---@return boolean
+function mixin.alloc(size) end
+
+---@param site_o any
+---@param expect string
+---@param repl string
+---@return boolean
+function mixin.bytes(site_o, expect, repl) end
+
+---@param target any
+---@param spec table
+---@param fn function
+---@return any
+function mixin.inject(target, spec, fn) end
+
+---@param target any
+---@param spec table
+---@param handler string
+---@param params table
+---@return any
+function mixin.inject_c(target, spec, handler, params) end
+
+---@param name string
+---@return boolean
+function mixin.resolve(name) end
+
+---@param id number
+---@param params table
+---@return boolean
+function mixin.set_params(id, params) end
 

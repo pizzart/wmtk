@@ -51,7 +51,6 @@ cd wmtk
 cmake -B build-mingw -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-toolchain.cmake \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DLUAJIT_DISABLE_SSE2=ON   # required: LuaJIT x86 wants SSE2 or 387 FPMATH
 cmake --build build-mingw
 # produces build-mingw/dinput8.dll
 ```
@@ -61,9 +60,6 @@ Notes:
 - `cmake/mingw-toolchain.cmake` selects `i686-w64-mingw32-gcc/g++`, sets
   `CMAKE_SYSTEM_VERSION` (required by LuaJIT's cmake) and links the CRT
   statically.
-- `-DLUAJIT_DISABLE_SSE2=ON` is **required** on this CMake/LuaJIT combo —
-  without it configure fails with `FUCK!` (LuaJIT x86 requires either SSE2
-  or the 387 FPU path; this build takes the 387 path).
 - mingw-w64 ships `libd3d9.a`, `libdinput8.a`, `libxinput.a`, `libdbghelp.a`
   and `libdwmapi.a` import libs — all linked automatically.
 - `./check.sh` runs clang-format over `src/` + clang-tidy (`tools/run_clang_tidy.py`,

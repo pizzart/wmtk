@@ -16,6 +16,8 @@ std::string pack_u32(int64_t n);
 std::string encode_jmp(uintptr_t site, uintptr_t target);
 std::string encode_jz(uintptr_t site, uintptr_t target);
 std::string encode_jb(uintptr_t site, uintptr_t target);
+std::string encode_jcc(uint8_t cc2, uintptr_t site, uintptr_t target);
+std::string encode_call(uintptr_t site, uintptr_t target);
 int reg_code(const std::string &name);
 std::string encode_modrm_mem(int reg, int base, int64_t disp);
 std::string encode_test_rr(int dst, int src);

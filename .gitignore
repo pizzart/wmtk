@@ -72,7 +72,7 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/*
+# lib/*
 !lib/zstd/
 !lib/zstd/**
 lib64/

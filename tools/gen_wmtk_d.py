@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate wmtk.d.lua — EmmyLua/LuaLS annotations for the wmtk Lua API.
 
-Parses the sol2 registration calls in src/lua/bind.cpp, src/patch_asm.cpp and
-src/lua/imgui_bind.cpp
+Parses the sol2 registration calls in src/lua/bind.cpp, src/patch_asm.cpp,
+src/mixin.cpp and src/lua/imgui_bind.cpp
 (set_function / create_table_with / table aliases / constant tables) and emits
 a .lua stub file that lua-language-server can index for completion, hover and
 diagnostics.
@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CPP_FILES = [
     ROOT / "src" / "lua" / "bind.cpp",
     ROOT / "src" / "patch_asm.cpp",
+    ROOT / "src" / "mixin.cpp",
     ROOT / "src" / "lua" / "imgui_bind.cpp",
 ]
 IMGUI_H = ROOT / "lib" / "imgui" / "imgui" / "imgui.h"

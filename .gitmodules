@@ -4,9 +4,13 @@
 [submodule "lib/imgui/imgui"]
 	path = lib/imgui/imgui
 	url = https://github.com/ocornut/imgui.git
-[submodule "LuaJIT"]
-	path = lib/LuaJIT
-	url = https://github.com/WohlSoft/LuaJIT.git
+; [submodule "LuaJIT"]
+; 	path = lib/LuaJIT-old
+; 	url = https://github.com/WohlSoft/LuaJIT.git
 [submodule "sol2"]
 	path = lib/sol2
 	url = https://github.com/ThePhD/sol2.git
+[submodule "lib/LuaJIT"]
+	path = lib/LuaJIT
+	url = https://luajit.org/git/luajit.git
+	branch = v2.1
