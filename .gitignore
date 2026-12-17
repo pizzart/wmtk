@@ -291,3 +291,6 @@ luac.out
 *.src.rock
 *.zip
 *.tar.gz
+
+# Local RE harness (contains machine-specific paths in .env)
+/tools/frida_wall_e.py

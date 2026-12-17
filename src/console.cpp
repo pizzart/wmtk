@@ -178,7 +178,7 @@ void wmtk_imgui_init() {
 
   ImGuiStyle &style = ImGui::GetStyle();
   ImGui::StyleColorsDark();
-  style.FontSizeBase = 14.0f;
+  // style.FontSizeBase = 14.0f;
 
   ImGui_ImplWin32_Init(we::g_hwnd);
   ImGui_ImplDX9_Init(static_cast<IDirect3DDevice9 *>(we::g_d3d_device));
