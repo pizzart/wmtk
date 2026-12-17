@@ -1432,12 +1432,6 @@ void register_all(sol::state &lua) {
     void *p = state_block_impl(name, size);
     return static_cast<double>(addr_of(p));
   });
-  wmtk.set_function("panel_set", [](int want, int saved, bool active) {
-    auto *blk = static_cast<uint8_t *>(state_block_impl("p2panel", 64));
-    blk[kPanelWant] = static_cast<uint8_t>(want);
-    blk[kPanelSaved] = static_cast<uint8_t>(saved);
-    blk[kPanelActive] = active ? 1 : 0;
-  });
   std::thread([]() {
     using namespace std::chrono_literals;
     auto last = g_bridge_activity_ms.load();
@@ -1482,19 +1476,6 @@ void register_all(sol::state &lua) {
       }
     }
   }).detach();
-  wmtk.set_function("panel_get", [&lua]() {
-    auto *blk = static_cast<uint8_t *>(state_block_impl("p2panel", 64));
-    sol::table off = lua.create_table();
-    for (int i = 0; i < 3; ++i) {
-      uint32_t v = 0;
-      std::memcpy(&v, blk + 4 + i * 4, 4);
-      off[i] = static_cast<double>(v);
-    }
-    return lua.create_table_with("want", static_cast<double>(blk[kPanelWant]),
-                                 "saved", static_cast<double>(blk[kPanelSaved]),
-                                 "active", blk[kPanelActive] != 0, "saved_off",
-                                 blk[kPanelSavedOff] != 0, "off", off);
-  });
 }
 
 } // namespace mixin
@@ -1515,3 +1496,91 @@ extern "C" uintptr_t wmtk_resolve_va(const char *name) {
 extern "C" uintptr_t wmtk_resolve_global(const char *name) {
   return wmtk_resolve_va(name);
 }
+
+namespace mixin {
+namespace {
+
+int api_register_c(const char *name, WmtkHookHandler fn) {
+  return register_c(name, fn) ? 1 : 0;
+}
+
+uintptr_t api_resolve_va(const char *name) { return wmtk_resolve_va(name); }
+
+uintptr_t api_resolve_global(const char *name) {
+  return wmtk_resolve_global(name);
+}
+
+void *api_state_block(const char *name, size_t size) {
+  return state_block(name, size);
+}
+
+void *api_alloc(size_t size) { return alloc_mem(size); }
+
+bool api_copy_mem(uintptr_t addr, void *buf, size_t size, bool write) {
+  if (size == 0)
+    return true;
+  if (addr == 0 || buf == nullptr)
+    return false;
+  auto *bytes = static_cast<uint8_t *>(buf);
+  size_t done = 0;
+  while (done < size) {
+    const uintptr_t cur = addr + done;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(ptr_at<const void>(cur), &mbi, sizeof(mbi)) == 0)
+      return false;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+      return false;
+    const uintptr_t region_end = addr_of(mbi.BaseAddress) + mbi.RegionSize;
+    if (region_end <= cur)
+      return false;
+    size_t chunk = size - done;
+    if (chunk > region_end - cur)
+      chunk = static_cast<size_t>(region_end - cur);
+    if (write)
+      std::memcpy(ptr_at<void>(cur), bytes + done, chunk);
+    else
+      std::memcpy(bytes + done, ptr_at<const void>(cur), chunk);
+    done += chunk;
+  }
+  return true;
+}
+
+int api_mem_read(uintptr_t addr, void *out, size_t size) {
+  return api_copy_mem(addr, out, size, false) ? 1 : 0;
+}
+
+int api_mem_write(uintptr_t addr, const void *data, size_t size) {
+  return api_copy_mem(addr, const_cast<void *>(data), size, true) ? 1 : 0;
+}
+
+void api_log_msg(int level, const char *msg) {
+  if (msg == nullptr)
+    return;
+  int lvl = level;
+  if (lvl < static_cast<int>(spdlog::level::trace))
+    lvl = static_cast<int>(spdlog::level::trace);
+  if (lvl > static_cast<int>(spdlog::level::off))
+    lvl = static_cast<int>(spdlog::level::off);
+  spdlog::default_logger_raw()->log(static_cast<spdlog::level::level_enum>(lvl),
+                                    "{}", msg);
+}
+
+} // namespace
+
+void fill_mod_api(WmtkApi *api) {
+  if (api == nullptr)
+    return;
+  std::memset(api, 0, sizeof(*api));
+  api->version = WMTK_MOD_ABI_VERSION;
+  api->size = sizeof(WmtkApi);
+  api->register_c = &api_register_c;
+  api->resolve_va = &api_resolve_va;
+  api->resolve_global = &api_resolve_global;
+  api->state_block = &api_state_block;
+  api->alloc = &api_alloc;
+  api->mem_read = &api_mem_read;
+  api->mem_write = &api_mem_write;
+  api->log_msg = &api_log_msg;
+}
+
+} // namespace mixin

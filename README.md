@@ -6,19 +6,17 @@ Asobo/Zouna) as a `dinput8.dll` proxy and provides:
 
 - ImGui/DX9 overlay console (toggle with `` ` `` / tilde)
 - Lua scripting (LuaJIT + sol2) with thin memory/command primitives
-- `mods/coop.lua`: local split-screen co-op built entirely in Lua on top
-  of the engine's own `SwitchGameToMUlti` / `AddGamePlayer` /
-  `PlayLevelMulti` script commands
-- `mods/patches.lua`: in-memory engine crash fixes
-- Any other `mods/*.lua` files are loaded as extra mods
+- Mixin hook library (`mixin.inject`, `mixin.inject_c`, `mixin.bytes`)
+- External Lua mods and mod DLLs (`mods/*.lua`, `mods/*.dll`)
+- The WALL-E co-op mod lives in the separate `wmtk-coop` repository
 
 ## Repository layout
 
 ```
 wmtk/           C++ sources (wmtk.cpp UI core, hooks.cpp injection,
-                lua/bind.cpp Lua primitives, addr.h versioned addresses)
-mods/           Lua mods loaded at startup: coop.lua (co-op logic),
-                patches.lua (engine crash fixes), plus any user mods
+                lua/bind.cpp Lua primitives, mixin.cpp hook library,
+                addr.h versioned addresses) and public headers in include/wmtk
+mods/           Optional user Lua mods and external mod DLLs loaded at startup
 lib/            imgui, LuaJIT, sol2, spdlog, d3d9_headers
 ```
 
@@ -86,9 +84,11 @@ This is more setup; prefer Option A or CI unless mingw hits a LuaJIT issue.
 ### Installing
 
 Copy the built `dinput8.dll` next to `WALL-E.exe` (in the Bottles/Wine prefix)
-and copy the `mods/` folder next to it. The DLL loads every `*.lua` in
-`<dll_dir>\mods\` (falling back to `./mods`) — `coop.lua` and `patches.lua`
-are the bundled mods; add your own there too.
+and copy your `mods/` folder next to it. The DLL loads every `*.dll` in
+`<dll_dir>\mods\` before every `*.lua` (falling back to `./mods`). External
+mod DLLs export `wmtk_mod_register` and compile against `include/wmtk/`
+(`mod_api.h`, `mixin_api.h`, `helpers.h`); see the separate `wmtk-coop`
+repository for an example mod DLL and its Lua mods.
 
 The DLL exports `DirectInput8Create` and forwards it to the real
 `System32\dinput8.dll`, so the game runs normally with the toolkit loaded.
@@ -100,9 +100,8 @@ swap for `d3d9!Direct3DCreate9` plus COM vtable swaps on the D3D9 objects.
 - `` ` `` (tilde): toggle the ImGui overlay.
 - **wmtk Console** window: `TSC` input executes engine script commands,
   `Lua` input evaluates Lua.
-- **wmtk Co-op** window: `Enable 2P/3P/4P` buttons (or
-  `wmtk.enable_coop(n)` in the Lua console) drive the co-op state machine in
-  `mods/coop.lua`.
+- Mod panels (such as the co-op panel from `wmtk-coop`) appear in the
+  overlay when their mod is installed.
 
 ### Lua API (thin primitives)
 
@@ -123,9 +122,9 @@ function wmtk.on_init() end        -- once, engine globals live
 function wmtk.on_frame(dt) end     -- every rendered frame
 ```
 
-All multiplayer logic (state machine, per-level RTC/mission-end fixes) lives
-in `mods/*.lua` — not in C++. World detection and patch encoding are C++
-primitives (`wmtk.current_world()`, `wmtk.patch.*`).
+All mod logic (state machine, per-level RTC/mission-end fixes) lives in
+mods — not in C++. World detection and patch encoding are C++ primitives
+(`wmtk.current_world()`, `wmtk.patch.*`).
 
 ## Status
 

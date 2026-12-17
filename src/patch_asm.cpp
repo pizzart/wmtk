@@ -1,6 +1,7 @@
 // patch_asm.cpp - x86 patch encoders + asm bindings (from bind.cpp)
 // Also used by bind.cpp for the TSC hook cave and mem.write_bytes.
-// The asm.build builder (label/offset resolution) lives in mods/asm.lua
+// NOTE: the asm.build builder (label/offset resolution) lives in the
+// wmtk-coop repo mods/asm.lua
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX

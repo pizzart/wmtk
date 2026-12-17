@@ -12,15 +12,9 @@
 #include <cstdint>
 
 #include "wmtk/mixin_api.h"
+#include "wmtk/mod_api.h"
 
 namespace mixin {
-
-// Shared p2panel state block offsets (state_block("p2panel", 64), Lua+C++)
-inline constexpr int kPanelWant = 0;
-inline constexpr int kPanelSaved = 1;
-inline constexpr int kPanelActive = 2;
-inline constexpr int kPanelSavedOff = 3;
-// follow-offset trio: three u32 at +4,+8,+12
 
 // Register a named C handler for mixin.inject_c (false on duplicate/empty)
 bool register_c(const char *name, WmtkHookHandler fn);
@@ -34,9 +28,7 @@ void *alloc_mem(size_t size);
 // Registers mixin.* and wmtk.call*/state_block/panel_* Lua bindings
 void register_all(sol::state &lua);
 
-} // namespace mixin
+// Populate the public WmtkApi table for an external mod DLL
+void fill_mod_api(WmtkApi *api);
 
-// Patch handlers living beside their Lua in mods/ (compiled into core DLL)
-namespace patches_mixin {
-void register_handlers();
-} // namespace patches_mixin
+} // namespace mixin

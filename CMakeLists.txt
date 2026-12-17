@@ -67,7 +67,6 @@ add_library(wmtk SHARED
   src/lua/bind_impl.cpp
   src/patch_asm.cpp
   src/mixin.cpp
-  mods/patches_mixin.cpp
   src/trace.cpp
   src/lua/imgui_bind.cpp
   src/dinput8.def
@@ -76,8 +75,8 @@ set_target_properties(wmtk PROPERTIES OUTPUT_NAME "dinput8" PREFIX "")
 target_include_directories(wmtk PRIVATE src include)
 target_link_libraries(wmtk PUBLIC imgui spdlog libluajit sol2 DXSDK backward d3d9 dinput8 xinput dbghelp dwmapi zstd)
 
-# Regenerate wmtk.d.lua (EmmyLua/LuaLS annotations) whenever the binding
-# sources or the generator change.
+# Regenerate wmtk.d.lua (tracked in git) and lua_signatures.h (console
+# tooltip) whenever the binding sources or the generator change.
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
 	add_custom_command(
@@ -85,7 +84,6 @@ if(Python3_Interpreter_FOUND)
 		COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/gen_wmtk_d.py
 			-o ${CMAKE_SOURCE_DIR}/wmtk.d.lua
 		DEPENDS src/lua/bind.cpp src/patch_asm.cpp src/mixin.cpp src/lua/imgui_bind.cpp tools/gen_wmtk_d.py
-			mods/coop.lua mods/dbg.lua mods/patches.lua
 		COMMENT "Generating wmtk.d.lua (LuaLS annotations) + lua_signatures.h"
 		VERBATIM)
 	add_custom_target(wmtk_lua_ls ALL DEPENDS ${CMAKE_SOURCE_DIR}/wmtk.d.lua ${CMAKE_SOURCE_DIR}/src/lua/lua_signatures.h)

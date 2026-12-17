@@ -47,6 +47,7 @@ bool wmtk_handle_wndproc(HWND hWnd, UINT msg, WPARAM wParam,
                          LPARAM lParam); // true = handled
 void wmtk_set_module_path(const wchar_t *dir);
 void wmtk_shutdown();
+void wmtk_log_process_exit(const char *api, uint32_t code);
 extern bool g_show_overlay; // console.cpp; consume gate needs visibility
 
 // --- Generic IAT hook on WALL-E.exe
@@ -180,6 +181,64 @@ bool iat_hook_ordinal(HMODULE module, const char *dll_name, WORD ordinal,
   return false;
 }
 
+// --- Exit/abort logging hooks (game imports ExitProcess, TerminateProcess,
+// FatalAppExitA from KERNEL32; static CRT abort/_exit funnel through these)
+
+using ExitProcess_t = void(WINAPI *)(UINT);
+using TerminateProcess_t = BOOL(WINAPI *)(HANDLE, UINT);
+using FatalAppExitA_t = void(WINAPI *)(UINT, LPCSTR);
+
+ExitProcess_t g_orig_exit_process = nullptr;
+TerminateProcess_t g_orig_terminate_process = nullptr;
+FatalAppExitA_t g_orig_fatal_app_exit = nullptr;
+
+void WINAPI ExitProcess_hook(UINT code) {
+  wmtk_log_process_exit("ExitProcess", static_cast<uint32_t>(code));
+  if (g_orig_exit_process != nullptr) {
+    g_orig_exit_process(code);
+    for (;;)
+      Sleep(1000);
+  }
+  TerminateProcess(GetCurrentProcess(), code);
+}
+
+BOOL WINAPI TerminateProcess_hook(HANDLE process, UINT code) {
+  wmtk_log_process_exit("TerminateProcess", static_cast<uint32_t>(code));
+  if (g_orig_terminate_process != nullptr)
+    return g_orig_terminate_process(process, code);
+  return FALSE;
+}
+
+void WINAPI FatalAppExitA_hook(UINT action, LPCSTR message) {
+  wmtk_log_process_exit("FatalAppExitA", static_cast<uint32_t>(action));
+  if (g_orig_fatal_app_exit != nullptr)
+    g_orig_fatal_app_exit(action, message);
+}
+
+void install_exit_hooks(HMODULE exe) {
+  void *orig = nullptr;
+  if (iat_hook(exe, "KERNEL32.dll", "ExitProcess",
+               reinterpret_cast<void *>(&ExitProcess_hook), &orig)) {
+    g_orig_exit_process = reinterpret_cast<ExitProcess_t>(orig);
+    SPDLOG_DEBUG("wmtk: hooked ExitProcess (orig=0x{:08X})",
+                 static_cast<unsigned>(reinterpret_cast<uintptr_t>(orig)));
+  }
+  orig = nullptr;
+  if (iat_hook(exe, "KERNEL32.dll", "TerminateProcess",
+               reinterpret_cast<void *>(&TerminateProcess_hook), &orig)) {
+    g_orig_terminate_process = reinterpret_cast<TerminateProcess_t>(orig);
+    SPDLOG_DEBUG("wmtk: hooked TerminateProcess (orig=0x{:08X})",
+                 static_cast<unsigned>(reinterpret_cast<uintptr_t>(orig)));
+  }
+  orig = nullptr;
+  if (iat_hook(exe, "KERNEL32.dll", "FatalAppExitA",
+               reinterpret_cast<void *>(&FatalAppExitA_hook), &orig)) {
+    g_orig_fatal_app_exit = reinterpret_cast<FatalAppExitA_t>(orig);
+    SPDLOG_DEBUG("wmtk: hooked FatalAppExitA (orig=0x{:08X})",
+                 static_cast<unsigned>(reinterpret_cast<uintptr_t>(orig)));
+  }
+}
+
 // --- COM vtable swap helper
 
 namespace {
@@ -235,6 +294,7 @@ void init_thread() {
     return;
   }
 
+  install_exit_hooks(exe);
   install_d3d_hooks(exe);
   install_di_hooks(exe);
 

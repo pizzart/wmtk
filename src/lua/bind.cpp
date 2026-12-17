@@ -1,6 +1,6 @@
 // bind.cpp - Lua registration only: register_all wires wmtk.* to impls in
-// bind_impl.cpp / patch_asm.cpp / imgui_bind.cpp. Usage: mods/coop.lua
-// mods/patches.lua. Callbacks: wmtk.hooks.on_init/on_frame/on_imgui/on_command
+// bind_impl.cpp / patch_asm.cpp / imgui_bind.cpp. Usage: mods/*.lua.
+// Callbacks: wmtk.hooks.on_init/on_frame/on_imgui/on_command
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -300,8 +300,7 @@ void register_all(sol::state &lua) {
   // --- patch encoders (patch_asm.cpp)
   patch_asm::register_all(lua);
 
-  // --- mixin library (src/mixin.cpp) + C patch handlers (mods/*.cpp)
-  patches_mixin::register_handlers();
+  // --- mixin library (src/mixin.cpp)
   mixin::register_all(lua);
 
   // --- deferred coroutines

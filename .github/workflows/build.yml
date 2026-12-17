@@ -70,9 +70,9 @@ jobs:
       run: |
         $dll = Get-ChildItem -Path build -Recurse -Filter dinput8.dll | Select-Object -First 1
         if (-not $dll) { throw "dinput8.dll not found in build output" }
-        New-Item -ItemType Directory -Force pkg/mods | Out-Null
+        New-Item -ItemType Directory -Force pkg | Out-Null
         Copy-Item $dll.FullName pkg/dinput8.dll
-        Copy-Item mods/*.lua pkg/mods/
+        if (Test-Path mods/*.lua) { New-Item -ItemType Directory -Force pkg/mods | Out-Null; Copy-Item mods/*.lua pkg/mods/ }
         Compress-Archive -Path pkg/* -DestinationPath wmtk-dinput8.zip
 
     - name: Upload artifact

@@ -99,14 +99,6 @@ function wmtk.menu_dialog_count() end
 ---@return boolean
 function wmtk.overlay_open() end
 
----@return boolean
-function wmtk.panel_get() end
-
----@param want number
----@param saved number
----@param active boolean
-function wmtk.panel_set(want, saved, active) end
-
 --- Number of active players in the current level (engine
 --- ScriptManager_G::GetNbPlayer) NOTE: split_mgr+0x18>>14 is the *world*
 --- count, not the player count
@@ -1955,7 +1947,7 @@ function wmtk.world.get_current() end
 ---@return any
 function wmtk.world.is_active() end
 
---- x86 asm encoders: jmp/jz/call/lea/mov forms encode bytes, hex formats, code_cave finds space. asm.build (mods/asm.lua) adds a label-resolving builder.
+--- x86 asm encoders: jmp/jz/call/lea/mov forms encode bytes, hex formats, code_cave finds space. asm.build (wmtk-coop mods/asm.lua) adds a label-resolving builder.
 asm = {}
 --- add reg,imm (imm8 form when it fits, imm32 otherwise)
 ---@param reg string

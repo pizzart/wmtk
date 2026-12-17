@@ -878,7 +878,7 @@ WRAPPER_DOCS = {
 TABLE_DOCS = {
     "wmtk": "wmtk toolkit Lua API.",
     "wmtk.mem": "Raw memory read/write primitives.",
-    "asm": "x86 asm encoders: jmp/jz/call/lea/mov forms encode bytes, hex formats, code_cave finds space. asm.build (mods/asm.lua) adds a label-resolving builder.",
+    "asm": "x86 asm encoders: jmp/jz/call/lea/mov forms encode bytes, hex formats, code_cave finds space. asm.build (wmtk-coop mods/asm.lua) adds a label-resolving builder.",
     "wmtk.g": "Current global object pointers (call to get the address).",
     "wmtk.hooks": "Lifecycle hooks — assign functions here: on_init(), on_frame(dt), on_imgui().",
     "wmtk.log": "Logging to the wmtk log (spdlog backend).",
@@ -1045,19 +1045,22 @@ def emit(path_funcs, consts, out):
 
 
 def parse_lua_mods():
-    """Global functions defined by mods/*.lua (coop.*, dbg.*, wmtk.hooks.*).
+    """Global functions defined by mods/*.lua.
 
     Same tuple shape as C++ bindings: (path, [(name, type, optional)],
     rets, doc). Lua-defined params carry no type info -> "any".
     """
     funcs = []
-    for f in sorted((ROOT / "mods").glob("*.lua")):
+    mods_dir = ROOT / "mods"
+    if not mods_dir.is_dir():
+        return funcs
+    for f in sorted(mods_dir.glob("*.lua")):
         text = f.read_text(encoding="utf-8", errors="replace")
         for m in re.finditer(
             r"(?m)^function\s+([A-Za-z_][\w.]*)\s*\(([^)]*)\)", text
         ):
             path = m.group(1)
-            if not path.startswith(("coop.", "dbg.", "wmtk.hooks.")):
+            if path.startswith("wmtk.hooks."):
                 continue
             ps = [
                 (p.strip(), "any", False)

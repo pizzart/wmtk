@@ -7,7 +7,7 @@
 #include <string>
 
 // x86 patch encoders + the wmtk.patch Lua table (moved out of bind.cpp)
-// Used by mods/patches.lua to build code-cave fixes; encode_jmp /
+// Used by Lua mods to build code-cave fixes; encode_jmp /
 // encode_mov_imm / find_code_cave / protect_write are also called from
 // bind.cpp (TSC command hook cave, mem.write_bytes)
 namespace patch_asm {

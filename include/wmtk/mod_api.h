@@ -1,8 +1,8 @@
 #pragma once
 
-// External per-mod DLL registration API (option B: mods/<name>.dll loaded
-// beside its .lua). In-repo handlers compiled into the core DLL use
-// src/mixin.h instead; both paths land in the same handler registry
+// External per-mod DLL registration API (mods/<name>.dll loaded beside its
+// .lua). Both external DLLs and any in-repo handlers land in the same handler
+// registry
 
 #include <stddef.h>
 #include <stdint.h>
