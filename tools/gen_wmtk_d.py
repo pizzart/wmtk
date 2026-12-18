@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Generate wmtk.d.lua — EmmyLua/LuaLS annotations for the wmtk Lua API.
 
-Parses the sol2 registration calls in src/lua/bind.cpp, src/patch_asm.cpp,
-src/mixin.cpp and src/lua/imgui_bind.cpp
+Parses the sol2 registration calls in src/api/lua/bind.cpp,
+src/api/common/patch_asm.cpp, src/api/common/mixin.cpp and
+src/api/lua/imgui_bind.cpp
 (set_function / create_table_with / table aliases / constant tables) and emits
 a .lua stub file that lua-language-server can index for completion, hover and
 diagnostics.
@@ -20,10 +21,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CPP_FILES = [
-    ROOT / "src" / "lua" / "bind.cpp",
-    ROOT / "src" / "patch_asm.cpp",
-    ROOT / "src" / "mixin.cpp",
-    ROOT / "src" / "lua" / "imgui_bind.cpp",
+    ROOT / "src" / "api" / "lua" / "bind.cpp",
+    ROOT / "src" / "api" / "common" / "patch_asm.cpp",
+    ROOT / "src" / "api" / "common" / "mixin.cpp",
+    ROOT / "src" / "api" / "lua" / "imgui_bind.cpp",
 ]
 IMGUI_H = ROOT / "lib" / "imgui" / "imgui" / "imgui.h"
 DEFAULT_OUT = ROOT / "wmtk.d.lua"
@@ -101,7 +102,7 @@ def enum_values():
 
 def write_if_changed(path, text):
     # Avoid bumping mtime when content is unchanged: lua_signatures.h is
-    # a compile input, so a rewrite alone would force dependents (wmtk.cpp)
+    # a compile input, so a rewrite alone would force dependents (console.cpp)
     # to rebuild even though nothing actually changed
     try:
         if path.read_text(encoding="utf-8") == text:
@@ -880,9 +881,9 @@ TABLE_DOCS = {
     "wmtk.mem": "Raw memory read/write primitives.",
     "asm": "x86 asm encoders: jmp/jz/call/lea/mov forms encode bytes, hex formats, code_cave finds space. asm.build (wmtk-coop mods/asm.lua) adds a label-resolving builder.",
     "wmtk.g": "Current global object pointers (call to get the address).",
-    "wmtk.hooks": "Lifecycle hooks — assign functions here: on_init(), on_frame(dt), on_imgui().",
+    "wmtk.mods": "Loaded mod exports keyed by mod name (console access; per-mod exports tables).",
     "wmtk.log": "Logging to the wmtk log (spdlog backend).",
-    "wmtk.ui": "Dear ImGui bindings — call inside wmtk.hooks.on_imgui().",
+    "wmtk.ui": "Dear ImGui bindings — call inside a mod on_imgui hook.",
     "wmtk.ui.io": "ImGui IO state (delta time, mouse, capture flags).",
     "wmtk.ui.key": "ImGuiKey constants for ui.is_key_*/ui.io.",
     "wmtk.ui.col": "ImGuiCol_* style color constants for push_style_color.",
@@ -948,17 +949,26 @@ def emit(path_funcs, consts, out):
         ensure(parent)
         tables[parent]["consts"].append((key, rhs))
 
-    # known hook signatures (wmtk.hooks is populated by mods, not bind.cpp).
-    # Emitted as typed nil fields, NOT function stubs — mods assign real
-    # functions to them, and duplicate `function` definitions would trigger
-    # lua_ls "duplicate definition" warnings.
-    hooks = {
-        "on_init": ([], []),
-        "on_frame": ([("dt", "number", False)], ["any"]),
-        "on_imgui": ([], []),
-    }
-    ensure("wmtk.hooks")
-    tables["wmtk.hooks"]["hook_fields"] = hooks
+    # console-facing mod exports registry
+    ensure("wmtk.mods")
+    # mod return / metadata contract classes (mods live outside core)
+    mod_classes = """---@class WmtkModHooks
+---@field on_init? fun()
+---@field on_frame? fun(dt: number)
+---@field on_imgui? fun()
+---@field on_command? fun(cmd: string)
+
+---@class WmtkModInternal
+---@field hooks? WmtkModHooks
+
+---@class WmtkMod
+---@field _wmtk? WmtkModInternal
+
+---@class WmtkModMeta
+---@field deps? string[]
+---@field init? string
+---@field dlls? string[]
+"""
 
     lines = []
     a = lines.append
@@ -968,6 +978,9 @@ def emit(path_funcs, consts, out):
     a("--")
     a("-- Place this file where lua-language-server indexes it")
     a("-- (e.g. workspace.library in .luarc.json, or a lua/ source dir).")
+    a("")
+    for line in mod_classes.splitlines():
+        a(line)
     a("")
 
     emitted_tables = set()
@@ -1010,14 +1023,6 @@ def emit(path_funcs, consts, out):
                     lit = str(v)
                 a(f"    {k} = {lit}, -- {rhs}")
             a("}")
-        # hook fields -> typed nil assignments (mods provide implementations)
-        for hname, (hparams, hrets) in sorted(info.get("hook_fields", {}).items()):
-            sig = "fun(" + ", ".join(f"{sanitize(p[0])}: {p[1]}" for p in hparams) + ")"
-            if hrets and hrets != ["any"]:
-                sig += ": " + ", ".join(hrets)
-            field = path + "." + hname
-            a(f"---@type {sig}")
-            a(f"{field} = nil")
         for name, params, rets, doc in sorted(info["funcs"]):
             lua_path = f"{path}.{name}"
             sparams = [(sanitize(p[0]), p[1]) for p in params]
@@ -1108,7 +1113,7 @@ def signature_entry_lines(name, sig):
 
 
 def emit_signatures_header(all_funcs, out_path):
-    """src/lua/lua_signatures.h: {name, signature} table for the Lua console
+    """src/api/lua/lua_signatures.h: {name, signature} table for the Lua console
     input tooltip (deduped by path, first wins)."""
     lines = [
         "#pragma once",
@@ -1149,7 +1154,7 @@ def main():
         all_funcs += funcs
         all_consts += consts
 
-    # wmtk.log is registered in wmtk.cpp via nested lua.create_table_with +
+    # wmtk.log is registered in log_api.cpp via nested lua.create_table_with +
     # C function pointers — a shape the parser doesn't cover. Declared
     # manually here (signatures from lua_log_impl/lua_log_any).
     log_doc = "Write a message to the wmtk log (string.format args)."
@@ -1183,7 +1188,7 @@ def main():
     emit(all_funcs, all_consts, out)
 
     lua_funcs = parse_lua_mods()
-    emit_signatures_header(all_funcs + lua_funcs, ROOT / "src" / "lua" / "lua_signatures.h")
+    emit_signatures_header(all_funcs + lua_funcs, ROOT / "src" / "api" / "lua" / "lua_signatures.h")
     print(f"lua_signatures.h: {len(all_funcs) + len(lua_funcs)} signatures")
 
 

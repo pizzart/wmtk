@@ -1,7 +1,7 @@
 #pragma once
 
 // Convenience forwards over WmtkApi for external mods (store the api
-// pointer passed to wmtk_mod_register in a module-global)
+// pointer passed to wmtk_dll_register in a module-global)
 
 #include <stddef.h>
 #include <stdint.h>

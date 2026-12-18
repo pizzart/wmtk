@@ -31,11 +31,11 @@
 #include <chrono>
 #include <thread>
 
-#include "addr.h"
-#include "console.h"
-#include "mem.h"
-#include "mixin.h"
-#include "patch_asm.h"
+#include "core/addr.h"
+#include "api/lua/lua_state.h"
+#include "core/mem.h"
+#include "api/common/mixin.h"
+#include "api/common/patch_asm.h"
 
 using std::string;
 using std::vector;
@@ -791,15 +791,280 @@ uintptr_t scan_call(const Inject &, uintptr_t func_rt, uintptr_t call_rt,
   return 0;
 }
 
-// Read n bytes at addr (0 on fault)
+// Read n bytes at addr (empty on fault)
 string read_bytes_at(uintptr_t addr, size_t n) {
   string out(n, '\0');
-  MEMORY_BASIC_INFORMATION mbi{};
-  if (VirtualQuery(ptr_at<const void>(addr), &mbi, sizeof(mbi)) == 0 ||
-      mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-    return {};
-  std::memcpy(out.data(), ptr_at<const void>(addr), n);
+  for (size_t i = 0; i < n; ++i) {
+    uint8_t b = 0;
+    if (!mem_read<uint8_t>(addr + i, b))
+      return {};
+    out[i] = static_cast<char>(b);
+  }
   return out;
+}
+
+// Minimal x86-32 instruction length decode for site boundary checks
+bool x86_len_one(const uint8_t *p, size_t avail, size_t &len) {
+  size_t i = 0;
+  bool op66 = false;
+  bool op67 = false;
+  while (i < avail) {
+    const uint8_t b = p[i];
+    if (b == 0x66) {
+      op66 = true;
+      ++i;
+      continue;
+    }
+    if (b == 0x67) {
+      op67 = true;
+      ++i;
+      continue;
+    }
+    if (b == 0xF0 || b == 0xF2 || b == 0xF3 || b == 0x2E || b == 0x36 ||
+        b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65) {
+      ++i;
+      continue;
+    }
+    break;
+  }
+  if (i >= avail)
+    return false;
+  const uint8_t op = p[i++];
+
+  // ModRM (+ SIB/displacement) byte count at offset `at`, -1 on overflow
+  auto modrm_len = [&](size_t at, int &regfield) -> int {
+    if (at >= avail)
+      return -1;
+    const uint8_t m = p[at];
+    regfield = (m >> 3) & 7;
+    const int mod = m >> 6;
+    const int rm = m & 7;
+    size_t n = 1;
+    if (mod != 3) {
+      if (rm == 4) { // SIB follows
+        if (at + n >= avail)
+          return -1;
+        const uint8_t sib = p[at + n++];
+        if (mod == 0 && (sib & 7) == 5)
+          n += 4;
+      } else if (rm == 5 && mod == 0) {
+        n += 4;
+      }
+      if (mod == 1)
+        n += 1;
+      else if (mod == 2)
+        n += 4;
+    }
+    if (at + n > avail)
+      return -1;
+    return static_cast<int>(n);
+  };
+
+  const size_t imm32sz = op66 ? 2 : 4;
+  size_t imm = 0;
+  bool modrm = false;
+  int regfield = 0;
+
+  if (op == 0x0F) {
+    if (i >= avail)
+      return false;
+    const uint8_t op2 = p[i++];
+    if (op2 == 0x38 || op2 == 0x3A) { // 3-byte opcode maps
+      if (i >= avail)
+        return false;
+      ++i; // op3
+      const int ml = modrm_len(i, regfield);
+      if (ml < 0)
+        return false;
+      i += static_cast<size_t>(ml);
+      if (op2 == 0x3A)
+        ++i;
+      if (i > avail)
+        return false;
+      len = i;
+      return true;
+    }
+    if (op2 >= 0x80 && op2 <= 0x8F) { // jcc rel16/32
+      i += imm32sz;
+      if (i > avail)
+        return false;
+      len = i;
+      return true;
+    }
+    if (op2 == 0x05 || op2 == 0x06 || op2 == 0x07 || op2 == 0x08 ||
+        op2 == 0x09 || op2 == 0x0B || op2 == 0x30 || op2 == 0x31 ||
+        op2 == 0x32 || op2 == 0x33 || op2 == 0x34 || op2 == 0x35 ||
+        op2 == 0x37 || op2 == 0x77 || op2 == 0xAA || op2 == 0xA2 ||
+        op2 == 0xA8 || op2 == 0xA9) {
+      len = i; // singletons without ModRM
+      return true;
+    }
+    const bool has_modrm =
+        op2 == 0x00 || op2 == 0x01 || op2 == 0x02 || op2 == 0x03 ||
+        op2 == 0x0D || op2 == 0x0F || (op2 >= 0x10 && op2 <= 0x17) ||
+        (op2 >= 0x18 && op2 <= 0x1F) || (op2 >= 0x20 && op2 <= 0x23) ||
+        (op2 >= 0x28 && op2 <= 0x2F) || (op2 >= 0x40 && op2 <= 0x4F) ||
+        (op2 >= 0x50 && op2 <= 0x6F) || (op2 >= 0x70 && op2 <= 0x76) ||
+        (op2 >= 0x90 && op2 <= 0x9F) || op2 == 0xA3 || op2 == 0xA4 ||
+        op2 == 0xA5 || op2 == 0xAB || op2 == 0xAC || op2 == 0xAD ||
+        op2 == 0xAE || op2 == 0xAF || (op2 >= 0xB0 && op2 <= 0xBF) ||
+        (op2 >= 0xC0 && op2 <= 0xC7) || (op2 >= 0xD0 && op2 <= 0xFF);
+    if (!has_modrm)
+      return false;
+    const int ml = modrm_len(i, regfield);
+    if (ml < 0)
+      return false;
+    i += static_cast<size_t>(ml);
+    if (op2 == 0x0F || op2 == 0x70 || op2 == 0x71 || op2 == 0x72 ||
+        op2 == 0x73 || op2 == 0xA4 || op2 == 0xA5 || op2 == 0xAC ||
+        op2 == 0xAD || op2 == 0xBA || op2 == 0xC2 || op2 == 0xC4 ||
+        op2 == 0xC5 || op2 == 0xC6)
+      i += 1; // imm8
+    if (i > avail)
+      return false;
+    len = i;
+    return true;
+  }
+
+  if (op < 0x40) {
+    const int sub = op & 7;
+    if (sub <= 3)
+      modrm = true;
+    else if (sub == 4)
+      imm = 1;
+    else if (sub == 5)
+      imm = imm32sz;
+  } else if (op >= 0x40 && op <= 0x5F) {
+    // inc/dec/push/pop reg
+  } else if (op == 0x60 || op == 0x61) {
+    // pusha/popa
+  } else if (op == 0x62 || op == 0x63) {
+    modrm = true;
+  } else if (op == 0x68) {
+    imm = imm32sz;
+  } else if (op == 0x69) {
+    modrm = true;
+    imm = imm32sz;
+  } else if (op == 0x6A) {
+    imm = 1;
+  } else if (op == 0x6B) {
+    modrm = true;
+    imm = 1;
+  } else if (op >= 0x6C && op <= 0x6F) {
+    // ins/outs
+  } else if (op >= 0x70 && op <= 0x7F) {
+    imm = 1; // jcc rel8
+  } else if (op == 0x80 || op == 0x82) {
+    modrm = true;
+    imm = 1;
+  } else if (op == 0x81) {
+    modrm = true;
+    imm = imm32sz;
+  } else if (op == 0x83) {
+    modrm = true;
+    imm = 1;
+  } else if (op >= 0x84 && op <= 0x8F) {
+    modrm = true;
+  } else if (op == 0x9A) {
+    imm = op66 ? 4 : 6; // far call ptr16:32
+  } else if (op >= 0x90 && op <= 0x9F) {
+    // nop/xchg/cbw/pushfd/...
+  } else if (op >= 0xA0 && op <= 0xA3) {
+    imm = op67 ? 2 : 4; // moffs
+  } else if (op >= 0xA4 && op <= 0xA7) {
+    // string ops
+  } else if (op == 0xA8) {
+    imm = 1;
+  } else if (op == 0xA9) {
+    imm = imm32sz;
+  } else if (op >= 0xAA && op <= 0xAF) {
+    // string ops
+  } else if (op >= 0xB0 && op <= 0xB7) {
+    imm = 1;
+  } else if (op >= 0xB8 && op <= 0xBF) {
+    imm = imm32sz;
+  } else if (op == 0xC0 || op == 0xC1) {
+    modrm = true;
+    imm = 1;
+  } else if (op == 0xC2 || op == 0xCA) {
+    imm = 2; // ret/retf imm16
+  } else if (op == 0xC3 || op == 0xCB || op == 0xCF) {
+    // ret/retf/iret
+  } else if (op == 0xC4 || op == 0xC5) {
+    modrm = true;
+  } else if (op == 0xC6) {
+    modrm = true;
+    imm = 1;
+  } else if (op == 0xC7) {
+    modrm = true;
+    imm = imm32sz;
+  } else if (op == 0xC8) {
+    imm = 3; // enter imm16, imm8
+  } else if (op == 0xC9) {
+    // leave
+  } else if (op == 0xCC || op == 0xCE || op == 0xF1) {
+    // int3/into/int1
+  } else if (op == 0xCD) {
+    imm = 1;
+  } else if (op >= 0xD0 && op <= 0xD3) {
+    modrm = true;
+  } else if (op == 0xD4 || op == 0xD5) {
+    imm = 1;
+  } else if (op == 0xD6 || op == 0xD7) {
+    // salc/xlat
+  } else if (op >= 0xD8 && op <= 0xDF) {
+    modrm = true; // x87
+  } else if (op >= 0xE0 && op <= 0xE3) {
+    imm = 1; // loop/jcxz rel8
+  } else if (op >= 0xE4 && op <= 0xE7) {
+    imm = 1;
+  } else if (op == 0xE8 || op == 0xE9) {
+    imm = imm32sz; // call/jmp rel16/32
+  } else if (op == 0xEA) {
+    imm = op66 ? 4 : 6; // far jmp ptr16:32
+  } else if (op == 0xEB) {
+    imm = 1; // jmp rel8
+  } else if (op >= 0xEC && op <= 0xEF) {
+    // in/out dx
+  } else if (op == 0xF4 || op == 0xF5) {
+    // hlt/cmc
+  } else if (op == 0xF6) {
+    modrm = true; // imm8 when reg field is 0/1, resolved below
+  } else if (op == 0xF7) {
+    modrm = true; // imm32 when reg field is 0/1, resolved below
+  } else if (op == 0xFE || op == 0xFF) {
+    modrm = true;
+  } else {
+    return false;
+  }
+
+  if (modrm) {
+    const int ml = modrm_len(i, regfield);
+    if (ml < 0)
+      return false;
+    i += static_cast<size_t>(ml);
+    if (op == 0xF6 && (regfield == 0 || regfield == 1))
+      imm = 1;
+    else if (op == 0xF7 && (regfield == 0 || regfield == 1))
+      imm = imm32sz;
+  }
+  i += imm;
+  if (i > avail)
+    return false;
+  len = i;
+  return true;
+}
+
+// Whole-instruction byte count covering at least min_len (0 on decode fail)
+size_t x86_site_boundary(const uint8_t *p, size_t avail, size_t min_len) {
+  size_t total = 0;
+  while (total < min_len) {
+    size_t one = 0;
+    if (!x86_len_one(p + total, avail - total, one) || one == 0 || one > 15)
+      return 0;
+    total += one;
+  }
+  return total;
 }
 
 int install_inject_inner(const sol::object &target, const sol::table &spec,
@@ -858,6 +1123,23 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
   site_len = std::max(site_len, expect.size());
   if (site_len < 5)
     throw sol::error("mixin: site len/expect must cover >= 5 bytes");
+
+  // Never resume mid-instruction when len/expect stop inside an instruction
+  string look = read_bytes_at(site, site_len + 15);
+  if (look.size() == site_len + 15) {
+    const size_t full = x86_site_boundary(
+        reinterpret_cast<const uint8_t *>(look.data()), look.size(), site_len);
+    if (full > site_len) {
+      SPDLOG_WARN("wmtk.mixin: site 0x{:X} len {} splits instruction; "
+                  "extending to {}",
+                  site, site_len, full);
+      site_len = full;
+    } else if (full == 0) {
+      SPDLOG_WARN(
+          "wmtk.mixin: site 0x{:X} length decode failed; keeping len {}", site,
+          site_len);
+    }
+  }
 
   string stolen = read_bytes_at(site, site_len);
   if (stolen.size() != site_len)

@@ -16,10 +16,11 @@
 
 #include <spdlog/spdlog.h>
 
-#include "addr.h"
-#include "hooks.h"
-#include "hooks_internal.h"
-#include "mem.h"
+#include "core/addr.h"
+#include "hooks/hooks.h"
+#include "hooks/hooks_internal.h"
+#include "ui/ui.h"
+#include "core/mem.h"
 
 using std::string;
 

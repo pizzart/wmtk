@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define WMTK_MOD_ABI_VERSION 1
+#define WMTK_MOD_ABI_VERSION 2
 
 // Action a handler requests via HookCtx.action (bridge commits after return)
 typedef enum WmtkHookAction {

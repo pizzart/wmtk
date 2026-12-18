@@ -12,18 +12,14 @@
 
 #include <spdlog/spdlog.h>
 
-#include "addr.h"
-#include "hooks.h"
-#include "hooks_internal.h"
-#include "mem.h"
+#include "core/addr.h"
+#include "hooks/hooks.h"
+#include "hooks/hooks_internal.h"
+#include "core/mem.h"
 
-// Implemented in wmtk.cpp
-void wmtk_frame(); // called from the Present hook
-namespace wmtk_bind {
-int flush_exec_queue();
-} // namespace wmtk_bind
-void wmtk_reset_pre();  // before IDirect3DDevice9::Reset
-void wmtk_reset_post(); // after  IDirect3DDevice9::Reset
+#include "api/common/exec_api.h"
+#include "core/core.h"
+#include "ui/ui.h"
 
 using std::string;
 
@@ -109,14 +105,14 @@ HRESULT WINAPI Present_hook(IDirect3DDevice9 *self, CONST RECT *src,
   HRESULT hr = g_orig_present(self, src, dst, dst_wnd, dirty);
   // Run queued engine commands here - after Present returns, outside any
   // D3D call. Executing split/world commands from inside Present deadlocks
-  wmtk_bind::flush_exec_queue();
+  exec_api::flush_exec_queue();
   return hr;
 }
 
 HRESULT WINAPI Reset_hook(IDirect3DDevice9 *self, D3DPRESENT_PARAMETERS *pp) {
-  wmtk_reset_pre();
+  ui::reset_pre();
   HRESULT hr = g_orig_reset(self, pp);
-  wmtk_reset_post();
+  ui::reset_post();
   we::g_device_lost = FAILED(hr);
   return hr;
 }

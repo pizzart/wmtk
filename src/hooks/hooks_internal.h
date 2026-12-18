@@ -27,8 +27,6 @@ template <size_t N> void **vtable_clone(void *object) {
   return copy;
 }
 
-extern bool g_show_overlay; // console.cpp; consume gate needs visibility
-
 // Subclass the game window (hooks.cpp); called from the D3D9 device hook
 void wmtk_ensure_input_hook();
 

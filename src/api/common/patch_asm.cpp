@@ -13,9 +13,9 @@
 #include <stdexcept>
 #include <utility>
 
-#include "addr.h"
-#include "mem.h"
-#include "patch_asm.h"
+#include "core/addr.h"
+#include "core/mem.h"
+#include "api/common/patch_asm.h"
 
 using std::string;
 

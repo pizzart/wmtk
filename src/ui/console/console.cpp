@@ -1,7 +1,5 @@
-// console.cpp - ImGui overlay UI: DX9 device-state tracking, ImGui
-// init/frame, and the console window (log view, TSC/Lua inputs with
-// completion and tooltips). Called from wmtk.cpp's frame glue via the
-// wmtk_imgui_* entry points declared in console.h
+// console.cpp - ImGui console overlay window: log view, TSC/Lua inputs
+// with completion, signatures and tooltips. Drawn by ui::frame()
 
 #include <cstdint>
 #define WIN32_LEAN_AND_MEAN
@@ -21,11 +19,7 @@
 #include <string>
 #include <vector>
 
-#include <d3d9.h>
-
 #include <imgui.h>
-#include <imgui_impl_dx9.h>
-#include <imgui_impl_win32.h>
 #include <imgui_internal.h>
 #include <spdlog/sinks/ringbuffer_sink.h>
 #include <spdlog/spdlog.h>
@@ -36,160 +30,16 @@
 #define SOL_DEFAULT_PASS_ON_ERROR 1
 #include <sol/sol.hpp>
 
-#include "addr.h"
-#include "lua/bind.h"
-#include "lua/bind_impl.h"
-#include "console.h"
+#include "api/common/exec_api.h"
+#include "api/common/snippets.h"
+#include "api/lua/lua_signatures.h"
+#include "api/lua/lua_state.h"
+#include "core/addr.h"
+#include "core/tsc_commands.h"
 #include "hooks/hooks.h"
-#include "lua/lua_signatures.h"
-#include "tsc_commands.h"
+#include "ui/console/console.h"
 
 using std::string;
-
-bool g_show_overlay = false;
-bool g_imgui_ready = false;
-
-// --- DX9 device-state tracking (kept from fmtk)
-
-enum class WMTKDX9DeviceState : uint8_t {
-  Unknown,
-  Ready,
-  Lost,
-  Unavailable,
-};
-
-struct WMTKDX9StateTracker {
-  WMTKDX9DeviceState last_state = WMTKDX9DeviceState::Unknown;
-  bool imgui_device_objects_valid = false;
-};
-
-static WMTKDX9StateTracker g_dx9_state{};
-
-static void update_imgui_cursor_policy() {
-  if (ImGui::GetCurrentContext() == nullptr)
-    return;
-
-  ImGuiIO &io = ImGui::GetIO();
-  // Let the game own the OS cursor and draw an ImGui cursor only when overlay
-  // is open
-  io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
-  io.MouseDrawCursor = g_show_overlay;
-}
-
-static const char *dx9_device_state_to_string(WMTKDX9DeviceState state) {
-  switch (state) {
-  case WMTKDX9DeviceState::Ready:
-    return "ready";
-  case WMTKDX9DeviceState::Lost:
-    return "lost";
-  case WMTKDX9DeviceState::Unavailable:
-    return "unavailable";
-  case WMTKDX9DeviceState::Unknown:
-  default:
-    return "unknown";
-  }
-}
-
-static WMTKDX9DeviceState get_dx9_device_state(HRESULT test_result,
-                                               bool engine_device_lost) {
-  if (engine_device_lost || test_result == D3DERR_DEVICELOST ||
-      test_result == D3DERR_DEVICENOTRESET)
-    return WMTKDX9DeviceState::Lost;
-  if (test_result == D3D_OK)
-    return WMTKDX9DeviceState::Ready;
-  return WMTKDX9DeviceState::Unavailable;
-}
-
-static void update_dx9_imgui_device_state() {
-  if (ImGui::GetCurrentContext() == nullptr)
-    return;
-
-  IDirect3DDevice9 *dev = static_cast<IDirect3DDevice9 *>(we::g_d3d_device);
-  if (dev == nullptr) {
-    if (g_dx9_state.last_state != WMTKDX9DeviceState::Unavailable) {
-      SPDLOG_WARN("DX9 transition: {} -> {}",
-                  dx9_device_state_to_string(g_dx9_state.last_state),
-                  dx9_device_state_to_string(WMTKDX9DeviceState::Unavailable));
-      g_dx9_state.last_state = WMTKDX9DeviceState::Unavailable;
-    }
-    if (g_dx9_state.imgui_device_objects_valid) {
-      ImGui_ImplDX9_InvalidateDeviceObjects();
-      g_dx9_state.imgui_device_objects_valid = false;
-      SPDLOG_INFO("DX9 ImGui: invalidated device objects (device unavailable)");
-    }
-    return;
-  }
-
-  HRESULT test_result = dev->TestCooperativeLevel();
-  if (we::g_device_lost && test_result == D3D_OK) {
-    SPDLOG_WARN(
-        "DX9: device_lost was set while device is ready; clearing stale flag");
-    we::g_device_lost = false;
-  }
-
-  WMTKDX9DeviceState next_state =
-      get_dx9_device_state(test_result, we::g_device_lost);
-  if (next_state != g_dx9_state.last_state) {
-    SPDLOG_DEBUG("DX9 transition: {} -> {} (TestCooperativeLevel=0x{:08X}, "
-                 "device_lost={})",
-                 dx9_device_state_to_string(g_dx9_state.last_state),
-                 dx9_device_state_to_string(next_state),
-                 static_cast<unsigned int>(test_result),
-                 we::g_device_lost ? 1 : 0);
-    g_dx9_state.last_state = next_state;
-  }
-
-  if (next_state == WMTKDX9DeviceState::Lost ||
-      next_state == WMTKDX9DeviceState::Unavailable) {
-    if (g_dx9_state.imgui_device_objects_valid) {
-      ImGui_ImplDX9_InvalidateDeviceObjects();
-      g_dx9_state.imgui_device_objects_valid = false;
-      SPDLOG_INFO("DX9 ImGui: invalidated device objects");
-    }
-    return;
-  }
-
-  if (next_state == WMTKDX9DeviceState::Ready &&
-      !g_dx9_state.imgui_device_objects_valid) {
-    if (ImGui_ImplDX9_CreateDeviceObjects()) {
-      g_dx9_state.imgui_device_objects_valid = true;
-      SPDLOG_INFO("DX9 ImGui: recreated device objects");
-    } else {
-      SPDLOG_WARN("DX9 ImGui: failed to recreate device objects");
-    }
-  }
-}
-
-// --- ImGui init / frame (called from hooks.cpp)
-
-void wmtk_imgui_init() {
-  IMGUI_CHECKVERSION();
-  ImGui::CreateContext();
-  ImGuiIO &io = ImGui::GetIO();
-  // ini lives in .wmtk/conf with the other wmtk state (logs/snips/traces)
-  CreateDirectoryA(".wmtk", nullptr);
-  CreateDirectoryA(".wmtk\\conf", nullptr);
-  io.IniFilename = ".wmtk\\conf\\imgui.ini";
-  io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-  io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
-  // Window moves from the title bar only: dragging on empty space (log
-  // text is not an item) must reach drag-selection, not window move
-  io.ConfigWindowsMoveFromTitleBarOnly = true;
-
-  ImGuiStyle &style = ImGui::GetStyle();
-  ImGui::StyleColorsDark();
-  // style.FontSizeBase = 14.0f;
-
-  ImGui_ImplWin32_Init(we::g_hwnd);
-  ImGui_ImplDX9_Init(static_cast<IDirect3DDevice9 *>(we::g_d3d_device));
-  update_imgui_cursor_policy();
-  g_dx9_state.last_state = WMTKDX9DeviceState::Unknown;
-  g_dx9_state.imgui_device_objects_valid = true;
-  update_dx9_imgui_device_state();
-  g_imgui_ready = true;
-
-  SPDLOG_INFO("wmtk: ImGui initialized");
-}
 
 // --- Console + overlay UI
 
@@ -1330,7 +1180,7 @@ struct Console {
     }
     // Remember after running (memory only, no file write), so a helper
     // call in this line still sees the previous command as the last one
-    wmtk_bind::note_last_command(s);
+    snippets::note_last_command(s);
   }
 
   void ExecCommand(const char *command_line) {
@@ -1360,89 +1210,20 @@ struct Console {
 
     tsc_input.AddToHistory(line.c_str());
 
-    wmtk_bind::exec_command(line.c_str());
+    exec_api::exec_command(line.c_str());
 
     // On command input, we scroll to bottom even if AutoScroll==false
     ScrollToBottom = true;
   }
 };
 
-// Poll the mouse directly: while the engine's modal menu owns the mouse
-// our hwnd gets no WM_MOUSE* messages to feed ImGui
-static void poll_imgui_mouse() {
-  if (we::g_hwnd == nullptr || GetForegroundWindow() != we::g_hwnd)
-    return;
+namespace ui {
+namespace console {
 
-  ImGuiIO &io = ImGui::GetIO();
-
-  POINT pt{};
-  if (GetCursorPos(&pt) && ScreenToClient(we::g_hwnd, &pt))
-    io.AddMousePosEvent(static_cast<float>(pt.x), static_cast<float>(pt.y));
-
-  static const int vk_buttons[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON,
-                                   VK_XBUTTON1, VK_XBUTTON2};
-  for (int i = 0; i < 5; ++i)
-    io.AddMouseButtonEvent(i, (GetAsyncKeyState(vk_buttons[i]) & 0x8000) != 0);
+void draw() {
+  static Console console;
+  console.Draw();
 }
 
-void wmtk_imgui_frame(bool scripts_loaded) {
-  update_imgui_cursor_policy();
-
-  // Start the Dear ImGui frame
-  ImGui_ImplDX9_NewFrame();
-  ImGui_ImplWin32_NewFrame();
-  poll_imgui_mouse();
-  ImGui::NewFrame();
-
-  if (g_show_overlay) {
-    static Console console;
-    console.Draw();
-  }
-
-  // Lua UI hook: mods draw ImGui widgets here (wmtk.ui bindings). Runs
-  // every rendered frame so mods can do always-on HUDs too
-  if (scripts_loaded)
-    call_lua("on_imgui");
-
-  // Rendering
-  ImGui::EndFrame();
-  ImGui::Render();
-  ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
-}
-
-// Called before/after IDirect3DDevice9::Reset
-void wmtk_reset_pre() {
-  if (g_imgui_ready && g_dx9_state.imgui_device_objects_valid)
-    ImGui_ImplDX9_InvalidateDeviceObjects();
-}
-
-void wmtk_reset_post() {
-  if (g_imgui_ready && g_dx9_state.last_state == WMTKDX9DeviceState::Ready)
-    g_dx9_state.imgui_device_objects_valid =
-        ImGui_ImplDX9_CreateDeviceObjects();
-}
-
-// Called from our WndProc subclass. Returns true when the message was consumed
-// Best-effort shutdown on DLL_PROCESS_DETACH
-void wmtk_shutdown() {
-  if (g_imgui_ready) {
-    update_dx9_imgui_device_state();
-    g_dx9_state.last_state = WMTKDX9DeviceState::Unknown;
-    g_dx9_state.imgui_device_objects_valid = false;
-    ImGui_ImplDX9_Shutdown();
-    ImGui_ImplWin32_Shutdown();
-    ImGui::DestroyContext();
-    g_imgui_ready = false;
-  }
-}
-
-bool wmtk_imgui_is_ready() { return g_imgui_ready; }
-
-bool wmtk_imgui_device_ready() {
-  return g_dx9_state.last_state == WMTKDX9DeviceState::Ready &&
-         g_dx9_state.imgui_device_objects_valid;
-}
-
-void wmtk_imgui_update_device_state() { update_dx9_imgui_device_state(); }
-
-void wmtk_imgui_update_cursor_policy() { update_imgui_cursor_policy(); }
+} // namespace console
+} // namespace ui

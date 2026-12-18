@@ -23,10 +23,10 @@
 #include <utility>
 #include <vector>
 
-#include "addr.h"
-#include "mem.h"
-#include "patch_asm.h"
-#include "trace.h"
+#include "core/addr.h"
+#include "core/mem.h"
+#include "api/common/patch_asm.h"
+#include "trace/trace.h"
 #include "zstd.h"
 
 using std::string;

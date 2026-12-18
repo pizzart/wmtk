@@ -1,6 +1,6 @@
 // bind.cpp - Lua registration only: register_all wires wmtk.* to impls in
-// bind_impl.cpp / patch_asm.cpp / imgui_bind.cpp. Usage: mods/*.lua.
-// Callbacks: wmtk.hooks.on_init/on_frame/on_imgui/on_command
+// bind_impl.cpp / patch_asm.cpp / imgui_bind.cpp. Mods live in mods/<name>/
+// and return { _wmtk = { hooks = ... }, <exports...> }.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -16,14 +16,20 @@
 #include <tuple>
 #include <utility>
 
-#include "addr.h"
-#include "bind.h"
-#include "bind_impl.h"
+#include "api/common/engine_api.h"
+#include "api/common/exec_api.h"
+#include "api/common/game_api.h"
+#include "api/common/mixin.h"
+#include "api/common/patch_asm.h"
+#include "api/common/snippets.h"
+#include "api/lua/bind.h"
+#include "api/lua/bind_impl.h"
+#include "api/lua/imgui_bind.h"
+#include "core/addr.h"
+#include "core/mem.h"
 #include "hooks/hooks.h"
-#include "imgui_bind.h"
-#include "mem.h"
-#include "mixin.h"
-#include "patch_asm.h"
+#include "mod/mod_runtime.h"
+#include "ui/ui.h"
 
 using std::string;
 
@@ -42,47 +48,95 @@ void register_all(sol::state &lua) {
     lua["wmtk"] = wmtk;
   }
 
-  // Lifecycle hooks live in wmtk.hooks.*; mod API stays on wmtk.* directly
-  wmtk["hooks"] = lua.create_table();
+  // Console-facing loaded mod exports, keyed by mod name
+  wmtk["mods"] = lua.create_table();
+
+  // Mod-scoped context APIs: installed per mod env; shared table entries are
+  // placeholders documenting the API for the console/LSP
+  // require exported value from another mod (must be declared in _META.deps)
+  wmtk.set_function(
+      "require_mod",
+      [](sol::this_state, const std::string &name) -> sol::object {
+        mod_runtime::warn_no_context("require_mod", name.c_str());
+        return sol::nil;
+      });
+  // require a local Lua file inside the current mod folder (cached)
+  wmtk.set_function(
+      "require_local",
+      [](sol::this_state, const std::string &name) -> sol::object {
+        mod_runtime::warn_no_context("require_local", name.c_str());
+        return sol::nil;
+      });
+  // write current mod configuration table to .wmtk/conf/mods/<mod>.lua
+  wmtk.set_function(
+      "write_conf",
+      [](sol::this_state, const sol::table &values) -> sol::object {
+        (void)values;
+        mod_runtime::warn_no_context("write_conf");
+        return sol::nil;
+      });
+  // load current mod configuration merged over optional defaults table
+  wmtk.set_function(
+      "load_conf",
+      [](sol::this_state ts,
+         const sol::optional<sol::table> &defaults) -> sol::table {
+        (void)defaults;
+        mod_runtime::warn_no_context("load_conf");
+        return sol::state_view(ts).create_table();
+      });
+  // current mod private data directory (.wmtk/data/<mod>/), created on demand
+  wmtk.set_function("data_dir", []() -> sol::optional<std::string> {
+    mod_runtime::warn_no_context("data_dir");
+    return sol::nullopt;
+  });
 
   // executes a gameplay tsc command (Console_Z::InterpCommand)
-  wmtk.set_function("exec_tsc",
-                    [](const char *cmd) { return exec_command(cmd); });
+  wmtk.set_function(
+      "exec_tsc", [](const char *cmd) { return exec_api::exec_command(cmd); });
   // executes a command through the appropriate interpreter: console-family
   // commands (kTscConsoleCommands) via PushCommand, everything else via
   // InterpCommand
-  wmtk.set_function("exec",
-                    [](const char *cmd) { return exec_dispatch_command(cmd); });
+  wmtk.set_function("exec", [](const char *cmd) {
+    return exec_api::exec_dispatch_command(cmd);
+  });
   // executes a command through the console interpreter (Console_Z::PushCommand)
-  wmtk.set_function("exec_console",
-                    [](const char *cmd) { return exec_console_command(cmd); });
+  wmtk.set_function("exec_console", [](const char *cmd) {
+    return exec_api::exec_console_command(cmd);
+  });
   // close all visible menu dialog windows through the engine's normal
   // state transition (safe; never frees dialog objects)
   wmtk.set_function("remove_all_dialogs",
-                    []() { return close_menu_dialogs(); });
+                    []() { return game_api::close_menu_dialogs(); });
   wmtk.set_function("close_menu_dialogs",
-                    []() { return close_menu_dialogs(); });
+                    []() { return game_api::close_menu_dialogs(); });
   // number of drawn menu dialogs (poll after close_menu_dialogs)
-  wmtk.set_function("menu_dialog_count", []() { return menu_dialog_count(); });
+  wmtk.set_function("menu_dialog_count",
+                    []() { return game_api::menu_dialog_count(); });
   wmtk.set_function("engine_ready", []() { return we::engine_ready(); });
   // Number of active players in the current level (engine
   // ScriptManager_G::GetNbPlayer) NOTE: split_mgr+0x18>>14 is the *world*
   // count, not the player count
-  wmtk.set_function("player_count", []() { return player_count_impl(); });
+  wmtk.set_function("player_count", []() { return game_api::player_count(); });
   // Teleport via native engine function
   // slot: 0-based player index, nil = all. set_spawn: dest becomes the
   // respawn point (default false)
   wmtk.set_function("teleport",
                     [](double x, double y, double z, sol::optional<int> slot,
                        sol::optional<bool> set_spawn) {
-                      return teleport_impl(x, y, z, slot, set_spawn);
+                      return game_api::teleport(x, y, z, slot ? *slot : -1,
+                                                set_spawn.value_or(false));
                     });
   // Live position of one player as x, y, z (nil when unavailable)
   // slot: 0-based player index (default 0)
   wmtk.set_function("get_position",
                     [](sol::optional<int> slot)
                         -> sol::optional<std::tuple<double, double, double>> {
-                      return get_position_impl(slot);
+                      auto pos = game_api::get_position(slot.value_or(0));
+                      if (!pos)
+                        return sol::nullopt;
+                      return std::make_tuple(static_cast<double>(pos->x),
+                                             static_cast<double>(pos->y),
+                                             static_cast<double>(pos->z));
                     });
   // Debug dump of the player object chain + candidate position fields
   wmtk.set_function("debug_player", [](sol::this_state ts, int slot) {
@@ -90,17 +144,27 @@ void register_all(sol::state &lua) {
   });
   // Snippet store under <exe dir>/.wmtk/snips: write arbitrary text by name,
   // load it back executing it when valid Lua (else returns the text)
-  wmtk.set_function("snip_dir", []() { return snip_dir_impl(); });
-  wmtk.set_function("write_snip", [](const string &name, const string &text) {
-    return write_snip_impl(name, text);
-  });
+  wmtk.set_function("snip_dir", []() { return snippets::dir(); });
+  wmtk.set_function(
+      "write_snip",
+      [](const string &name, const string &text) -> sol::optional<string> {
+        auto path = snippets::write(name, text);
+        if (!path)
+          return sol::nullopt;
+        return *path;
+      });
   wmtk.set_function("load_snip", [](sol::this_state ts, const string &name) {
     return load_snip_impl(ts, name);
   });
   // Short aliases for console use
-  wmtk.set_function("ws", [](const string &name, const string &text) {
-    return write_snip_impl(name, text);
-  });
+  wmtk.set_function(
+      "ws",
+      [](const string &name, const string &text) -> sol::optional<string> {
+        auto path = snippets::write(name, text);
+        if (!path)
+          return sol::nullopt;
+        return *path;
+      });
   wmtk.set_function("ls", [](sol::this_state ts, const string &name) {
     return load_snip_impl(ts, name);
   });
@@ -108,28 +172,37 @@ void register_all(sol::state &lua) {
   // in memory only. write_last is the sole writer of snip "last":
   // stores that line under an optional name (default "last"), returns
   // path or nil. load_last executes snip "last"
-  wmtk.set_function("last_command", []() { return last_command_impl(); });
-  wmtk.set_function("write_last", [](sol::optional<string> name) {
-    return write_last_impl(std::move(name));
+  wmtk.set_function("last_command", []() -> sol::optional<string> {
+    auto cmd = snippets::last_command();
+    if (!cmd)
+      return sol::nullopt;
+    return *cmd;
   });
-  wmtk.set_function("wl", [](sol::optional<string> name) {
-    return write_last_impl(std::move(name));
-  });
+  wmtk.set_function("write_last",
+                    [](sol::optional<string> name) -> sol::optional<string> {
+                      auto path = snippets::write_last(name ? *name : "last");
+                      if (!path)
+                        return sol::nullopt;
+                      return *path;
+                    });
+  wmtk.set_function("wl",
+                    [](sol::optional<string> name) -> sol::optional<string> {
+                      auto path = snippets::write_last(name ? *name : "last");
+                      if (!path)
+                        return sol::nullopt;
+                      return *path;
+                    });
   wmtk.set_function("load_last", [](sol::this_state ts) {
     return load_snip_impl(ts, "last");
   });
   wmtk.set_function(
       "ll", [](sol::this_state ts) { return load_snip_impl(ts, "last"); });
-  wmtk.set_function("overlay_open", []() { return wmtk_overlay_visible(); });
+  wmtk.set_function("overlay_open", []() { return g_show_overlay; });
   wmtk.set_function("test_log", [](const char *msg) {
     SPDLOG_INFO("TESTLOG: {}", msg ? msg : "(null)");
     return true;
   });
-  wmtk.set_function("exe_base", []() {
-    if (!we::resolve_exe_module() || we::g_exe_module == nullptr)
-      return 0.0;
-    return to_num(we::g_exe_module);
-  });
+  wmtk.set_function("exe_base", []() { return engine_api::exe_base(); });
 
   // Engine handle -> object resolution via HandleManager_Z::GetPtr (level()
   // manager) Returns the object pointer or 0. Handles the engine's slow-resolve
@@ -148,11 +221,11 @@ void register_all(sol::state &lua) {
 
   // --- named addresses
   wmtk.set_function("addr", [](const char *name) -> double {
-    uintptr_t a = named_addr(name);
+    uintptr_t a = engine_api::named_addr(name);
     return a ? to_num(a) : 0.0;
   });
   wmtk.set_function("ptr", [](const char *name) -> double {
-    uintptr_t a = named_addr(name);
+    uintptr_t a = engine_api::named_addr(name);
     if (a == 0)
       return 0.0;
     uintptr_t obj = 0;
@@ -288,13 +361,13 @@ void register_all(sol::state &lua) {
   // returns currently loaded world or nil
   auto world = lua.create_table();
   world.set_function("get_current", []() -> sol::optional<string> {
-    auto w = current_world_impl();
+    auto w = game_api::current_world();
     if (w.empty())
       return sol::nullopt;
     return w;
   });
   // returns if a world is currently loaded
-  world.set_function("is_active", []() { return world_is_active(); });
+  world.set_function("is_active", []() { return game_api::world_is_active(); });
   wmtk["world"] = world;
 
   // --- patch encoders (patch_asm.cpp)

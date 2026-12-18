@@ -25,30 +25,17 @@
 
 #include <tlhelp32.h>
 
-#include "addr.h"
-#include "hooks.h"
-#include "hooks_internal.h"
-#include "mem.h"
-#include "patch_asm.h"
-#include "trace.h"
+#include "api/common/patch_asm.h"
+#include "core/addr.h"
+#include "core/core.h"
+#include "core/mem.h"
+#include "crash/crash.h"
+#include "hooks/hooks.h"
+#include "hooks/hooks_internal.h"
+#include "trace/trace.h"
+#include "ui/ui.h"
 
 using std::string;
-
-// Implemented in wmtk.cpp
-void wmtk_frame();                // called from the Present hook
-void wmtk_init_logging_and_lua(); // also called from init_thread (early, so
-                                  // startup hook logs reach the ringbuffer)
-namespace wmtk_bind {
-int flush_exec_queue();
-} // namespace wmtk_bind
-void wmtk_reset_pre();  // before IDirect3DDevice9::Reset
-void wmtk_reset_post(); // after  IDirect3DDevice9::Reset
-bool wmtk_handle_wndproc(HWND hWnd, UINT msg, WPARAM wParam,
-                         LPARAM lParam); // true = handled
-void wmtk_set_module_path(const wchar_t *dir);
-void wmtk_shutdown();
-void wmtk_log_process_exit(const char *api, uint32_t code);
-extern bool g_show_overlay; // console.cpp; consume gate needs visibility
 
 // --- Generic IAT hook on WALL-E.exe
 
@@ -193,7 +180,7 @@ TerminateProcess_t g_orig_terminate_process = nullptr;
 FatalAppExitA_t g_orig_fatal_app_exit = nullptr;
 
 void WINAPI ExitProcess_hook(UINT code) {
-  wmtk_log_process_exit("ExitProcess", static_cast<uint32_t>(code));
+  crash::log_process_exit("ExitProcess", static_cast<uint32_t>(code));
   if (g_orig_exit_process != nullptr) {
     g_orig_exit_process(code);
     for (;;)
@@ -203,14 +190,14 @@ void WINAPI ExitProcess_hook(UINT code) {
 }
 
 BOOL WINAPI TerminateProcess_hook(HANDLE process, UINT code) {
-  wmtk_log_process_exit("TerminateProcess", static_cast<uint32_t>(code));
+  crash::log_process_exit("TerminateProcess", static_cast<uint32_t>(code));
   if (g_orig_terminate_process != nullptr)
     return g_orig_terminate_process(process, code);
   return FALSE;
 }
 
 void WINAPI FatalAppExitA_hook(UINT action, LPCSTR message) {
-  wmtk_log_process_exit("FatalAppExitA", static_cast<uint32_t>(action));
+  crash::log_process_exit("FatalAppExitA", static_cast<uint32_t>(action));
   if (g_orig_fatal_app_exit != nullptr)
     g_orig_fatal_app_exit(action, message);
 }
@@ -254,59 +241,6 @@ LRESULT WINAPI WndProc_hook(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
   return CallWindowProcW(g_orig_wndproc, hWnd, msg, wParam, lParam);
 }
 
-// --- Init thread
-
-void init_thread() {
-  // Wait for d3d9.dll (imported at load, but be defensive) and for the exe
-  // image to be fully mapped
-  for (int i = 0; i < 1200; ++i) // ~60s max
-  {
-    if (GetModuleHandleW(L"d3d9.dll") != nullptr && we::resolve_exe_module())
-      break;
-    Sleep(50);
-  }
-
-  we::init_globals();
-  we::init_functions();
-
-  // Our own module dir -> where mods/ live
-  wchar_t path[MAX_PATH];
-  HMODULE self = nullptr;
-  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                         GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                     reinterpret_cast<LPCWSTR>(&init_thread), &self);
-  if (self != nullptr && GetModuleFileNameW(self, path, MAX_PATH) != 0) {
-    wchar_t *slash = wcsrchr(path, L'\\');
-    if (slash != nullptr)
-      *slash = L'\0';
-    wmtk_set_module_path(path);
-  }
-
-  // Create logger + Lua state now (idempotent; wmtk_frame calls it too):
-  // engine init creates DirectInput devices before the first Present, and
-  // hook-install logs made before the logger existed went to spdlog's
-  // default stdout logger and were lost from the file/view
-  wmtk_init_logging_and_lua();
-
-  HMODULE exe = GetModuleHandleW(L"WALL-E.exe");
-  if (exe == nullptr) {
-    SPDLOG_ERROR("wmtk: WALL-E.exe module not found");
-    return;
-  }
-
-  install_exit_hooks(exe);
-  install_d3d_hooks(exe);
-  install_di_hooks(exe);
-
-  SPDLOG_DEBUG("wmtk: hooks installed (tsc_state=0x{:08X})",
-               static_cast<unsigned>(addr_of(we::tsc_state())));
-}
-
-DWORD WINAPI init_thread_proc(LPVOID) {
-  init_thread();
-  return 0;
-}
-
 } // namespace
 
 namespace wmtk_hooks {
@@ -315,7 +249,7 @@ namespace {
 
 // --- TSC command hook
 // Observes every command reaching the engine parser Console_Z::InterpCommand
-// (both exec paths funnel through it). The cave stub queues the line; wmtk.cpp
+// (both exec paths funnel through it). The cave stub queues the line; core
 // drains it to the log + wmtk.hooks.on_command
 
 std::deque<string> &tsc_cmd_queue() {
@@ -460,29 +394,27 @@ void wmtk_ensure_input_hook() {
     SPDLOG_WARN("wmtk: SetWindowLongPtrW failed (err={})", GetLastError());
 }
 
-// --- dllmain / exports
-
-BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
-  if (reason == DLL_PROCESS_ATTACH) {
-    DisableThreadLibraryCalls(hinst);
-    HANDLE t = CreateThread(nullptr, 0, &init_thread_proc, nullptr, 0, nullptr);
-    if (t != nullptr)
-      CloseHandle(t);
-  } else if (reason == DLL_PROCESS_DETACH) {
-    wmtk_hooks::shutdown();
-  }
-  return TRUE;
-}
-
 namespace wmtk_hooks {
 
 bool install() {
-  return true; // install() is driven by DllMain -> init_thread
+  HMODULE exe = GetModuleHandleW(L"WALL-E.exe");
+  if (exe == nullptr) {
+    SPDLOG_ERROR("wmtk: WALL-E.exe module not found");
+    return false;
+  }
+
+  install_exit_hooks(exe);
+  install_d3d_hooks(exe);
+  install_di_hooks(exe);
+
+  SPDLOG_DEBUG("wmtk: hooks installed (tsc_state=0x{:08X})",
+               static_cast<unsigned>(addr_of(we::tsc_state())));
+  return true;
 }
 
 void shutdown() {
   trace::stop(); // close zstd frame cleanly on process exit (no-op if idle)
-  wmtk_shutdown();
+  ui::shutdown();
   // Best effort: restore WndProc if we still own it
   if (g_orig_wndproc != nullptr && g_orig_wndproc_owner != nullptr) {
     SetWindowLongPtrW(g_orig_wndproc_owner, GWLP_WNDPROC,

@@ -13,9 +13,10 @@ Asobo/Zouna) as a `dinput8.dll` proxy and provides:
 ## Repository layout
 
 ```
-wmtk/           C++ sources (wmtk.cpp UI core, hooks.cpp injection,
-                lua/bind.cpp Lua primitives, mixin.cpp hook library,
-                addr.h versioned addresses) and public headers in include/wmtk
+wmtk/           C++ sources under src/ (main.cpp init orchestration,
+                logging/, crash/, trace/, mod/, api/{common,lua,native}/,
+                ui/{,console/}, hooks/, core/) and public headers in
+                include/wmtk
 mods/           Optional user Lua mods and external mod DLLs loaded at startup
 lib/            imgui, LuaJIT, sol2, spdlog, d3d9_headers
 ```

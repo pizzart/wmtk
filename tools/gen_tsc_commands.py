@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Generate src/tsc_commands.h and the tsc_commands.md table from data/tsc_commands.csv.
+"""Generate src/core/tsc_commands.h and the tsc_commands.md table from data/tsc_commands.csv.
 
 data/tsc_commands.csv is the source of truth for the TSC command reference
 (command, handler, exec, usage, desc - one row per command). This tool:
 
-  * writes src/tsc_commands.h (kTscCommands: every command name for console
+  * writes src/core/tsc_commands.h (kTscCommands: every command name for console
     completion; kTscConsoleCommands: the wmtk.exec_console subset used for
     wmtk.exec routing)
   * rewrites the table in tsc_commands.md (prose above the table is kept)
@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CSV_PATH = ROOT / "data" / "tsc_commands.csv"
 MD_PATH = ROOT / "tsc_commands.md"
-HEADER_PATH = ROOT / "src" / "tsc_commands.h"
+HEADER_PATH = ROOT / "src" / "core" / "tsc_commands.h"
 
 FIELDS = ["command", "handler", "exec", "usage", "desc"]
 

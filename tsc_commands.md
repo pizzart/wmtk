@@ -1,13 +1,13 @@
 # WALL-E TSC command reference
 
-Complete command list extracted from every `Console_Z::AddCommand` registration call site in `WALL-E.exe` (377 registrations across 14 registrar functions; raw dump in `.decomp/tsc_registrations.json`). Handler addresses are from static analysis of `WALL-E.exe`; usage comes from the shipped `.tsc` scripts (`GameTsc/Story/*.tsc`, `ResGame.tsc`, `ResBGIGD.tsc`, `Input/input.PC`) and from the registered usage string passed as the first `Console_Z::AddCommand` argument. Names in `kTscCommands[]` (`src/tsc_commands.h`).
+Complete command list extracted from every `Console_Z::AddCommand` registration call site in `WALL-E.exe` (377 registrations across 14 registrar functions; raw dump in `.decomp/tsc_registrations.json`). Handler addresses are from static analysis of `WALL-E.exe`; usage comes from the shipped `.tsc` scripts (`GameTsc/Story/*.tsc`, `ResGame.tsc`, `ResBGIGD.tsc`, `Input/input.PC`) and from the registered usage string passed as the first `Console_Z::AddCommand` argument. Names in `kTscCommands[]` (`src/core/tsc_commands.h`).
 
 Notes:
 - All commands register into one dispatch table on the tsc_state object (`Console_Z::AddCommand`, ecx=`[0x92e738]`); handlers read argc/argv at `tsc_state+0x67c4`/`+0x67c8..` and numeric argv at `+0x6818+i*4`.
 - `wmtk.exec_tsc` runs the gameplay TSC interpreter (`Console_Z::InterpCommand`); it fills argc/string argv.
 - `wmtk.exec_console` runs the console interpreter (`Console_Z::PushCommand`); it additionally fills the numeric argv slots, so commands whose handlers read numerics (the `SetGame`/`AddGamePlayer`/`SwitchGameToMUlti` family and the exec_console rows below) only work through it.
-- Table source of truth is `data/tsc_commands.csv`; `tools/gen_tsc_commands.py` regenerates this table and `src/tsc_commands.h` (also wired into the build) - edit the CSV, not the table or header.
-- `wmtk.exec` routes by command name (registrar): console-family commands (`kTscConsoleCommands` in `src/tsc_commands.h`) go to `wmtk.exec_console`, everything else to `wmtk.exec_tsc`.
+- Table source of truth is `data/tsc_commands.csv`; `tools/gen_tsc_commands.py` regenerates this table and `src/core/tsc_commands.h` (also wired into the build) - edit the CSV, not the table or header.
+- `wmtk.exec` routes by command name (registrar): console-family commands (`kTscConsoleCommands` in `src/core/tsc_commands.h`) go to `wmtk.exec_console`, everything else to `wmtk.exec_tsc`.
 - "Not registered" means the name is in `kTscCommands` but no registration exists in the binary (stale, typo, or external).
 - Handler column appends the Mac-binary function name (good-tier BSim/SQLite match, see AGENTS.md) where known and distinct from the command name.
 - Usage placeholders: `\<name\>`; `:number` = numeric argv slot (`tsc_state+0x6818+i*4`, exec_console only). Counts/kinds come from handler argc/argv reads (`+0x67c4`/`+0x67c8..`) in `.decomp/decompiles_tsc_handlers.c` (all 377 handlers decompiled with the Mac name map) and shipped-script examples; registered usage strings are used where present.

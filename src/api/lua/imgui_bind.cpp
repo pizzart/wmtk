@@ -3,9 +3,9 @@
 // takes a string.format format string; colors accept {r,g,b,a} tables or
 // numbers
 
-#include "imgui_bind.h"
+#include "api/lua/imgui_bind.h"
 
-#include "mem.h"
+#include "core/mem.h"
 
 #include "imgui.h"
 

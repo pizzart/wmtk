@@ -12,6 +12,26 @@ struct LuaSignature {
 
 inline constexpr LuaSignature kLuaSignatures[] = {
     {
+        "wmtk.require_mod",
+        "wmtk.require_mod(name: string) -> any",
+    },
+    {
+        "wmtk.require_local",
+        "wmtk.require_local(name: string) -> any",
+    },
+    {
+        "wmtk.write_conf",
+        "wmtk.write_conf(values: table) -> any",
+    },
+    {
+        "wmtk.load_conf",
+        "wmtk.load_conf(defaults: table) -> table",
+    },
+    {
+        "wmtk.data_dir",
+        "wmtk.data_dir() -> string|nil",
+    },
+    {
         "wmtk.exec_tsc",
         "wmtk.exec_tsc(cmd: string) -> boolean",
     },
@@ -46,7 +66,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     {
         "wmtk.teleport",
         "wmtk.teleport(x: number, y: number, z: number, slot: number|nil, "
-        "set_spawn: boolean|nil) -> number",
+        "set_spawn: boolean|nil) -> any",
     },
     {
         "wmtk.get_position",
@@ -63,7 +83,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.write_snip",
-        "wmtk.write_snip(name: string, text: string) -> any",
+        "wmtk.write_snip(name: string, text: string) -> string|nil",
     },
     {
         "wmtk.load_snip",
@@ -71,7 +91,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ws",
-        "wmtk.ws(name: string, text: string) -> any",
+        "wmtk.ws(name: string, text: string) -> string|nil",
     },
     {
         "wmtk.ls",
@@ -79,15 +99,15 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.last_command",
-        "wmtk.last_command() -> any",
+        "wmtk.last_command() -> string|nil",
     },
     {
         "wmtk.write_last",
-        "wmtk.write_last(name: string|nil) -> any",
+        "wmtk.write_last(name: string|nil) -> string|nil",
     },
     {
         "wmtk.wl",
-        "wmtk.wl(name: string|nil) -> any",
+        "wmtk.wl(name: string|nil) -> string|nil",
     },
     {
         "wmtk.load_last",
@@ -99,7 +119,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.overlay_open",
-        "wmtk.overlay_open() -> boolean",
+        "wmtk.overlay_open() -> any",
     },
     {
         "wmtk.test_log",

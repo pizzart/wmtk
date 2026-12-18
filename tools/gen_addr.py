@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate the named-address table in src/addr.h from data/.
+"""Regenerate the named-address table in src/core/addr.h from data/.
 
 Sources (data/ is the single home for name data):
   * data/name_map.json  - Mac matcher matches (pc_addr -> mac_name)
@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ADDR_H = ROOT / "src" / "addr.h"
+ADDR_H = ROOT / "src" / "core" / "addr.h"
 BEGIN = "// BEGIN GENERATED NAMES (tools/gen_addr.py - do not edit)"
 END = "// END GENERATED NAMES"
 

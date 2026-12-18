@@ -1,6 +1,6 @@
 import re, sys
 
-"""Regenerate the ImGui enum constant tables in src/lua/imgui_bind.cpp from
+"""Regenerate the ImGui enum constant tables in src/api/lua/imgui_bind.cpp from
 lib/imgui/imgui/imgui.h (ui.slider_flags, ui.table_flags, ... plus missing
 entries for the hand-written tables and extra ui.key names).
 
@@ -14,7 +14,7 @@ from pathlib import Path
 
 WMTK = str(Path(__file__).resolve().parent.parent)
 imgui_h = open(f"{WMTK}/lib/imgui/imgui/imgui.h", encoding="utf-8").read()
-bind = open(f"{WMTK}/src/lua/imgui_bind.cpp", encoding="utf-8").read()
+bind = open(f"{WMTK}/src/api/lua/imgui_bind.cpp", encoding="utf-8").read()
 
 def snake(s):
     s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", s)
@@ -169,5 +169,5 @@ for table, entries in planned_new.items():
 out = out.replace(marker, "\n".join(blocks) + "\n" + marker, 1)
 print("new tables inserted:", len(planned_new))
 
-open(f"{WMTK}/src/lua/imgui_bind.cpp", "w", encoding="utf-8").write(out)
+open(f"{WMTK}/src/api/lua/imgui_bind.cpp", "w", encoding="utf-8").write(out)
 print("written")

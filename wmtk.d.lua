@@ -5,6 +5,23 @@
 -- Place this file where lua-language-server indexes it
 -- (e.g. workspace.library in .luarc.json, or a lua/ source dir).
 
+---@class WmtkModHooks
+---@field on_init? fun()
+---@field on_frame? fun(dt: number)
+---@field on_imgui? fun()
+---@field on_command? fun(cmd: string)
+
+---@class WmtkModInternal
+---@field hooks? WmtkModHooks
+
+---@class WmtkMod
+---@field _wmtk? WmtkModInternal
+
+---@class WmtkModMeta
+---@field deps? string[]
+---@field init? string
+---@field dlls? string[]
+
 --- wmtk toolkit Lua API.
 ---@class wmtk
 wmtk = {}
@@ -30,6 +47,10 @@ function wmtk.close_menu_dialogs() end
 
 ---@return any
 function wmtk.d3d_device() end
+
+--- current mod private data directory (.wmtk/data/<mod>/), created on demand
+---@return string|nil
+function wmtk.data_dir() end
 
 --- Debug dump of the player object chain + candidate position fields
 ---@param slot number
@@ -75,11 +96,16 @@ function wmtk.hwnd() end
 --- in memory only. write_last is the sole writer of snip "last":
 --- stores that line under an optional name (default "last"), returns
 --- path or nil. load_last executes snip "last"
----@return any
+---@return string|nil
 function wmtk.last_command() end
 
 ---@return any
 function wmtk.ll() end
+
+--- load current mod configuration merged over optional defaults table
+---@param defaults table
+---@return table
+function wmtk.load_conf(defaults) end
 
 ---@return any
 function wmtk.load_last() end
@@ -96,7 +122,7 @@ function wmtk.ls(name) end
 ---@return any
 function wmtk.menu_dialog_count() end
 
----@return boolean
+---@return any
 function wmtk.overlay_open() end
 
 --- Number of active players in the current level (engine
@@ -113,6 +139,18 @@ function wmtk.ptr(name) end
 --- state transition (safe; never frees dialog objects)
 ---@return any
 function wmtk.remove_all_dialogs() end
+
+--- require a local Lua file inside the current mod folder (cached)
+---@param name string
+---@return any
+function wmtk.require_local(name) end
+
+--- Mod-scoped context APIs: installed per mod env; shared table entries are
+--- placeholders documenting the API for the console/LSP
+--- require exported value from another mod (must be declared in _META.deps)
+---@param name string
+---@return any
+function wmtk.require_mod(name) end
 
 --- Engine handle -> object resolution via HandleManager_Z::GetPtr (level()
 --- manager) Returns the object pointer or 0. Handles the engine's slow-resolve
@@ -139,7 +177,7 @@ function wmtk.state_block(name, size) end
 ---@param z number
 ---@param slot number|nil
 ---@param set_spawn boolean|nil
----@return number
+---@return any
 function wmtk.teleport(x, y, z, slot, set_spawn) end
 
 ---@param msg string
@@ -147,22 +185,27 @@ function wmtk.teleport(x, y, z, slot, set_spawn) end
 function wmtk.test_log(msg) end
 
 ---@param name string|nil
----@return any
+---@return string|nil
 function wmtk.wl(name) end
 
----@param name string|nil
+--- write current mod configuration table to .wmtk/conf/mods/<mod>.lua
+---@param values table
 ---@return any
+function wmtk.write_conf(values) end
+
+---@param name string|nil
+---@return string|nil
 function wmtk.write_last(name) end
 
 ---@param name string
 ---@param text string
----@return any
+---@return string|nil
 function wmtk.write_snip(name, text) end
 
 --- Short aliases for console use
 ---@param name string
 ---@param text string
----@return any
+---@return string|nil
 function wmtk.ws(name, text) end
 
 --- Current global object pointers (call to get the address).
@@ -171,14 +214,6 @@ wmtk.g = {}
 ---@return number
 function wmtk.g.tsc_state() end
 
---- Lifecycle hooks — assign functions here: on_init(), on_frame(dt), on_imgui().
-wmtk.hooks = {}
----@type fun(dt: number)
-wmtk.hooks.on_frame = nil
----@type fun()
-wmtk.hooks.on_imgui = nil
----@type fun()
-wmtk.hooks.on_init = nil
 --- Logging to the wmtk log (spdlog backend).
 wmtk.log = {}
 --- Write a message to the wmtk log (string.format args).
@@ -324,6 +359,8 @@ function wmtk.mem.write_u32(a, v) end
 ---@return number
 function wmtk.mem.write_u8(a, v) end
 
+--- Loaded mod exports keyed by mod name (console access; per-mod exports tables).
+wmtk.mods = {}
 wmtk.thread = {}
 --- Blocking sleep used by wmtk.wait on the main thread
 ---@param sec number
@@ -340,7 +377,7 @@ function wmtk.thread.defer(fn) end
 ---@param sec number
 function wmtk.thread.wait(sec) end
 
---- Dear ImGui bindings — call inside wmtk.hooks.on_imgui().
+--- Dear ImGui bindings — call inside a mod on_imgui hook.
 wmtk.ui = {}
 --- shortcut for Bullet()+Text()
 ---@param s any

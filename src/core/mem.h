@@ -19,7 +19,7 @@
 #include <string>
 #include <type_traits>
 
-#include "addr.h"
+#include "core/addr.h"
 
 // Accept integer or number; Lua numbers are doubles, addresses < 2^53
 inline uintptr_t as_addr(const sol::object &obj) {

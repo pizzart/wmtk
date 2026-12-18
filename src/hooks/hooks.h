@@ -20,7 +20,7 @@
 
 namespace wmtk_hooks {
 
-// Entry point called on a worker thread from DllMain
+// Entry point called from the core init thread after wmtk_main_init()
 bool install();
 
 // Best-effort cleanup on DLL_PROCESS_DETACH
