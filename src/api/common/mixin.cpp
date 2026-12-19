@@ -1527,14 +1527,15 @@ sol::object call_impl_inner(sol::this_state ts, sol::variadic_args args,
   sol::object second =
       args.size() > 1 ? args[1] : sol::make_object(lua, sol::nil);
   const bool unforced = forced_conv == nullptr || forced_conv[0] == '\0';
-  if (unforced && second.is<sol::table>()) {
+  if (second.is<sol::table>()) {
     auto t = second.as<sol::table>();
     sol::object co = t["conv"];
     sol::object to = t["this"];
-    if (co.is<string>() || to.is<double>() || to.is<string>()) {
-      if (co.is<string>())
+    sol::object ro = t["ret"];
+    if (co.is<string>() || to.is<double>() || to.is<string>() ||
+        ro.is<string>()) {
+      if (unforced && co.is<string>())
         conv = parse_conv(co.as<string>());
-      sol::object ro = t["ret"];
       if (ro.is<string>())
         ret = parse_type(ro.as<string>());
       if (to.is<double>())

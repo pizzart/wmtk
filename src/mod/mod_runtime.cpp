@@ -1355,8 +1355,8 @@ bool parse_entry_return(lua_State *L, ModRuntime *rt, int result_idx,
         if (!lua_istable(L, -1)) {
           SPDLOG_WARN("wmtk: mod '{}' _wmtk.hooks must be a table", rt->name);
         } else {
-          static const char *kHookNames[4] = {"on_init", "on_frame", "on_imgui",
-                                              "on_command"};
+          static const char *kHookNames[5] = {"on_init", "on_frame", "on_imgui",
+                                              "on_command", "on_action"};
           lua_pushvalue(L, -1);
           const int hi = lua_gettop(L);
           lua_pushnil(L);
@@ -1466,18 +1466,19 @@ void load_native_dlls(ModRuntime *rt) {
   for (const string &rel : rt->dlls) {
     wstring path;
     if (!resolve_inside(rt->mod_dir_w, rel, path)) {
-      SPDLOG_WARN("wmtk: mod '{}' dll '{}' outside mod folder; skipped",
-                  rt->name, rel);
+      SPDLOG_WARN("wmtk: dll '{}' of mod '{}' outside mod folder; skipped", rel,
+                  rt->name);
       continue;
     }
     if (!file_exists_w(path)) {
-      SPDLOG_WARN("wmtk: mod '{}' dll '{}' not found; skipped", rt->name, rel);
+      SPDLOG_WARN("wmtk: dll '{}' of mod '{}' not found; skipped", rel,
+                  rt->name);
       continue;
     }
     HMODULE h = LoadLibraryW(path.c_str());
     if (h == nullptr) {
-      SPDLOG_WARN("wmtk: mod '{}' dll '{}' load failed (error {})", rt->name,
-                  rel, GetLastError());
+      SPDLOG_WARN("wmtk: dll '{}' of mod '{}' load failed (error {})", rel,
+                  rt->name, GetLastError());
       continue;
     }
     FARPROC proc = GetProcAddress(h, "wmtk_dll_register");
@@ -1485,14 +1486,14 @@ void load_native_dlls(ModRuntime *rt) {
       proc = GetProcAddress(h, "_wmtk_dll_register");
     if (proc == nullptr) {
       SPDLOG_WARN(
-          "wmtk: mod '{}' dll '{}' has no wmtk_dll_register export; skipped",
-          rt->name, rel);
+          "wmtk: dll '{}' of mod '{}' has no wmtk_dll_register export; skipped",
+          rel, rt->name);
       FreeLibrary(h);
       continue;
     }
     auto reg = reinterpret_cast<WmtkDllRegisterFn>(proc);
     reg(&api);
-    SPDLOG_INFO("wmtk: mod '{}' dll '{}' loaded", rt->name, rel);
+    SPDLOG_DEBUG("wmtk: dll '{}' of mod '{}' loaded", rel, rt->name);
   }
 }
 

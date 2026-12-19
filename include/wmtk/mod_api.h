@@ -2,8 +2,8 @@
 
 // External per-mod DLL API. A folder mod may list native DLLs in
 // _META.lua dlls = { "coop.dll" }; each DLL is loaded before init.lua.
-// Native side is a stripped-down mirror of the Lua API: no hook
-// registration, exports, or mod return values - those stay Lua side.
+// Native side is a stripped-down mirror of the Lua API: no generic hook
+// registration (action state callbacks only), exports, or mod return values.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -34,6 +34,9 @@ typedef struct WmtkImGuiApi {
   int (*is_key_down)(int key);
   int (*overlay_open)(void);
 } WmtkImGuiApi;
+
+// Action state-change callback (main thread, press/release edge only)
+typedef void (*WmtkActionCallback)(int slot, int action, int held, float value);
 
 typedef struct WmtkApi {
   uint32_t version; // WMTK_MOD_ABI_VERSION expected by this core build
@@ -74,6 +77,20 @@ typedef struct WmtkApi {
   int (*write_f32)(uintptr_t addr, float value);
 
   const WmtkImGuiApi *imgui;
+
+  // Input action hook (mirrors wmtk.input)
+  int (*input_block)(int slot, int on);
+  int (*input_override)(int slot, int action, float value);
+  int (*input_clear)(int slot, int action);
+  void (*input_clear_all)(void);
+  // Returns 1 when override enabled, writes stored value to out_value
+  int (*input_get)(int slot, int action, float *out_value);
+  // Engine action id for name, -1 when unknown
+  int (*input_action_id)(const char *name);
+
+  // Action state-change hook; returns callback id (>0) or 0 on failure
+  int (*action_hook_add)(WmtkActionCallback fn);
+  int (*action_hook_remove)(int id);
 } WmtkApi;
 
 // Exported by each native mod DLL; core calls it right after LoadLibrary

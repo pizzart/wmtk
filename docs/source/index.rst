@@ -1,26 +1,26 @@
-Welcome to FMTK's documentation!
+Welcome to WMTK's documentation!
 ================================
 
 .. toctree::
    :maxdepth: 2
-   :caption: FUEL
-   :name: sec-fuel
+   :caption: WALL-E
+   :name: sec-walle
 
-   fueldevelopertools
-   fuelcommands
-   fueltotemscript
-   fuelcommandlineoptions
-   fuelerrors
-   fuelcontrolcodes
-   fuelgameparam
-   fuelvehicleparam
-   fuelautomesh
-   fuelcustommissions
+   walledevelopertools
+   wallecommands
+   walletotemscript
+   wallecommandlineoptions
+   walleerrors
+   wallecontrolcodes
+   wallegameparam
+   wallevehicleparam
+   walleautomesh
+   wallecustommissions
 
 .. toctree::
    :maxdepth: 2
-   :caption: FMTK
-   :name: sec-fmtk
+   :caption: WMTK
+   :name: sec-wmtk
 
-   fmtklua
-   fmtkmodreleaseguidelines
+   wmtklua
+   wmtkmodreleaseguidelines

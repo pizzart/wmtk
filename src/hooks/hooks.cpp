@@ -226,6 +226,28 @@ void install_exit_hooks(HMODULE exe) {
   }
 }
 
+// --- TSC command hook thunk (compiled, replaces the hand-emitted cave)
+// Entry: EDI = command string. Realigns the stack, calls tsc_observe_cmd(edi),
+// replays the overwritten instructions (mov eax,edi; lea edx,[eax+1]) and
+// returns to the engine
+extern "C" void wmtk_tsc_observe_cmd(const char *cmd);
+extern "C" {
+void *wmtk_tsc_hook_cont = nullptr;
+}
+
+extern "C" __attribute__((naked)) void wmtk_tsc_hook_stub() {
+  __asm__ volatile("pushl %ebp\n\t"
+                   "movl %esp, %ebp\n\t"
+                   "andl $-16, %esp\n\t"
+                   "subl $12, %esp\n\t"
+                   "pushl %edi\n\t"
+                   "call _wmtk_tsc_observe_cmd\n\t"
+                   "leave\n\t"
+                   "movl %edi, %eax\n\t"
+                   "leal 1(%eax), %edx\n\t"
+                   "jmp *_wmtk_tsc_hook_cont\n\t");
+}
+
 // --- COM vtable swap helper
 
 namespace {
@@ -270,6 +292,8 @@ void tsc_observe_cmd(const char *cmd) {
 
 } // namespace
 
+extern "C" void wmtk_tsc_observe_cmd(const char *cmd) { tsc_observe_cmd(cmd); }
+
 void install_tsc_command_hook() {
   if (g_tsc_cmd_hook_installed)
     return;
@@ -296,33 +320,9 @@ void install_tsc_command_hook() {
     return;
   }
 
-  const uintptr_t cave = patch_asm::find_code_cave(64);
-  if (cave == 0) {
-    SPDLOG_WARN("wmtk: tsc hook: no code cave");
-    return;
-  }
-
-  // Cave stub: call tsc_observe_cmd(edi) with a realigned stack, replay the
-  // relocated insns, jump back
-  const uintptr_t observe = addr_of(&tsc_observe_cmd);
-  string code;
-  code += 'U';
-  code += "\x8B\xEC";
-  code += "\x83\xE4\xF0"; // and esp,-16
-  code += "\x83\xEC\x0C";
-  code += 'W'; // arg = cmd
-  code += patch_asm::encode_mov_imm(
-      0, static_cast<uint32_t>(observe)); // mov eax,imm32
-  code += "\xFF\xD0";
-  code += '\311';
-  code += "\x8B\xC7";
-  code += "\x8D\x50\x01";
-  code += patch_asm::encode_jmp(cave + code.size(), site + 5); // jmp back
-
-  if (!patch_asm::protect_write(cave, code.data(), code.size())) {
-    SPDLOG_WARN("wmtk: tsc hook: cave write failed");
-    return;
-  }
+  // Compiled stub calls tsc_observe_cmd(edi) with a realigned stack, then
+  // replays the relocated insns and jumps back
+  wmtk_tsc_hook_cont = reinterpret_cast<void *>(site + 5);
 
   // The site patch is a non-atomic 5-byte write - suspend the other threads
   // briefly so none can execute a half-written JMP
@@ -347,8 +347,9 @@ void install_tsc_command_hook() {
     CloseHandle(snap);
   }
 
-  const bool ok = patch_asm::protect_write(
-      site, patch_asm::encode_jmp(site, cave).data(), 5);
+  string patch = patch_asm::encode_jmp(
+      site, reinterpret_cast<uintptr_t>(&wmtk_tsc_hook_stub));
+  const bool ok = patch_asm::protect_write(site, patch.data(), patch.size());
 
   for (HANDLE h : held) {
     ResumeThread(h);
@@ -361,8 +362,9 @@ void install_tsc_command_hook() {
   }
 
   g_tsc_cmd_hook_installed = true;
-  SPDLOG_DEBUG("wmtk: tsc command hook installed site=0x{:08X} cave=0x{:08X}",
-               site, cave);
+  SPDLOG_DEBUG(
+      "wmtk: tsc command hook installed site=0x{:08X} stub=0x{:08X}", site,
+      static_cast<unsigned>(reinterpret_cast<uintptr_t>(&wmtk_tsc_hook_stub)));
 }
 
 // Pop the next command observed by the cave stub (main thread only)

@@ -16,10 +16,13 @@
 #include <tuple>
 #include <utility>
 
+#include "api/common/action_api.h"
 #include "api/common/engine_api.h"
 #include "api/common/exec_api.h"
 #include "api/common/game_api.h"
+#include "api/common/input_api.h"
 #include "api/common/mixin.h"
+#include "api/common/names_api.h"
 #include "api/common/patch_asm.h"
 #include "api/common/snippets.h"
 #include "api/lua/bind.h"
@@ -38,6 +41,8 @@ namespace wmtk_bind {
 void register_all(sol::state &lua) {
   // Install the TSC observer now (scripts phase; .text settled). Idempotent
   wmtk_hooks::install_tsc_command_hook();
+  input_api::install();
+  action_api::install();
 
   sol::object existing = lua["wmtk"];
   sol::table wmtk;
@@ -233,6 +238,9 @@ void register_all(sol::state &lua) {
     return to_num(obj);
   });
 
+  // Named-address tables (names_api.cpp)
+  names_api::register_all(lua);
+
   // Convenience: current global object pointers as numbers
   wmtk["g"] = lua.create_table_with(
       "tsc_state", []() { return to_num(we::tsc_state()); }, "game_data",
@@ -369,6 +377,9 @@ void register_all(sol::state &lua) {
   // returns if a world is currently loaded
   world.set_function("is_active", []() { return game_api::world_is_active(); });
   wmtk["world"] = world;
+
+  // --- input action hook (input_api.cpp)
+  input_api::register_all(lua);
 
   // --- patch encoders (patch_asm.cpp)
   patch_asm::register_all(lua);

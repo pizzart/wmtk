@@ -10,6 +10,7 @@
 ---@field on_frame? fun(dt: number)
 ---@field on_imgui? fun()
 ---@field on_command? fun(cmd: string)
+---@field on_action? fun(slot: number, action: number, held: boolean, value: number)
 
 ---@class WmtkModInternal
 ---@field hooks? WmtkModHooks
@@ -22,25 +23,128 @@
 ---@field init? string
 ---@field dlls? string[]
 
+---@alias WmtkNamedAddress string
+
+---@alias WmtkCType
+---| "void"
+---| "i8"
+---| "u8"
+---| "bool"
+---| "uchar"
+---| "i16"
+---| "u16"
+---| "i32"
+---| "u32"
+---| "i64"
+---| "u64"
+---| "ptr"
+---| "f32"
+---| "float"
+---| "f64"
+---| "double"
+
+---@alias WmtkCallConv
+---| "cdecl"
+---| "thiscall"
+---| "stdcall"
+---| "fastcall"
+
+---@alias WmtkCallArg number|string|boolean
+
+---@class WmtkCallOpts
+---@field conv? WmtkCallConv
+---@field this? number|WmtkNamedAddress
+---@field ret? WmtkCType
+
+---@alias WmtkReg
+---| "eax"
+---| "ebx"
+---| "ecx"
+---| "edx"
+---| "esi"
+---| "edi"
+---| "ebp"
+
+---@class WmtkInjectArg
+---@field type? WmtkCType
+---@field t? WmtkCType
+---@field idx? number
+---@field i? number
+
+---@class WmtkInjectLocal
+---@field type? WmtkCType
+---@field t? WmtkCType
+---@field reg? WmtkReg
+---@field stack? string
+---@field global? WmtkNamedAddress
+---@field off? number
+
+---@class WmtkInjectField
+---@field type? WmtkCType
+---@field t? WmtkCType
+---@field off? number
+---@field base? string
+
+---@class WmtkInjectSpec
+---@field at? "head"|"return"|"site"|"stmt"
+---@field conv? WmtkCallConv
+---@field ret? WmtkCType
+---@field off? number
+---@field len? number
+---@field expect? string
+---@field stack_bytes? number
+---@field after_call? WmtkNamedAddress
+---@field before_call? WmtkNamedAddress
+---@field nth? number
+---@field args? table<string, WmtkCType|WmtkInjectArg>
+---@field locals? table<string, WmtkReg|WmtkInjectLocal>
+---@field fields? table<string, WmtkInjectField>
+---@field exit? number|WmtkNamedAddress
+---@field exit_off? number
+
 --- wmtk toolkit Lua API.
 ---@class wmtk
 wmtk = {}
 --- --- named addresses
----@param name string
+---@param name WmtkNamedAddress
 ---@return number
 function wmtk.addr(name) end
 
----@param args any
----@return any
-function wmtk.call(args) end
+---@overload fun(target: number|WmtkNamedAddress): any
+---@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts): any
+---@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg, a4: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg, a4: WmtkCallArg): any
+function wmtk.call() end
 
----@param args any
----@return any
-function wmtk.call_cdecl(args) end
+---@overload fun(target: number|WmtkNamedAddress): any
+---@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts): any
+---@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg, a4: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg, a4: WmtkCallArg): any
+function wmtk.call_cdecl() end
 
----@param args any
----@return any
-function wmtk.call_thiscall(args) end
+---@overload fun(target: number|WmtkNamedAddress): any
+---@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts): any
+---@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg, a4: WmtkCallArg): any
+---@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg, a4: WmtkCallArg): any
+function wmtk.call_thiscall() end
 
 ---@return any
 function wmtk.close_menu_dialogs() end
@@ -49,7 +153,7 @@ function wmtk.close_menu_dialogs() end
 function wmtk.d3d_device() end
 
 --- current mod private data directory (.wmtk/data/<mod>/), created on demand
----@return string|nil
+---@return string?
 function wmtk.data_dir() end
 
 --- Debug dump of the player object chain + candidate position fields
@@ -82,10 +186,10 @@ function wmtk.exec_tsc(cmd) end
 
 --- Live position of one player as x, y, z (nil when unavailable)
 --- slot: 0-based player index (default 0)
----@param slot number|nil
----@return number|nil
----@return number|nil
----@return number|nil
+---@param slot number?
+---@return number?
+---@return number?
+---@return number?
 function wmtk.get_position(slot) end
 
 --- --- render objects
@@ -96,14 +200,14 @@ function wmtk.hwnd() end
 --- in memory only. write_last is the sole writer of snip "last":
 --- stores that line under an optional name (default "last"), returns
 --- path or nil. load_last executes snip "last"
----@return string|nil
+---@return string?
 function wmtk.last_command() end
 
 ---@return any
 function wmtk.ll() end
 
 --- load current mod configuration merged over optional defaults table
----@param defaults table
+---@param defaults table?
 ---@return table
 function wmtk.load_conf(defaults) end
 
@@ -131,7 +235,7 @@ function wmtk.overlay_open() end
 ---@return any
 function wmtk.player_count() end
 
----@param name string
+---@param name WmtkNamedAddress
 ---@return number
 function wmtk.ptr(name) end
 
@@ -155,7 +259,7 @@ function wmtk.require_mod(name) end
 --- Engine handle -> object resolution via HandleManager_Z::GetPtr (level()
 --- manager) Returns the object pointer or 0. Handles the engine's slow-resolve
 --- path, unlike a hand-rolled table walk
----@param h any
+---@param h number
 ---@return any
 function wmtk.resolve_handle(h) end
 
@@ -175,8 +279,8 @@ function wmtk.state_block(name, size) end
 ---@param x number
 ---@param y number
 ---@param z number
----@param slot number|nil
----@param set_spawn boolean|nil
+---@param slot number?
+---@param set_spawn boolean?
 ---@return any
 function wmtk.teleport(x, y, z, slot, set_spawn) end
 
@@ -184,8 +288,8 @@ function wmtk.teleport(x, y, z, slot, set_spawn) end
 ---@return boolean
 function wmtk.test_log(msg) end
 
----@param name string|nil
----@return string|nil
+---@param name string?
+---@return string?
 function wmtk.wl(name) end
 
 --- write current mod configuration table to .wmtk/conf/mods/<mod>.lua
@@ -193,19 +297,19 @@ function wmtk.wl(name) end
 ---@return any
 function wmtk.write_conf(values) end
 
----@param name string|nil
----@return string|nil
+---@param name string?
+---@return string?
 function wmtk.write_last(name) end
 
 ---@param name string
 ---@param text string
----@return string|nil
+---@return string?
 function wmtk.write_snip(name, text) end
 
 --- Short aliases for console use
 ---@param name string
 ---@param text string
----@return string|nil
+---@return string?
 function wmtk.ws(name, text) end
 
 --- Current global object pointers (call to get the address).
@@ -213,6 +317,47 @@ wmtk.g = {}
 --- TSC script state object.
 ---@return number
 function wmtk.g.tsc_state() end
+
+--- Action input hook: block/override raw action values per input slot.
+wmtk.input = {}
+--- Engine action id for an action name (-1 when unknown)
+--- name: action name from Input/input.PC (case-insensitive)
+---@param name string
+---@return number
+function wmtk.input.action_id(name) end
+
+--- Block or unblock every action on an input slot (0 = P1, 1 = P2)
+--- slot: input/device slot index (0..3), on: true blocks all actions
+---@param slot number
+---@param on boolean
+---@return boolean
+function wmtk.input.block(slot, on) end
+
+--- Remove one action override for a slot
+--- slot: input/device slot index, action: id or name
+---@param slot number
+---@param action number|string
+---@return boolean
+function wmtk.input.clear(slot, action) end
+
+--- Remove all action blocks and overrides
+function wmtk.input.clear_all() end
+
+--- Read an action override as enabled, value
+--- slot: input/device slot index, action: id or name
+---@param slot number
+---@param action number|string
+---@return boolean
+---@return number
+function wmtk.input.get(slot, action) end
+
+--- Override one action's raw value for a slot (0..1; analog allowed)
+--- slot: input/device slot index, action: id or name, value: raw value
+---@param slot number
+---@param action number|string
+---@param value number
+---@return boolean
+function wmtk.input.override(slot, action, value) end
 
 --- Logging to the wmtk log (spdlog backend).
 wmtk.log = {}
@@ -265,41 +410,41 @@ wmtk.log.level = {
 }
 --- Raw memory read/write primitives.
 wmtk.mem = {}
----@param a any
+---@param a number
 ---@param n number
 ---@return string
 function wmtk.mem.read_bytes(a, n) end
 
----@param a any
+---@param a number
 ---@return number
 function wmtk.mem.read_f32(a) end
 
----@param a any
+---@param a number
 ---@return number
 function wmtk.mem.read_f64(a) end
 
----@param a any
+---@param a number
 ---@return number
 function wmtk.mem.read_i32(a) end
 
----@param a any
+---@param a number
 ---@return number
 function wmtk.mem.read_ptr(a) end
 
----@param a any
----@param maxlen number|nil
+---@param a number
+---@param maxlen number?
 ---@return string
 function wmtk.mem.read_str(a, maxlen) end
 
----@param a any
+---@param a number
 ---@return number
 function wmtk.mem.read_u16(a) end
 
----@param a any
+---@param a number
 ---@return number
 function wmtk.mem.read_u32(a) end
 
----@param a any
+---@param a number
 ---@return number
 function wmtk.mem.read_u8(a) end
 
@@ -308,54 +453,54 @@ function wmtk.mem.read_u8(a) end
 ---@param x number
 ---@param y number
 ---@param z number
----@param tol number|nil
+---@param tol number?
 ---@return table
 function wmtk.mem.scan_f32(x, y, z, tol) end
 
 ---@param x number
 ---@param y number
 ---@param z number
----@param tol number|nil
+---@param tol number?
 ---@return table
 function wmtk.mem.scan_f64(x, y, z, tol) end
 
----@param a any
+---@param a number
 ---@param s string
 ---@return boolean
 function wmtk.mem.write_bytes(a, s) end
 
----@param a any
+---@param a number
 ---@param v number
 ---@return number
 function wmtk.mem.write_f32(a, v) end
 
----@param a any
+---@param a number
 ---@param v number
 ---@return number
 function wmtk.mem.write_f64(a, v) end
 
----@param a any
----@param v any
+---@param a number
+---@param v number
 ---@return number
 function wmtk.mem.write_i32(a, v) end
 
----@param a any
----@param v any
+---@param a number
+---@param v number
 ---@return number
 function wmtk.mem.write_ptr(a, v) end
 
----@param a any
----@param v any
+---@param a number
+---@param v number
 ---@return number
 function wmtk.mem.write_u16(a, v) end
 
----@param a any
----@param v any
+---@param a number
+---@param v number
 ---@return number
 function wmtk.mem.write_u32(a, v) end
 
----@param a any
----@param v any
+---@param a number
+---@param v number
 ---@return number
 function wmtk.mem.write_u8(a, v) end
 
@@ -369,7 +514,7 @@ function wmtk.thread._sleep(sec) end
 --- wmtk.defer(fn|"code") -> coroutine. Resumed once per frame by
 --- wmtk_bind::tick_deferred; coroutine.yield(number) sleeps that many
 --- seconds (see wmtk.wait). Non-blocking: work spreads across frames
----@param fn any
+---@param fn string|function
 ---@return any
 function wmtk.thread.defer(fn) end
 
@@ -380,22 +525,22 @@ function wmtk.thread.wait(sec) end
 --- Dear ImGui bindings — call inside a mod on_imgui hook.
 wmtk.ui = {}
 --- shortcut for Bullet()+Text()
----@param s any
+---@param s string
 function wmtk.ui._bullet_text(s) end
 
 --- color_edit4(label, r,g,b,a, flags?) -> {r=,g=,b=,a=}
----@param label any
----@param r any
----@param g any
----@param b any
----@param a any
----@param flags number|nil
+---@param label string
+---@param r number
+---@param g number
+---@param b number
+---@param a number
+---@param flags number?
 ---@return table
 function wmtk.ui._color_edit4(label, r, g, b, a, flags) end
 
 --- display text+label aligned the same way as value+label widgets
----@param label any
----@param s any
+---@param label string
+---@param s string
 function wmtk.ui._label_text(label, s) end
 
 --- --- style
@@ -403,45 +548,45 @@ function wmtk.ui._label_text(label, s) end
 --- table or r,g,b,a numbers); it calls this impl
 --- Parameters stacks (shared)
 --- modify a style color. always use this if you modify the style after NewFrame().
----@param idx any
----@param r any
----@param g any
----@param b any
----@param a any
+---@param idx number
+---@param r number
+---@param g number
+---@param b number
+---@param a number
 function wmtk.ui._push_style_color(idx, r, g, b, a) end
 
 --- currently: formatted text with a horizontal line
----@param label any
+---@param label string
 function wmtk.ui._separator_text(label) end
 
 --- --- text (Lua-wrapped for string.format)
 --- Widgets: Text
 --- - Note that all functions taking format strings in the API may be passed ("%s", text) or ("%.*s", text_len, text): which will automatically bypass the formatter.
 --- raw text without formatting. Practically equivalent to 'Text("%s", text)' but doesn't require null terminated string if 'text_end' is specified.
----@param s any
+---@param s string
 function wmtk.ui._text(s) end
 
 --- shortcut for PushStyleColor(ImGuiCol_Text, col); Text(fmt, ...); PopStyleColor();
----@param r any
----@param g any
----@param b any
----@param a any
----@param s any
+---@param r number
+---@param g number
+---@param b number
+---@param a number
+---@param s string
 function wmtk.ui._text_colored(r, g, b, a, s) end
 
 --- shortcut for PushStyleColor(ImGuiCol_Text, style.Colors[ImGuiCol_TextDisabled]); Text(fmt, ...); PopStyleColor();
----@param s any
+---@param s string
 function wmtk.ui._text_disabled(s) end
 
 --- shortcut for PushTextWrapPos(0.0f); Text(fmt, ...); PopTextWrapPos();. Note that this won't work on an auto-resizing window if there's no other widgets to extend the window width, yoy may need to set a size using SetNextWindowSize().
----@param s any
+---@param s string
 function wmtk.ui._text_wrapped(s) end
 
 --- color arg unpacker: table {r,g,b,a}/{x,y,z,w}/{1..4} or r,g,b[,a] numbers
----@param a any
----@param b any|nil
----@param c any|nil
----@param d any|nil
+---@param a number|table
+---@param b number?
+---@param c number?
+---@param d number?
 ---@return number
 ---@return number
 ---@return number
@@ -449,8 +594,8 @@ function wmtk.ui._text_wrapped(s) end
 function wmtk.ui._unpack_color(a, b, c, d) end
 
 --- square button with an arrow shape
----@param id any
----@param dir any
+---@param id string
+---@param dir number|string
 ---@return boolean
 function wmtk.ui.arrow_button(id, dir) end
 
@@ -467,8 +612,8 @@ function wmtk.ui.arrow_button(id, dir) end
 --- such as BeginMenu/EndMenu, BeginPopup/EndPopup, etc. where the EndXXX call should only be called if the corresponding
 --- BeginXXX function returned true. Begin and BeginChild are the only odd ones out. Will be fixed in a future update.]
 --- - Note that the bottom of the window stack always contains a window called "Debug".
----@param name any
----@param flags number|nil
+---@param name string
+---@param flags number?
 ---@return boolean
 function wmtk.ui.begin(name, flags) end
 
@@ -486,11 +631,11 @@ function wmtk.ui.begin(name, flags) end
 --- - Specifying ImGuiChildFlags_AutoResizeX or ImGuiChildFlags_AutoResizeY makes the sizing automatic based on child contents.
 --- Combining both ImGuiChildFlags_AutoResizeX _and_ ImGuiChildFlags_AutoResizeY defeats the purpose of a scrolling region and is NOT recommended.
 --- - BeginChild() returns false to indicate the window is collapsed or fully clipped, so you may early out and omit submitting
----@param id any
----@param w number|nil
----@param h number|nil
----@param border boolean|nil
----@param flags number|nil
+---@param id string
+---@param w number?
+---@param h number?
+---@param border boolean?
+---@param flags number?
 ---@return boolean
 function wmtk.ui.begin_child(id, w, h, border, flags) end
 
@@ -500,8 +645,8 @@ function wmtk.ui.begin_child(id, w, h, border, flags) end
 function wmtk.ui.begin_main_menu_bar() end
 
 --- create a sub-menu entry. only call EndMenu() if this returns true!
----@param label any
----@param enabled boolean|nil
+---@param label string
+---@param enabled boolean?
 ---@return boolean
 function wmtk.ui.begin_menu(label, enabled) end
 
@@ -516,8 +661,8 @@ function wmtk.ui.begin_menu(label, enabled) end
 --- - BeginPopup(): query popup state, if open start appending into the window. Call EndPopup() afterwards if returned true. ImGuiWindowFlags are forwarded to the window.
 --- - BeginPopupModal(): block every interaction behind the window, cannot be closed by user, add a dimming background, has a title bar.
 --- return true if the popup is open, and you can start outputting to it.
----@param id any
----@param flags number|nil
+---@param id string
+---@param flags number?
 ---@return boolean
 function wmtk.ui.begin_popup(id, flags) end
 
@@ -525,14 +670,14 @@ function wmtk.ui.begin_popup(id, flags) end
 --- Tab Bars, Tabs
 --- - Note: Tabs are automatically created by the docking system (when in 'docking' branch). Use this to create tab bars/tabs yourself.
 --- create and append into a TabBar
----@param id any
----@param flags number|nil
+---@param id string
+---@param flags number?
 ---@return boolean
 function wmtk.ui.begin_tab_bar(id, flags) end
 
 --- create a Tab. Returns true if the Tab is selected.
----@param label any
----@param flags number|nil
+---@param label string
+---@param flags number?
 ---@return boolean
 function wmtk.ui.begin_tab_item(label, flags) end
 
@@ -550,11 +695,11 @@ function wmtk.ui.begin_tab_item(label, flags) end
 --- - In most situations you can use TableNextRow() + TableSetColumnIndex(N) to start appending into a column.
 --- - If you are using tables as a sort of grid, where every column is holding the same type of contents,
 --- you may prefer using TableNextColumn() instead of TableNextRow() + TableSetColumnIndex().
----@param id any
----@param columns any
----@param outer_w number|nil
----@param outer_h number|nil
----@param flags number|nil
+---@param id string
+---@param columns number
+---@param outer_w number?
+---@param outer_h number?
+---@param flags number?
 ---@return boolean
 function wmtk.ui.begin_table(id, columns, outer_w, outer_h, flags) end
 
@@ -579,21 +724,21 @@ function wmtk.ui.bullet_text(f, ...) end
 --- - Most widgets return true when the value has been changed or when pressed/selected
 --- - You may also use one of the many IsItemXXX functions (e.g. IsItemActive, IsItemHovered, etc.) to query widget state.
 --- button
----@param label any
----@param w number|nil
----@param h number|nil
+---@param label string
+---@param w number?
+---@param h number?
 ---@return boolean
 function wmtk.ui.button(label, w, h) end
 
 --- Text Utilities
----@param text any
----@param hide_hash boolean|nil
----@param wrap number|nil
+---@param text string
+---@param hide_hash boolean?
+---@param wrap number?
 ---@return any
 ---@return number
 function wmtk.ui.calc_text_size(text, hide_hash, wrap) end
 
----@param label any
+---@param label string
 ---@param v boolean
 ---@return any
 function wmtk.ui.checkbox(label, v) end
@@ -602,15 +747,15 @@ function wmtk.ui.checkbox(label, v) end
 function wmtk.ui.close_current_popup() end
 
 --- when 'p_visible != NULL': if '*p_visible==true' display an additional small close button on upper right of the header which will set the bool to false when clicked, if '*p_visible==false' don't display the header.
----@param label any
----@param flags number|nil
+---@param label string
+---@param flags number?
 ---@return boolean
 function wmtk.ui.collapsing_header(label, flags) end
 
 --- Color picker. col is {r,g,b,a}; returns (color_table, changed).
 ---@param label string
----@param col any
----@param flags any
+---@param col number|table
+---@param flags number?
 ---@return table
 ---@return boolean
 function wmtk.ui.color_edit4(label, col, flags) end
@@ -618,17 +763,17 @@ function wmtk.ui.color_edit4(label, col, flags) end
 --- --- columns (legacy)
 --- Legacy Columns API (prefer using Tables!)
 --- - You can also use SameLine(pos_x) to mimic simplified columns.
----@param count number|nil
----@param id any|nil
----@param borders boolean|nil
+---@param count number?
+---@param id string?
+---@param borders boolean?
 function wmtk.ui.columns(count, id, borders) end
 
 --- combo(label, current_1based, items_table, popup_max_height?) -> new index
 --- set next window size limits. use 0.0f or FLT_MAX if you don't want limits. Use -1 for both min and max of same axis to preserve current size (which itself is a constraint). Use callback to apply non-trivial programmatic constraints.
----@param label any
----@param current any
----@param items any
----@param popup_h number|nil
+---@param label string
+---@param current number
+---@param items table
+---@param popup_h number?
 ---@return number
 function wmtk.ui.combo(label, current, items, popup_h) end
 
@@ -645,25 +790,25 @@ function wmtk.ui.combo(label, current, items, popup_h) end
 --- - Legacy: Pre-1.78 there are DragXXX() function signatures that take a final `float power=1.0f' argument instead of the `ImGuiSliderFlags flags=0' argument.
 --- If you get a warning converting a float to ImGuiSliderFlags, read https://github.com/ocornut/imgui/issues/3361
 --- If v_min >= v_max we have no bound
----@param label any
----@param v any
----@param speed number|nil
----@param vmin number|nil
----@param vmax number|nil
----@param format any|nil
----@param flags number|nil
+---@param label string
+---@param v number
+---@param speed number?
+---@param vmin number?
+---@param vmax number?
+---@param format string?
+---@param flags number?
 ---@return boolean
 ---@return any
 function wmtk.ui.drag_float(label, v, speed, vmin, vmax, format, flags) end
 
 --- If v_min >= v_max we have no bound
----@param label any
----@param v any
----@param speed number|nil
----@param vmin number|nil
----@param vmax number|nil
----@param format any|nil
----@param flags number|nil
+---@param label string
+---@param v number
+---@param speed number?
+---@param vmin number?
+---@param vmax number?
+---@param format string?
+---@param flags number?
 ---@return boolean
 ---@return number
 function wmtk.ui.drag_int(label, v, speed, vmin, vmax, format, flags) end
@@ -800,51 +945,51 @@ function wmtk.ui.get_window_pos() end
 function wmtk.ui.get_window_size() end
 
 --- move content position toward the right, by indent_w, or style.IndentSpacing if indent_w <= 0
----@param w number|nil
+---@param w number?
 function wmtk.ui.indent(w) end
 
----@param label any
----@param v any
----@param step number|nil
----@param step_fast number|nil
----@param format any|nil
----@param flags number|nil
+---@param label string
+---@param v number
+---@param step number?
+---@param step_fast number?
+---@param format string?
+---@param flags number?
 ---@return boolean
 ---@return any
 function wmtk.ui.input_float(label, v, step, step_fast, format, flags) end
 
----@param label any
----@param v any
----@param step number|nil
----@param step_fast number|nil
----@param flags number|nil
+---@param label string
+---@param v number
+---@param step number?
+---@param step_fast number?
+---@param flags number?
 ---@return boolean
 ---@return number
 function wmtk.ui.input_int(label, v, step, step_fast, flags) end
 
 --- input_text(label, value?, flags?) -> changed, text
----@param label any
----@param value any|nil
----@param flags number|nil
+---@param label string
+---@param value string?
+---@param flags number?
 ---@return boolean
 ---@return string
 function wmtk.ui.input_text(label, value, flags) end
 
 --- input_text_multiline(label, value?, w, h, flags?) -> changed, text
----@param label any
----@param value any|nil
----@param w number|nil
----@param h number|nil
----@param flags number|nil
+---@param label string
+---@param value string?
+---@param w number?
+---@param h number?
+---@param flags number?
 ---@return boolean
 ---@return string
 function wmtk.ui.input_text_multiline(label, value, w, h, flags) end
 
 --- input_text_with_hint(label, hint, value?, flags?) -> changed, text
----@param label any
----@param hint any
----@param value any|nil
----@param flags number|nil
+---@param label string
+---@param hint string
+---@param value string?
+---@param flags number?
 ---@return boolean
 ---@return string
 function wmtk.ui.input_text_with_hint(label, hint, value, flags) end
@@ -873,7 +1018,7 @@ function wmtk.ui.is_item_focused() end
 --- - Most of the functions are referring to the previous Item that has been submitted.
 --- - See Demo Window under "Widgets->Querying Status" for an interactive visualization of most of those functions.
 --- is the last item hovered? (and usable, aka not blocked by a popup, etc.). See ImGuiHoveredFlags for more options.
----@param flags number|nil
+---@param flags number?
 ---@return boolean
 function wmtk.ui.is_item_hovered(flags) end
 
@@ -886,29 +1031,29 @@ function wmtk.ui.is_item_visible() end
 --- - the ImGuiKey enum contains all possible keyboard, mouse and gamepad inputs (e.g. ImGuiKey_A, ImGuiKey_MouseLeft, ImGuiKey_GamepadDpadUp...).
 --- - (legacy: before v1.87 (2022-02), we used ImGuiKey < 512 values to carry native/user indices as defined by each backends. This was obsoleted in 1.87 (2022-02) and completely removed in 1.91.5 (2024-11). See https://github.com/ocornut/imgui/issues/4921)
 --- is key being held.
----@param key any
+---@param key number|string
 ---@return boolean
 function wmtk.ui.is_key_down(key) end
 
 --- --- input state
 --- was key pressed (went from !Down to Down)? Repeat rate uses io.KeyRepeatDelay / KeyRepeatRate.
----@param key any
----@param repeat_ boolean|nil
+---@param key number|string
+---@param repeat_ boolean?
 ---@return boolean
 function wmtk.ui.is_key_pressed(key, repeat_) end
 
 --- was key released (went from Down to !Down)?
----@param key any
+---@param key number|string
 ---@return boolean
 function wmtk.ui.is_key_released(key) end
 
 --- did mouse button clicked? (went from !Down to Down). Same as GetMouseClickedCount() == 1.
----@param btn number|nil
+---@param btn number?
 ---@return boolean
 function wmtk.ui.is_mouse_clicked(btn) end
 
 --- did mouse button double-clicked? Same as GetMouseClickedCount() == 2. (note that a double-click will also report IsMouseClicked() == true)
----@param btn number|nil
+---@param btn number?
 ---@return boolean
 function wmtk.ui.is_mouse_double_clicked(btn) end
 
@@ -917,12 +1062,12 @@ function wmtk.ui.is_mouse_double_clicked(btn) end
 --- - You can also use regular integer: it is forever guaranteed that 0=Left, 1=Right, 2=Middle.
 --- - Dragging operations are only reported after mouse has moved a certain distance away from the initial clicking position (see 'lock_threshold' and 'io.MouseDraggingThreshold')
 --- is mouse button held?
----@param btn number|nil
+---@param btn number?
 ---@return boolean
 function wmtk.ui.is_mouse_down(btn) end
 
 --- did mouse button released? (went from Down to !Down)
----@param btn number|nil
+---@param btn number?
 ---@return boolean
 function wmtk.ui.is_mouse_released(btn) end
 
@@ -931,8 +1076,8 @@ function wmtk.ui.is_mouse_released(btn) end
 --- - IsPopupOpen() with ImGuiPopupFlags_AnyPopupId: return true if any popup is open at the current BeginPopup() level of the popup stack.
 --- - IsPopupOpen() with ImGuiPopupFlags_AnyPopupId + ImGuiPopupFlags_AnyPopupLevel: return true if any popup is open.
 --- return true if the popup is open.
----@param id any
----@param flags number|nil
+---@param id string
+---@param flags number?
 ---@return boolean
 function wmtk.ui.is_popup_open(id, flags) end
 
@@ -963,75 +1108,75 @@ function wmtk.ui.next_column() end
 --- - Use ImGuiPopupFlags_NoOpenOverExistingPopup to avoid opening a popup if there's already one at the same level. This is equivalent to e.g. testing for !IsAnyPopupOpen() prior to OpenPopup().
 --- - Use IsWindowAppearing() after BeginPopup() to tell if a window just opened.
 --- call to mark popup as open (don't call every frame!).
----@param id any
+---@param id string
 function wmtk.ui.open_popup(id) end
 
 --- helper to open popup when clicked on last item. Default to ImGuiPopupFlags_MouseButtonRight == 1. (note: actually triggers on the mouse _released_ event to be consistent with popup behaviors)
----@param id any
----@param popup_flags number|nil
+---@param id string
+---@param popup_flags number?
 function wmtk.ui.open_popup_on_item_click(id, popup_flags) end
 
----@param count number|nil
+---@param count number?
 function wmtk.ui.pop_style_color(count) end
 
----@param count number|nil
+---@param count number?
 function wmtk.ui.pop_style_var(count) end
 
 function wmtk.ui.pop_text_wrap_pos() end
 
 ---@param fraction number
----@param w number|nil
----@param h number|nil
----@param overlay any|nil
+---@param w number?
+---@param h number?
+---@param overlay string?
 function wmtk.ui.progress_bar(fraction, w, h, overlay) end
 
 --- Push a style color. idx is a ui.col.* constant; color is {r,g,b,a} or numbers.
----@param idx any
+---@param idx number
 ---@param ... any
 function wmtk.ui.push_style_color(idx, ...) end
 
 --- modify a style float variable. always use this if you modify the style after NewFrame()!
----@param idx any
----@param v any
+---@param idx number
+---@param v number
 function wmtk.ui.push_style_var(idx, v) end
 
 --- modify a style float variable. always use this if you modify the style after NewFrame()!
----@param idx any
----@param x any
----@param y any
+---@param idx number
+---@param x number
+---@param y number
 function wmtk.ui.push_style_var2(idx, x, y) end
 
 --- push word-wrapping position for Text*() commands. < 0.0f: no wrapping; 0.0f: wrap to end of window (or column); > 0.0f: wrap at 'wrap_pos_x' position in window local space
----@param x number|nil
+---@param x number?
 function wmtk.ui.push_text_wrap_pos(x) end
 
 --- use with e.g. if (RadioButton("one", my_value==1)) { my_value = 1; }
----@param label any
+---@param label string
 ---@param active boolean
 ---@return boolean
 function wmtk.ui.radio_button(label, active) end
 
 --- use with e.g. if (RadioButton("one", my_value==1)) { my_value = 1; }
----@param label any
----@param v any
----@param btn any
+---@param label string
+---@param v number
+---@param btn number
 ---@return number
 function wmtk.ui.radio_button_int(label, v, btn) end
 
 --- call between widgets or groups to layout them horizontally. X position given in window coordinates and is a confusing/legacy mess. spacing is commonly useful.
----@param offset number|nil
----@param spacing number|nil
+---@param offset number?
+---@param spacing number?
 function wmtk.ui.same_line(offset, spacing) end
 
 --- Widgets: Selectables
 --- - A selectable highlights when hovered, and can display another color when selected.
 --- - Neighbors selectable extend their highlight bounds in order to leave no gap between them. This is so a series of selected Selectable appear contiguous.
 --- "bool selected" carry the selection state (read-only). Selectable() is clicked is returns true so you can modify your selection state. size.x==0.0: use remaining width, size.x>0.0: specify width. size.y==0.0: use label height, size.y>0.0: specify height
----@param label any
----@param selected boolean|nil
----@param w number|nil
----@param h number|nil
----@param flags number|nil
+---@param label string
+---@param selected boolean?
+---@param w number?
+---@param h number?
+---@param flags number?
 ---@return boolean
 function wmtk.ui.selectable(label, selected, w, h, flags) end
 
@@ -1043,11 +1188,11 @@ function wmtk.ui.separator() end
 ---@param l string
 function wmtk.ui.separator_text(l) end
 
----@param s any
+---@param s string
 function wmtk.ui.set_clipboard_text(s) end
 
 --- set column width (in pixels). pass -1 to use current column
----@param col number|nil
+---@param col number?
 ---@param width number
 function wmtk.ui.set_column_width(col, width) end
 
@@ -1066,11 +1211,11 @@ function wmtk.ui.set_cursor_screen_pos(x, y) end
 function wmtk.ui.set_item_default_focus() end
 
 --- set a text-only tooltip if preceding item was hovered. override any previous call to SetTooltip().
----@param s any
+---@param s string
 function wmtk.ui.set_item_tooltip(s) end
 
 --- focus keyboard on the next widget. Use positive 'offset' to access sub components of a multiple component widget. Use -1 to access previous widget.
----@param offset number|nil
+---@param offset number?
 function wmtk.ui.set_keyboard_focus_here(offset) end
 
 --- set width of the _next_ common large "item+label" widget. >0.0f: width in pixels, <0.0f align xx pixels to the right of window (so -FLT_MIN always align width to the right side)
@@ -1083,7 +1228,7 @@ function wmtk.ui.set_next_window_bg_alpha(a) end
 
 --- set next window collapsed state. call before Begin()
 ---@param c boolean
----@param cond number|nil
+---@param cond number?
 function wmtk.ui.set_next_window_collapsed(c, cond) end
 
 --- set next window to be focused / top-most. call before Begin()
@@ -1092,9 +1237,9 @@ function wmtk.ui.set_next_window_focus() end
 --- Window manipulation
 --- - Prefer using SetNextXXX functions (before Begin) rather that SetXXX functions (after Begin).
 --- set next window position. call before Begin(). use pivot=(0.5f,0.5f) to center on given point, etc.
----@param x any
----@param y any
----@param cond number|nil
+---@param x number
+---@param y number
+---@param cond number?
 function wmtk.ui.set_next_window_pos(x, y, cond) end
 
 --- set next window scrolling value (use < 0.0f to not affect a given axis).
@@ -1103,27 +1248,27 @@ function wmtk.ui.set_next_window_pos(x, y, cond) end
 function wmtk.ui.set_next_window_scroll(x, y) end
 
 --- set next window size. set axis to 0.0f to force an auto-fit on this axis. call before Begin()
----@param w any
----@param h any
----@param cond number|nil
+---@param w number
+---@param h number
+---@param cond number?
 function wmtk.ui.set_next_window_size(w, h, cond) end
 
 --- adjust scrolling amount to make given position visible. Generally GetCursorStartPos() + offset to compute a valid position.
 ---@param pos number
----@param ratio number|nil
+---@param ratio number?
 function wmtk.ui.set_scroll_from_pos_x(pos, ratio) end
 
 --- adjust scrolling amount to make given position visible. Generally GetCursorStartPos() + offset to compute a valid position.
 ---@param pos number
----@param ratio number|nil
+---@param ratio number?
 function wmtk.ui.set_scroll_from_pos_y(pos, ratio) end
 
 --- adjust scrolling amount to make current cursor position visible. center_x_ratio=0.0: left, 0.5: center, 1.0: right. When using to make a "default/current item" visible, consider using SetItemDefaultFocus() instead.
----@param ratio number|nil
+---@param ratio number?
 function wmtk.ui.set_scroll_here_x(ratio) end
 
 --- adjust scrolling amount to make current cursor position visible. center_y_ratio=0.0: top, 0.5: center, 1.0: bottom. When using to make a "default/current item" visible, consider using SetItemDefaultFocus() instead.
----@param ratio number|nil
+---@param ratio number?
 function wmtk.ui.set_scroll_here_y(ratio) end
 
 --- set scrolling amount [0 .. GetScrollMaxX()]
@@ -1142,28 +1287,28 @@ function wmtk.ui.set_scroll_y(v) end
 --- - Legacy: Pre-1.78 there are SliderXXX() function signatures that take a final `float power=1.0f' argument instead of the `ImGuiSliderFlags flags=0' argument.
 --- If you get a warning converting a float to ImGuiSliderFlags, read https://github.com/ocornut/imgui/issues/3361
 --- adjust format to decorate the value with a prefix or a suffix for in-slider labels or unit display.
----@param label any
----@param v any
----@param vmin any
----@param vmax any
----@param format any|nil
----@param flags number|nil
+---@param label string
+---@param v number
+---@param vmin number
+---@param vmax number
+---@param format string?
+---@param flags number?
 ---@return boolean
 ---@return any
 function wmtk.ui.slider_float(label, v, vmin, vmax, format, flags) end
 
----@param label any
----@param v any
----@param vmin any
----@param vmax any
----@param format any|nil
----@param flags number|nil
+---@param label string
+---@param v number
+---@param vmin number
+---@param vmax number
+---@param format string?
+---@param flags number?
 ---@return boolean
 ---@return number
 function wmtk.ui.slider_int(label, v, vmin, vmax, format, flags) end
 
 --- button with (FramePadding.y == 0) to easily embed within text
----@param label any
+---@param label string
 ---@return boolean
 function wmtk.ui.small_button(label) end
 
@@ -1177,12 +1322,12 @@ function wmtk.ui.table_headers_row() end
 function wmtk.ui.table_next_column() end
 
 --- append into the first cell of a new row. 'min_row_height' include the minimum top and bottom padding aka CellPadding.y * 2.0f.
----@param flags number|nil
----@param min_height number|nil
+---@param flags number?
+---@param min_height number?
 function wmtk.ui.table_next_row(flags, min_height) end
 
 --- append into the specified column. Return true when column is visible.
----@param col any
+---@param col number
 function wmtk.ui.table_set_column_index(col) end
 
 --- Draw text. f is a string.format format string (raw if no args).
@@ -1191,7 +1336,7 @@ function wmtk.ui.table_set_column_index(col) end
 function wmtk.ui.text(f, ...) end
 
 --- Draw colored text. c is a {r,g,b,a} table or color args.
----@param c any
+---@param c number|table
 ---@param f string
 ---@param ... any
 function wmtk.ui.text_colored(c, f, ...) end
@@ -1206,8 +1351,8 @@ function wmtk.ui.text_disabled(f, ...) end
 ---@param ... any
 function wmtk.ui.text_wrapped(f, ...) end
 
----@param label any
----@param flags number|nil
+---@param label string
+---@param flags number?
 ---@return boolean
 function wmtk.ui.tree_node(label, flags) end
 
@@ -1215,7 +1360,7 @@ function wmtk.ui.tree_node(label, flags) end
 function wmtk.ui.tree_pop() end
 
 --- move content position back to the left, by indent_w, or style.IndentSpacing if indent_w <= 0
----@param w number|nil
+---@param w number?
 function wmtk.ui.unindent(w) end
 
 wmtk.ui.backend_flags = {
@@ -1510,7 +1655,7 @@ function wmtk.ui.io.display_size() end
 
 --- Main
 --- access the ImGuiIO structure (mouse/keyboard/gamepad inputs, time, various configuration options/flags)
----@param btn number|nil
+---@param btn number?
 ---@return boolean
 function wmtk.ui.io.mouse_clicked(btn) end
 
@@ -1977,7 +2122,7 @@ wmtk.ui.window_flags = {
     unsaved_document = 0b1000000000000000000, -- ImGuiWindowFlags_UnsavedDocument
 }
 wmtk.world = {}
----@return string|nil
+---@return string?
 function wmtk.world.get_current() end
 
 --- returns if a world is currently loaded
@@ -1993,8 +2138,8 @@ asm = {}
 function asm.add(reg, imm) end
 
 --- call rel32 to target
----@param site any
----@param target any
+---@param site number
+---@param target number
 ---@return string
 function asm.call(site, target) end
 
@@ -2054,72 +2199,72 @@ function asm.hex(s) end
 function asm.inc(reg) end
 
 --- ja rel32 to target
----@param site any
----@param target any
+---@param site number
+---@param target number
 ---@return string
 function asm.ja(site, target) end
 
 --- jae rel32 to target
----@param site any
----@param target any
+---@param site number
+---@param target number
 ---@return string
 function asm.jae(site, target) end
 
 --- jb rel32 to target (mirror of jz)
----@param site any
----@param target any
+---@param site number
+---@param target number
 ---@return string
 function asm.jb(site, target) end
 
 --- jbe rel32 to target
----@param site any
----@param target any
+---@param site number
+---@param target number
 ---@return string
 function asm.jbe(site, target) end
 
 --- jg rel32 to target
----@param site any
----@param target any
+---@param site number
+---@param target number
 ---@return string
 function asm.jg(site, target) end
 
 --- jge rel32 to target
----@param site any
----@param target any
+---@param site number
+---@param target number
 ---@return string
 function asm.jge(site, target) end
 
 --- jl rel32 to target
----@param site any
----@param target any
+---@param site number
+---@param target number
 ---@return string
 function asm.jl(site, target) end
 
 --- jle rel32 to target
----@param site any
----@param target any
+---@param site number
+---@param target number
 ---@return string
 function asm.jle(site, target) end
 
----@param site any
----@param target any
+---@param site number
+---@param target number
 ---@return string
 function asm.jmp(site, target) end
 
 --- jne rel32 to target (alias of jnz)
----@param site any
----@param target any
+---@param site number
+---@param target number
 ---@return string
 function asm.jne(site, target) end
 
 --- jnz rel32 to target
----@param site any
----@param target any
+---@param site number
+---@param target number
 ---@return string
 function asm.jnz(site, target) end
 
----@param site any
----@param target any
+---@param site number
+---@param target number
 ---@return string
 function asm.jz(site, target) end
 
@@ -2141,31 +2286,31 @@ function asm.lea_scaled(dst, base, index, scale) end
 --- mov dst,[base+disp] (disp omitted = mov dst,src register-register)
 ---@param dst string
 ---@param src string
----@param disp number|nil
+---@param disp number?
 ---@return string
 function asm.mov(dst, src, disp) end
 
 --- mov reg,[abs32]
 ---@param dst string
----@param addr any
+---@param addr number
 ---@return string
 function asm.mov_abs(dst, addr) end
 
 --- mov [abs32],al
----@param addr any
+---@param addr number
 ---@return string
 function asm.mov_abs_al(addr) end
 
 --- mov reg,imm32
 ---@param dst string
----@param imm any
+---@param imm number
 ---@return string
 function asm.mov_imm(dst, imm) end
 
 --- mov dword [base+disp],imm32
 ---@param base string
 ---@param disp number
----@param imm any
+---@param imm number
 ---@return string
 function asm.mov_mem(base, disp, imm) end
 
@@ -2177,13 +2322,13 @@ function asm.mov_mem(base, disp, imm) end
 function asm.mov_store(base, disp, src) end
 
 --- mov [abs32],src
----@param addr any
+---@param addr number
 ---@param src string
 ---@return string
 function asm.mov_store_abs(addr, src) end
 
 --- mov byte [abs32],imm8
----@param addr any
+---@param addr number
 ---@param imm number
 ---@return string
 function asm.mov_store_abs_imm8(addr, imm) end
@@ -2204,7 +2349,7 @@ function asm.movzx(dst, base, disp) end
 
 --- movzx reg,byte [abs32]
 ---@param dst string
----@param addr any
+---@param addr number
 ---@return string
 function asm.movzx_abs(dst, addr) end
 
@@ -2234,7 +2379,7 @@ function asm.push_imm(imm) end
 function asm.push_mem(base, disp) end
 
 --- ret [imm16]
----@param imm16 number|nil
+---@param imm16 number?
 ---@return string
 function asm.ret(imm16) end
 
@@ -2263,7 +2408,7 @@ function asm.test(dst, src) end
 ---@return string
 function asm.test_mem(base, disp, imm) end
 
----@param n any
+---@param n number
 ---@return string
 function asm.u32(n) end
 
@@ -2278,26 +2423,26 @@ mixin = {}
 ---@return boolean
 function mixin.alloc(size) end
 
----@param site_o any
+---@param site_o number|WmtkNamedAddress
 ---@param expect string
 ---@param repl string
 ---@return boolean
 function mixin.bytes(site_o, expect, repl) end
 
----@param target any
----@param spec table
+---@param target number|WmtkNamedAddress
+---@param spec WmtkInjectSpec
 ---@param fn function
 ---@return any
 function mixin.inject(target, spec, fn) end
 
----@param target any
----@param spec table
+---@param target number|WmtkNamedAddress
+---@param spec WmtkInjectSpec
 ---@param handler string
----@param params table
+---@param params table?
 ---@return any
 function mixin.inject_c(target, spec, handler, params) end
 
----@param name string
+---@param name WmtkNamedAddress
 ---@return boolean
 function mixin.resolve(name) end
 

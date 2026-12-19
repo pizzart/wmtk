@@ -1,2 +1,2 @@
-FMTK Lua API
+WMTK Lua API
 ============

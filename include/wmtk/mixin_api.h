@@ -59,7 +59,7 @@ static inline void wmtk_ctx_set_arg(WmtkHookCtx *ctx, int idx, uint32_t v) {
 // Register a named C handler for mixin.inject_c. Returns 1 on success
 int wmtk_mixin_register_c(const char *name, WmtkHookHandler fn);
 
-// Unique-name resolution over the built-in registry (data/name_map.*).
+// Unique-name resolution over the built-in registry (data/*.txt).
 // Preferred-image VAs in, runtime VAs out; 0 when absent or ambiguous
 uintptr_t wmtk_resolve_va(const char *name);
 // Runtime address of a named global (pointer variable), 0 when unresolved

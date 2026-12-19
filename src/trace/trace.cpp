@@ -31,6 +31,43 @@
 
 using std::string;
 
+// --- Compiled hook thunk (replaces the hand-emitted code cave)
+// Entry from trace_veh with esp = orig_esp-8; [esp] = replay block,
+// [esp+4] = hook id. Saves flags/GPRs, calls
+// trace_on_call(id, ecx, retaddr, stack arg0, stack arg1), restores state,
+// restores esp and jumps to the per-hook replay block (stolen bytes + jmp
+// back). The replay block stays per hook because the stolen bytes vary.
+extern "C" void wmtk_trace_on_call(uint32_t id, uint32_t ecx, uint32_t ret,
+                                   uint32_t a0, uint32_t a1);
+
+extern "C" __attribute__((naked)) void wmtk_trace_hook_stub() {
+  __asm__ volatile("pushfl\n\t"
+                   "pushl %eax\n\t"
+                   "pushl %ecx\n\t"
+                   "pushl %edx\n\t"
+                   "pushl %ebx\n\t"
+                   "pushl %esi\n\t"
+                   "pushl %edi\n\t"
+                   "pushl %ebp\n\t"
+                   "pushl 48(%esp)\n\t"
+                   "pushl 48(%esp)\n\t"
+                   "pushl 48(%esp)\n\t"
+                   "pushl 32(%esp)\n\t"
+                   "pushl 52(%esp)\n\t"
+                   "call _wmtk_trace_on_call\n\t"
+                   "addl $20, %esp\n\t"
+                   "popl %ebp\n\t"
+                   "popl %edi\n\t"
+                   "popl %esi\n\t"
+                   "popl %ebx\n\t"
+                   "popl %edx\n\t"
+                   "popl %ecx\n\t"
+                   "popl %eax\n\t"
+                   "popfl\n\t"
+                   "leal 8(%esp), %esp\n\t"
+                   "jmp *-8(%esp)\n\t");
+}
+
 namespace {
 
 struct Hook {
@@ -458,7 +495,19 @@ LONG CALLBACK trace_veh(EXCEPTION_POINTERS *ep) {
       if (it == end || *it != at)
         continue;
       const uint32_t id = idx->ids[static_cast<size_t>(it - begin)];
-      *cell = static_cast<uint32_t>(g_hooks[id - 1].cave);
+      Hook &hk = g_hooks[id - 1];
+      // Pass replay block + id below the original stack, switch to the
+      // compiled thunk; it restores esp and jumps to the replay block
+      auto *raw_esp = reinterpret_cast<DWORD *>(
+          reinterpret_cast<char *>(ep->ContextRecord) + 0xC4);
+      const uint32_t orig_esp = *raw_esp;
+      auto *sp = reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(orig_esp));
+      sp[-2] = hk.cave;
+      sp[-1] = id;
+      *raw_esp = orig_esp - 8;
+      ep->ContextRecord->Esp = orig_esp - 8;
+      *cell = static_cast<uint32_t>(
+          reinterpret_cast<uintptr_t>(&wmtk_trace_hook_stub));
       return EXCEPTION_CONTINUE_EXECUTION;
     }
   }
@@ -476,34 +525,10 @@ bool ensure_veh() {
   return true;
 }
 
-// Cave: save flags + GPRs, load args (stack offsets fixed by push count),
-// call trace_on_call(id, ecx, retaddr, arg0, arg1), restore, replay the
-// overwritten instructions, jump back to site+len
-bool build_trampoline(Hook &hk, uint32_t id) {
-  string code;
-  code.push_back(char(0x9C)); // pushfd
-  for (int r : {0, 1, 2, 3, 6, 7, 5})
-    code += patch_asm::encode_push(r);
-  auto push_mem = [&code](uint8_t disp) {
-    code.push_back(char(0xFF));
-    code.push_back(char(0x74));
-    code.push_back(char(0x24));
-    code.push_back(char(disp));
-  };
-  push_mem(40);               // arg1
-  push_mem(40);               // arg0
-  push_mem(40);               // retaddr
-  push_mem(32);               // saved ecx
-  code.push_back(char(0x68)); // push imm32
-  code += patch_asm::pack_u32(static_cast<int64_t>(id));
-  code += patch_asm::encode_mov_imm(
-      0, static_cast<uint32_t>(addr_of(&trace_on_call)));
-  code += "\xFF\xD0";     // call eax
-  code += "\x83\xC4\x14"; // add esp,20
-  for (int r : {5, 7, 6, 3, 2, 1, 0})
-    code.push_back(char(0x58 + r));
-  code.push_back(char(0x9D)); // popfd
-  code.append(reinterpret_cast<const char *>(hk.orig), hk.len);
+// Per-hook replay block: only the overwritten original instructions plus a
+// jump back to site+len. The save/call/restore thunk is the compiled stub.
+bool build_replay(Hook &hk) {
+  string code(reinterpret_cast<const char *>(hk.orig), hk.len);
   code += patch_asm::encode_jmp(hk.cave + code.size(), hk.site + hk.len);
   return patch_asm::protect_write(hk.cave, code.data(), code.size());
 }
@@ -541,13 +566,12 @@ bool try_add_hook(uint32_t rva, uintptr_t limit, string &why) {
     return false;
   }
   hk.len = static_cast<uint8_t>(len);
-  hk.cave = static_cast<uint32_t>(patch_asm::find_code_cave(80));
+  hk.cave = static_cast<uint32_t>(patch_asm::find_code_cave(hk.len + 5));
   if (hk.cave == 0) {
     why = "nocave";
     return false;
   }
-  const uint32_t id = static_cast<uint32_t>(g_hooks.size()) + 1;
-  if (!build_trampoline(hk, id)) {
+  if (!build_replay(hk)) {
     why = "cave-write";
     return false;
   }
@@ -750,6 +774,11 @@ std::vector<uint32_t> load_rva_list(const string &path, bool &found) {
 }
 
 } // namespace
+
+extern "C" void wmtk_trace_on_call(uint32_t id, uint32_t ecx, uint32_t ret,
+                                   uint32_t a0, uint32_t a1) {
+  trace_on_call(id, ecx, ret, a0, a1);
+}
 
 namespace trace {
 

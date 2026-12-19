@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
-"""Generate wmtk.d.lua — EmmyLua/LuaLS annotations for the wmtk Lua API.
+"""Generate wmtk.d.lua, fns.d.lua and vars.d.lua — LuaLS annotations for the
+wmtk Lua API.
 
 Parses the sol2 registration calls in src/api/lua/bind.cpp,
 src/api/common/patch_asm.cpp, src/api/common/mixin.cpp and
 src/api/lua/imgui_bind.cpp
 (set_function / create_table_with / table aliases / constant tables) and emits
-a .lua stub file that lua-language-server can index for completion, hover and
-diagnostics.
+Lua stub files that lua-language-server can index for completion, hover and
+diagnostics:
+  * wmtk.d.lua  — API bindings, classes and helper types
+  * fns.d.lua   — named function constants (wmtk.fns) + alias types
+  * vars.d.lua  — named global/local constants (wmtk.vars)
 
-Usage:  python3 tools/gen_wmtk_d.py [-o wmtk.d.lua]
+Usage:  python3 tools/gen_wmtk_d.py [-o .lua/wmtk.d.lua]
+
+fns.d.lua and vars.d.lua are written next to wmtk.d.lua (wmtk/.lua by
+default).
 
 The output is a *stub*: constant table fields carry the real enum values
 parsed from imgui.h (0 when unparsable) with the original C++ enum name in
@@ -22,12 +29,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CPP_FILES = [
     ROOT / "src" / "api" / "lua" / "bind.cpp",
+    ROOT / "src" / "api" / "common" / "input_api.cpp",
+    ROOT / "src" / "api" / "common" / "names_api.cpp",
     ROOT / "src" / "api" / "common" / "patch_asm.cpp",
     ROOT / "src" / "api" / "common" / "mixin.cpp",
     ROOT / "src" / "api" / "lua" / "imgui_bind.cpp",
 ]
 IMGUI_H = ROOT / "lib" / "imgui" / "imgui" / "imgui.h"
-DEFAULT_OUT = ROOT / "wmtk.d.lua"
+DEFAULT_OUT = ROOT / ".lua" / "wmtk.d.lua"
 
 MAX_DOC_LINES = 14
 
@@ -109,6 +118,7 @@ def write_if_changed(path, text):
             return False
     except OSError:
         pass
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return True
 
@@ -232,7 +242,9 @@ def map_cpp_type(t):
     """Map a C++ parameter type to a LuaLS type string."""
     t = t.strip()
     opt = False
-    m = re.fullmatch(r"sol::optional\s*<\s*(.+?)\s*>", t)
+    m = re.fullmatch(
+        r"(?:const\s+)?sol::optional\s*<\s*(.+?)\s*>\s*(?:const\s*)?&?", t
+    )
     if m:
         opt = True
         t = m.group(1).strip()
@@ -258,7 +270,7 @@ def map_cpp_type(t):
         ty = "function"
     else:  # sol::object, sol::variadic, unknown
         ty = "any"
-    return ty + ("|nil" if opt else "")
+    return ty + ("?" if opt else "")
 
 
 def map_ret_type(t):
@@ -270,8 +282,8 @@ def map_ret_type(t):
     if m:
         tm = re.fullmatch(r"std::tuple\s*<\s*(.+?)\s*>", m.group(1).strip())
         if tm:
-            return [map_cpp_type(x) + "|nil" for x in split_top(tm.group(1))]
-        return [map_cpp_type(m.group(1)) + "|nil"]
+            return [map_cpp_type(x) + "?" for x in split_top(tm.group(1))]
+        return [map_cpp_type(m.group(1)) + "?"]
     m = re.fullmatch(r"std::tuple\s*<\s*(.+?)\s*>", t)
     if m:
         return [map_cpp_type(x) for x in split_top(m.group(1))]
@@ -614,7 +626,57 @@ FUNC_RE = re.compile(
 )
 
 
-def parse_params(params):
+OBJECT_HELPER_TYPES = {
+    "as_addr": "number",
+    "obj_num": "number",
+    "obj_int": "number",
+    "as_key": "number|string",
+    "resolve_action_obj": "number|string",
+    "resolve_target": "number|string",
+    "install_inject": "number|string",
+    "defer_impl": "function|string",
+    "opt_str": "string",
+}
+OBJECT_TYPE_ORDER = ("number", "string", "boolean", "table", "function")
+
+
+def _obj_member_check(name, op, method, inner):
+    n = re.escape(name)
+    return re.search(
+        rf"\b{n}\s*(?:\.|->)\s*{method}\s*<\s*{inner}\s*>\s*\(",
+        op,
+    )
+
+
+def infer_object_type(name, body):
+    """Infer Lua type(s) of a sol::object parameter from lambda body usage."""
+    if not body:
+        return "any"
+    n = re.escape(name)
+    types = set()
+    for fn, ty in OBJECT_HELPER_TYPES.items():
+        if re.search(rf"\b{fn}\s*\([^)]*\b{n}\b", body):
+            types.update(ty.split("|"))
+    if _obj_member_check(name, body, "(?:is|as)", r"(?:std::)?string") or re.search(
+        rf"\b{n}\s*\.\s*as\s*<\s*const\s+char\s*\*\s*>", body
+    ):
+        types.add("string")
+    if _obj_member_check(
+        name, body, "(?:is|as)", r"(?:double|int|int64_t|float|size_t)"
+    ):
+        types.add("number")
+    if _obj_member_check(name, body, "(?:is|as)", r"bool"):
+        types.add("boolean")
+    if _obj_member_check(name, body, "(?:is|as)", r"sol::table"):
+        types.add("table")
+    if _obj_member_check(name, body, "(?:is|as)", r"sol::function"):
+        types.add("function")
+    if not types:
+        return "any"
+    return "|".join(t for t in OBJECT_TYPE_ORDER if t in types)
+
+
+def parse_params(params, body=""):
     """-> list of (lua_name, lua_type, optional)."""
     out = []
     for i, p in enumerate(split_top(params)):
@@ -630,8 +692,18 @@ def parse_params(params):
             typ, name = p, f"arg{i + 1}"
         if typ in ("sol::this_state", "sol::state_view", "sol::this_state_tag"):
             continue  # injected by sol2, not a Lua-visible argument
-        lua_ty = map_cpp_type(typ)
-        out.append((name, lua_ty, "|nil" in lua_ty))
+        om = re.fullmatch(
+            r"(?:const\s+)?sol::optional\s*<\s*(.+?)\s*>\s*(?:const\s*)?&?", typ
+        )
+        inner = om.group(1).strip() if om else typ
+        clean = re.sub(r"\s+", " ", re.sub(r"\b(const|volatile)\b", "", inner).replace("&", "")).strip()
+        if clean == "sol::object":
+            lua_ty = infer_object_type(name, body)
+            if om:
+                lua_ty += "?"
+        else:
+            lua_ty = map_cpp_type(typ)
+        out.append((name, lua_ty, lua_ty.endswith("?")))
     return out
 
 
@@ -717,7 +789,15 @@ def parse_file(path):
                 rets = lists[0]
             else:
                 rets = ["any"]
-        params_l = parse_params(params or "")
+        params_l = parse_params(params or "", body)
+        if re.search(r"\bsol::variadic_args\b", params or ""):
+            # wmtk.call accepts an optional opts table as second argument
+            vty = (
+                "number|string|boolean|table"
+                if name == "call"
+                else "number|string|boolean"
+            )
+            params_l = [("target", "number|string", False), ("...", vty, False)]
 
         # documentation: // block above the set_function, plus imgui.h docs
         # for wmtk.ui.* (looked up via the ImGui:: call in the body)
@@ -794,24 +874,15 @@ def parse_file(path):
             for i, p in enumerate([x.strip() for x in params.split(",") if x.strip()]):
                 if p == "...":
                     plist.append(("...", "any", False))
-                else:
-                    ty = (
-                        "string"
-                        if p
-                        in (
-                            "f",
-                            "format",
-                            "label",
-                            "l",
-                            "hint",
-                            "s",
-                            "text",
-                            "id",
-                            "name",
-                        )
-                        else "any"
-                    )
-                    plist.append((p, ty, False))
+                    continue
+                ty = WRAPPER_PARAM_TYPES.get(p, "any")
+                optional = bool(
+                    re.search(rf"\b{re.escape(p)}\s+or\s+", wbody)
+                    or re.search(rf"\b{re.escape(p)}\s*[=~]=\s*nil\b", wbody)
+                )
+                if optional and not ty.endswith("?"):
+                    ty += "?"
+                plist.append((p, ty, optional))
             # return inference for wrappers
             rets = []
             if "t.changed" in wbody and "return {" in wbody:
@@ -852,6 +923,86 @@ def resolve_path_expr(expr, var_path):
 # emit
 # ---------------------------------------------------------------------------
 
+API_CLASSES = """---@alias WmtkNamedAddress string
+
+---@alias WmtkCType
+---| "void"
+---| "i8"
+---| "u8"
+---| "bool"
+---| "uchar"
+---| "i16"
+---| "u16"
+---| "i32"
+---| "u32"
+---| "i64"
+---| "u64"
+---| "ptr"
+---| "f32"
+---| "float"
+---| "f64"
+---| "double"
+
+---@alias WmtkCallConv
+---| "cdecl"
+---| "thiscall"
+---| "stdcall"
+---| "fastcall"
+
+---@alias WmtkCallArg number|string|boolean
+
+---@class WmtkCallOpts
+---@field conv? WmtkCallConv
+---@field this? number|WmtkNamedAddress
+---@field ret? WmtkCType
+
+---@alias WmtkReg
+---| "eax"
+---| "ebx"
+---| "ecx"
+---| "edx"
+---| "esi"
+---| "edi"
+---| "ebp"
+
+---@class WmtkInjectArg
+---@field type? WmtkCType
+---@field t? WmtkCType
+---@field idx? number
+---@field i? number
+
+---@class WmtkInjectLocal
+---@field type? WmtkCType
+---@field t? WmtkCType
+---@field reg? WmtkReg
+---@field stack? string
+---@field global? WmtkNamedAddress
+---@field off? number
+
+---@class WmtkInjectField
+---@field type? WmtkCType
+---@field t? WmtkCType
+---@field off? number
+---@field base? string
+
+---@class WmtkInjectSpec
+---@field at? "head"|"return"|"site"|"stmt"
+---@field conv? WmtkCallConv
+---@field ret? WmtkCType
+---@field off? number
+---@field len? number
+---@field expect? string
+---@field stack_bytes? number
+---@field after_call? WmtkNamedAddress
+---@field before_call? WmtkNamedAddress
+---@field nth? number
+---@field args? table<string, WmtkCType|WmtkInjectArg>
+---@field locals? table<string, WmtkReg|WmtkInjectLocal>
+---@field fields? table<string, WmtkInjectField>
+---@field exit? number|WmtkNamedAddress
+---@field exit_off? number
+"""
+
 # wmtk.g.* accessor docs (create_table_with entries).
 G_DOCS = {
     "tsc_state": "TSC script state object.",
@@ -860,6 +1011,22 @@ G_DOCS = {
     "renderer": "Renderer object.",
     "split_mgr": "Split-screen manager object.",
     "fade_mgr": "Fade manager object.",
+}
+
+WRAPPER_PARAM_TYPES = {
+    "f": "string",
+    "format": "string",
+    "label": "string",
+    "l": "string",
+    "hint": "string",
+    "s": "string",
+    "text": "string",
+    "id": "string",
+    "name": "string",
+    "c": "number|table",
+    "col": "number|table",
+    "idx": "number",
+    "flags": "number",
 }
 
 # Docs for the Lua-side wrappers installed by the R"LUA(...)" block.
@@ -879,8 +1046,11 @@ WRAPPER_DOCS = {
 TABLE_DOCS = {
     "wmtk": "wmtk toolkit Lua API.",
     "wmtk.mem": "Raw memory read/write primitives.",
+    "wmtk.input": "Action input hook: block/override raw action values per input slot.",
     "asm": "x86 asm encoders: jmp/jz/call/lea/mov forms encode bytes, hex formats, code_cave finds space. asm.build (wmtk-coop mods/asm.lua) adds a label-resolving builder.",
     "wmtk.g": "Current global object pointers (call to get the address).",
+    "wmtk.fns": "Named function constants, nested by class with free functions under g.",
+    "wmtk.vars": "Named variable constants: globals under g, locals under l.",
     "wmtk.mods": "Loaded mod exports keyed by mod name (console access; per-mod exports tables).",
     "wmtk.log": "Logging to the wmtk log (spdlog backend).",
     "wmtk.ui": "Dear ImGui bindings — call inside a mod on_imgui hook.",
@@ -927,7 +1097,188 @@ def sanitize(name):
     return name + "_" if name in LUA_KEYWORDS else name
 
 
-def emit(path_funcs, consts, out):
+NAMED_ADDR_H = ROOT / "src" / "core" / "addr.h"
+NAMED_ADDRESS_ALIAS = "WmtkNamedAddress"
+
+# Functions/params taking either an address or a named-address string.
+ADDRESS_NAME_PARAMS = {
+    "wmtk.call": ("target",),
+    "wmtk.call_thiscall": ("target",),
+    "wmtk.call_cdecl": ("target",),
+    "wmtk.addr": ("name",),
+    "wmtk.ptr": ("name",),
+    "mixin.inject": ("target",),
+    "mixin.inject_c": ("target",),
+    "mixin.bytes": ("site_o",),
+    "mixin.resolve": ("name",),
+}
+
+PARAM_TYPE_OVERRIDES = {
+    ("mixin.inject", "spec"): "WmtkInjectSpec",
+    ("mixin.inject_c", "spec"): "WmtkInjectSpec",
+}
+
+CALL_FUNCS = ("wmtk.call", "wmtk.call_thiscall", "wmtk.call_cdecl")
+CALL_ARG_TYPE = "WmtkCallArg"
+CALL_MAX_ARGS = 4
+
+
+def load_named_entries():
+    """Entries in we::kNamedAddresses as (va, type, canonical, aliases)."""
+    try:
+        text = NAMED_ADDR_H.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    try:
+        pool_start = text.index("kNamedAddressNamePool[] = {")
+        pool_end = text.index("};", pool_start)
+        table_start = text.index("kNamedAddresses[] = {")
+        table_end = text.index("};", table_start)
+    except ValueError:
+        return []
+    pool = []
+    for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', text[pool_start:pool_end]):
+        pool.append(re.sub(r"\\(.)", r"\1", m.group(1)))
+    entries = []
+    entry_re = re.compile(
+        r'\{\s*"((?:[^"\\]|\\.)*)"\s*,\s*0x([0-9a-fA-F]+)\s*,\s*'
+        r"(?:(?:nullptr|&kNamedAddressNamePool\[(\d+)\])\s*,\s*(\d+)\s*,\s*)?"
+        r"NamedAddressType::(\w+)\s*\}"
+    )
+    for m in entry_re.finditer(text[table_start:table_end]):
+        name = re.sub(r"\\(.)", r"\1", m.group(1))
+        va = int(m.group(2), 16)
+        aliases = []
+        if m.group(3) is not None:
+            start = int(m.group(3))
+            count = int(m.group(4))
+            aliases = pool[start : min(start + count, len(pool))]
+        entries.append((va, m.group(5), name, aliases))
+    return entries
+
+
+def split_function_name(name):
+    """Split at the last top-level `::`, keeping template/nested-class `::`."""
+    depth = 0
+    sep = -1
+    i = 0
+    while i < len(name):
+        c = name[i]
+        if c == "<":
+            depth += 1
+        elif c == ">":
+            depth = max(0, depth - 1)
+        elif depth == 0 and name.startswith("::", i):
+            sep = i
+            i += 2
+            continue
+        i += 1
+    if sep < 0:
+        return None, name
+    return name[:sep], name[sep + 2 :]
+
+
+def named_alias_type(name):
+    """LuaLS type name for a function group: :: becomes . and odd chars -> _."""
+    base = name.replace("::", ".")
+    base = re.sub(r"[^A-Za-z0-9_.]", "_", base)
+    if not base or not (base[0].isalpha() or base[0] == "_"):
+        base = "_" + base
+    return base
+
+
+def build_named_tables(entries):
+    fns = {}
+    vars_g = {}
+    vars_l = {}
+    alias_types = []
+    used_alias_types = {}
+    for va, typ, canonical, aliases in entries:
+        names = [canonical] + aliases
+        if typ == "Function":
+            alias_type = None
+            if aliases:
+                base = named_alias_type(canonical)
+                alias_type = base
+                if (
+                    alias_type in used_alias_types
+                    and used_alias_types[alias_type] != va
+                ):
+                    alias_type = f"{base}_{va:x}"
+                    n = 2
+                    while (
+                        alias_type in used_alias_types
+                        and used_alias_types[alias_type] != va
+                    ):
+                        alias_type = f"{base}_{va:x}_{n}"
+                        n += 1
+                used_alias_types[alias_type] = va
+                alias_types.append((alias_type, names))
+            for name in names:
+                cls, member = split_function_name(name)
+                key = cls if cls is not None else "g"
+                fns.setdefault(key, {})[member] = (name, alias_type)
+        elif typ == "Global":
+            for name in names:
+                vars_g[name] = name
+        elif typ == "Local":
+            for name in names:
+                vars_l[name] = name
+    return fns, vars_g, vars_l, alias_types
+
+
+def lua_string(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def lua_key(s):
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", s) and s not in LUA_KEYWORDS:
+        return s
+    return f"[{lua_string(s)}]"
+
+
+def apply_address_name_alias(funcs):
+    """Use named-address alias and named table types for API parameters."""
+    out = []
+    for path, params, rets, doc in funcs:
+        targets = ADDRESS_NAME_PARAMS.get(path, ())
+        new_params = []
+        for n, t, o in params:
+            override = PARAM_TYPE_OVERRIDES.get((path, n))
+            if override:
+                t = override
+            elif n in targets and "string" in t.split("|"):
+                parts = [p for p in t.split("|") if p != "string"]
+                parts.append(NAMED_ADDRESS_ALIAS)
+                t = "|".join(parts)
+            new_params.append((n, t, o))
+        out.append((path, new_params, rets, doc))
+    return out
+
+
+def call_overloads():
+    """Overload param lists for wmtk.call/call_thiscall/call_cdecl."""
+    out = []
+    target = [("target", f"number|{NAMED_ADDRESS_ALIAS}")]
+    opts = [("opts", "WmtkCallOpts")]
+    for n in range(CALL_MAX_ARGS + 1):
+        args = [(f"a{i + 1}", CALL_ARG_TYPE) for i in range(n)]
+        out.append(target + args)
+        out.append(target + opts + args)
+    return out
+
+
+def call_signature_params():
+    """Compact one-line param summary for the console tooltip."""
+    ps = [
+        ("target", f"number|{NAMED_ADDRESS_ALIAS}", False),
+        ("opts", "WmtkCallOpts?", True),
+    ]
+    ps += [(f"a{i + 1}", f"{CALL_ARG_TYPE}?", True) for i in range(CALL_MAX_ARGS)]
+    return ps
+
+
+def emit_api(path_funcs, consts, out):
     # group functions by table path
     tables = {}  # path -> {"funcs": [...], "consts": [...]}
 
@@ -957,6 +1308,7 @@ def emit(path_funcs, consts, out):
 ---@field on_frame? fun(dt: number)
 ---@field on_imgui? fun()
 ---@field on_command? fun(cmd: string)
+---@field on_action? fun(slot: number, action: number, held: boolean, value: number)
 
 ---@class WmtkModInternal
 ---@field hooks? WmtkModHooks
@@ -980,6 +1332,9 @@ def emit(path_funcs, consts, out):
     a("-- (e.g. workspace.library in .luarc.json, or a lua/ source dir).")
     a("")
     for line in mod_classes.splitlines():
+        a(line)
+    a("")
+    for line in API_CLASSES.splitlines():
         a(line)
     a("")
 
@@ -1025,6 +1380,19 @@ def emit(path_funcs, consts, out):
             a("}")
         for name, params, rets, doc in sorted(info["funcs"]):
             lua_path = f"{path}.{name}"
+            if lua_path in CALL_FUNCS:
+                if doc:
+                    for dl in doc.split("\n"):
+                        a(f"--- {dl}")
+                rtype = rets[0] if len(rets) == 1 else (
+                    "(" + ", ".join(rets) + ")" if rets else "any"
+                )
+                for ov in call_overloads():
+                    ovargs = ", ".join(f"{n}: {t}" for n, t in ov)
+                    a(f"---@overload fun({ovargs}): {rtype}")
+                a(f"function {lua_path}() end")
+                a("")
+                continue
             sparams = [(sanitize(p[0]), p[1]) for p in params]
             if doc:
                 for dl in doc.split("\n"):
@@ -1045,6 +1413,58 @@ def emit(path_funcs, consts, out):
         if "." not in root and root != "wmtk":
             emit_table(root)
 
+    write_if_changed(Path(out), "\n".join(lines) + "\n")
+    print(f"wrote {out} ({len(lines)} lines)")
+
+
+def emit_fns(fns_tables, named_alias_types, out):
+    lines = []
+    a = lines.append
+    a("-- fns.d.lua — GENERATED by tools/gen_wmtk_d.py; do not edit.")
+    a("-- EmmyLua annotations for wmtk.fns (named function constants).")
+    a("-- Regenerate: python3 tools/gen_wmtk_d.py")
+    a("")
+    for alias_type, names in sorted(named_alias_types):
+        a(f"---@alias {alias_type}")
+        for name in names:
+            esc = name.replace("\\", "\\\\").replace('"', '\\"')
+            a(f"---| '\"{esc}\"'")
+        a("")
+    if "wmtk.fns" in TABLE_DOCS:
+        a(f"--- {TABLE_DOCS['wmtk.fns']}")
+    a("wmtk.fns = {")
+    for cls in sorted(fns_tables):
+        a(f"    {lua_key(cls)} = {{")
+        for member in sorted(fns_tables[cls]):
+            name, alias_type = fns_tables[cls][member]
+            if alias_type:
+                a(f"        ---@type {alias_type}")
+            a(f"        {lua_key(member)} = {lua_string(name)},")
+        a("    },")
+    a("}")
+    write_if_changed(Path(out), "\n".join(lines) + "\n")
+    print(f"wrote {out} ({len(lines)} lines)")
+
+
+def emit_vars(vars_g, vars_l, out):
+    lines = []
+    a = lines.append
+    a("-- vars.d.lua — GENERATED by tools/gen_wmtk_d.py; do not edit.")
+    a("-- EmmyLua annotations for wmtk.vars (named global/local constants).")
+    a("-- Regenerate: python3 tools/gen_wmtk_d.py")
+    a("")
+    if "wmtk.vars" in TABLE_DOCS:
+        a(f"--- {TABLE_DOCS['wmtk.vars']}")
+    a("wmtk.vars = {")
+    a("    g = {")
+    for name in sorted(vars_g):
+        a(f"        {lua_key(name)} = {lua_string(name)},")
+    a("    },")
+    a("    l = {")
+    for name in sorted(vars_l):
+        a(f"        {lua_key(name)} = {lua_string(name)},")
+    a("    },")
+    a("}")
     write_if_changed(Path(out), "\n".join(lines) + "\n")
     print(f"wrote {out} ({len(lines)} lines)")
 
@@ -1082,7 +1502,7 @@ def parse_lua_mods():
 
 
 def format_signature(path, params, rets):
-    parts = ["..." if n == "..." else f"{n}: {t}" for n, t, _ in params]
+    parts = ["..." if n == "..." and t == "any" else f"{n}: {t}" for n, t, _ in params]
     sig = f"{path}({', '.join(parts)})"
     if len(rets) == 1:
         sig += f" -> {rets[0]}"
@@ -1135,7 +1555,10 @@ def emit_signatures_header(all_funcs, out_path):
         if path in seen:
             continue
         seen.add(path)
-        lines += signature_entry_lines(path, format_signature(path, params, rets))
+        sig_params = call_signature_params() if path in CALL_FUNCS else params
+        lines += signature_entry_lines(
+            path, format_signature(path, sig_params, rets)
+        )
     lines += ["};", "", "} // namespace wmtk_sig", ""]
     write_if_changed(out_path, "\n".join(lines))
 
@@ -1185,7 +1608,15 @@ def main():
         )
     )
 
-    emit(all_funcs, all_consts, out)
+    all_funcs = apply_address_name_alias(all_funcs)
+    named_entries = load_named_entries()
+    fns_tables, vars_g, vars_l, named_alias_types = build_named_tables(
+        named_entries
+    )
+    out = Path(out)
+    emit_api(all_funcs, all_consts, out)
+    emit_fns(fns_tables, named_alias_types, out.with_name("fns.d.lua"))
+    emit_vars(vars_g, vars_l, out.with_name("vars.d.lua"))
 
     lua_funcs = parse_lua_mods()
     emit_signatures_header(all_funcs + lua_funcs, ROOT / "src" / "api" / "lua" / "lua_signatures.h")

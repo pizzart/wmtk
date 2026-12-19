@@ -64,12 +64,15 @@ add_library(wmtk SHARED
   src/crash/crash.cpp
   src/trace/trace.cpp
   src/mod/mod_runtime.cpp
+  src/api/common/action_api.cpp
   src/api/common/engine_api.cpp
   src/api/common/exec_api.cpp
   src/api/common/game_api.cpp
+  src/api/common/input_api.cpp
   src/api/common/log_api.cpp
   src/api/common/mem_scan.cpp
   src/api/common/mixin.cpp
+  src/api/common/names_api.cpp
   src/api/common/patch_asm.cpp
   src/api/common/snippets.cpp
   src/api/lua/bind.cpp
@@ -89,19 +92,19 @@ set_target_properties(wmtk PROPERTIES OUTPUT_NAME "dinput8" PREFIX "")
 target_include_directories(wmtk PRIVATE src include)
 target_link_libraries(wmtk PUBLIC imgui spdlog libluajit sol2 DXSDK backward d3d9 dinput8 xinput dbghelp dwmapi zstd)
 
-# Regenerate wmtk.d.lua (tracked in git) and lua_signatures.h (console
-# tooltip in ui/console/console.cpp) whenever the binding sources or the
-# generator change.
+# Regenerate .lua/wmtk.d.lua, .lua/fns.d.lua, .lua/vars.d.lua and
+# lua_signatures.h (console tooltip in ui/console/console.cpp) whenever the
+# binding sources or the generator change.
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
 	add_custom_command(
-		OUTPUT ${CMAKE_SOURCE_DIR}/wmtk.d.lua ${CMAKE_SOURCE_DIR}/src/api/lua/lua_signatures.h
+		OUTPUT ${CMAKE_SOURCE_DIR}/.lua/wmtk.d.lua ${CMAKE_SOURCE_DIR}/.lua/fns.d.lua ${CMAKE_SOURCE_DIR}/.lua/vars.d.lua ${CMAKE_SOURCE_DIR}/src/api/lua/lua_signatures.h
 		COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/gen_wmtk_d.py
-			-o ${CMAKE_SOURCE_DIR}/wmtk.d.lua
-		DEPENDS src/api/lua/bind.cpp src/api/common/patch_asm.cpp src/api/common/mixin.cpp src/api/lua/imgui_bind.cpp tools/gen_wmtk_d.py
-		COMMENT "Generating wmtk.d.lua (LuaLS annotations) + lua_signatures.h"
+			-o ${CMAKE_SOURCE_DIR}/.lua/wmtk.d.lua
+		DEPENDS src/api/lua/bind.cpp src/api/common/input_api.cpp src/api/common/names_api.cpp src/api/common/patch_asm.cpp src/api/common/mixin.cpp src/api/lua/imgui_bind.cpp src/core/addr.h tools/gen_wmtk_d.py
+		COMMENT "Generating wmtk/fns/vars LuaLS annotations + lua_signatures.h"
 		VERBATIM)
-	add_custom_target(wmtk_lua_ls ALL DEPENDS ${CMAKE_SOURCE_DIR}/wmtk.d.lua ${CMAKE_SOURCE_DIR}/src/api/lua/lua_signatures.h)
+	add_custom_target(wmtk_lua_ls ALL DEPENDS ${CMAKE_SOURCE_DIR}/.lua/wmtk.d.lua ${CMAKE_SOURCE_DIR}/.lua/fns.d.lua ${CMAKE_SOURCE_DIR}/.lua/vars.d.lua ${CMAKE_SOURCE_DIR}/src/api/lua/lua_signatures.h)
 	# lua_signatures.h is included by console.cpp - generate it before compiling
 	add_dependencies(wmtk wmtk_lua_ls)
 

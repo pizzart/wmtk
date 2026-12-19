@@ -16,9 +16,11 @@
 #include <string>
 #include <tuple>
 
+#include "api/common/action_api.h"
 #include "api/common/engine_api.h"
 #include "api/common/exec_api.h"
 #include "api/common/game_api.h"
+#include "api/common/input_api.h"
 #include "api/common/mixin.h"
 #include "core/addr.h"
 #include "core/mem.h"
@@ -92,6 +94,37 @@ int api_write_u32(uintptr_t addr, uint32_t value) {
 }
 int api_write_f32(uintptr_t addr, float value) {
   return mem_write<float>(addr, value) ? 1 : 0;
+}
+
+// --- input action hook
+
+int api_input_block(int slot, int on) {
+  return input_api::set_block(slot, on != 0) ? 1 : 0;
+}
+int api_input_override(int slot, int action, float value) {
+  return input_api::set_override(slot, action, value) ? 1 : 0;
+}
+int api_input_clear(int slot, int action) {
+  return input_api::clear_override(slot, action) ? 1 : 0;
+}
+void api_input_clear_all() { input_api::clear_all(); }
+int api_input_get(int slot, int action, float *out_value) {
+  auto [enabled, value] = input_api::get_override(slot, action);
+  if (out_value != nullptr)
+    *out_value = value;
+  return enabled ? 1 : 0;
+}
+int api_input_action_id(const char *name) {
+  if (name == nullptr)
+    return -1;
+  return input_api::action_id(name);
+}
+
+int api_action_hook_add(WmtkActionCallback fn) {
+  return action_api::add_callback(fn);
+}
+int api_action_hook_remove(int id) {
+  return action_api::remove_callback(id) ? 1 : 0;
 }
 
 // --- ImGui C shim
@@ -201,6 +234,14 @@ void fill_api(WmtkApi *api) {
   api->write_u32 = &api_write_u32;
   api->write_f32 = &api_write_f32;
   api->imgui = &g_imgui;
+  api->input_block = &api_input_block;
+  api->input_override = &api_input_override;
+  api->input_clear = &api_input_clear;
+  api->input_clear_all = &api_input_clear_all;
+  api->input_get = &api_input_get;
+  api->input_action_id = &api_input_action_id;
+  api->action_hook_add = &api_action_hook_add;
+  api->action_hook_remove = &api_action_hook_remove;
 }
 
 } // namespace mod_native

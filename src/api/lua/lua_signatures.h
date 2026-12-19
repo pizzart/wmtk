@@ -25,11 +25,11 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.load_conf",
-        "wmtk.load_conf(defaults: table) -> table",
+        "wmtk.load_conf(defaults: table?) -> table",
     },
     {
         "wmtk.data_dir",
-        "wmtk.data_dir() -> string|nil",
+        "wmtk.data_dir() -> string?",
     },
     {
         "wmtk.exec_tsc",
@@ -65,13 +65,12 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.teleport",
-        "wmtk.teleport(x: number, y: number, z: number, slot: number|nil, "
-        "set_spawn: boolean|nil) -> any",
+        "wmtk.teleport(x: number, y: number, z: number, slot: number?, "
+        "set_spawn: boolean?) -> any",
     },
     {
         "wmtk.get_position",
-        "wmtk.get_position(slot: number|nil) -> (number|nil, number|nil, "
-        "number|nil)",
+        "wmtk.get_position(slot: number?) -> (number?, number?, number?)",
     },
     {
         "wmtk.debug_player",
@@ -83,7 +82,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.write_snip",
-        "wmtk.write_snip(name: string, text: string) -> string|nil",
+        "wmtk.write_snip(name: string, text: string) -> string?",
     },
     {
         "wmtk.load_snip",
@@ -91,7 +90,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ws",
-        "wmtk.ws(name: string, text: string) -> string|nil",
+        "wmtk.ws(name: string, text: string) -> string?",
     },
     {
         "wmtk.ls",
@@ -99,15 +98,15 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.last_command",
-        "wmtk.last_command() -> string|nil",
+        "wmtk.last_command() -> string?",
     },
     {
         "wmtk.write_last",
-        "wmtk.write_last(name: string|nil) -> string|nil",
+        "wmtk.write_last(name: string?) -> string?",
     },
     {
         "wmtk.wl",
-        "wmtk.wl(name: string|nil) -> string|nil",
+        "wmtk.wl(name: string?) -> string?",
     },
     {
         "wmtk.load_last",
@@ -131,15 +130,15 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.resolve_handle",
-        "wmtk.resolve_handle(h: any) -> any",
+        "wmtk.resolve_handle(h: number) -> any",
     },
     {
         "wmtk.addr",
-        "wmtk.addr(name: string) -> number",
+        "wmtk.addr(name: WmtkNamedAddress) -> number",
     },
     {
         "wmtk.ptr",
-        "wmtk.ptr(name: string) -> number",
+        "wmtk.ptr(name: WmtkNamedAddress) -> number",
     },
     {
         "wmtk.hwnd",
@@ -151,85 +150,85 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.mem.read_u8",
-        "wmtk.mem.read_u8(a: any) -> number",
+        "wmtk.mem.read_u8(a: number) -> number",
     },
     {
         "wmtk.mem.read_u16",
-        "wmtk.mem.read_u16(a: any) -> number",
+        "wmtk.mem.read_u16(a: number) -> number",
     },
     {
         "wmtk.mem.read_u32",
-        "wmtk.mem.read_u32(a: any) -> number",
+        "wmtk.mem.read_u32(a: number) -> number",
     },
     {
         "wmtk.mem.read_i32",
-        "wmtk.mem.read_i32(a: any) -> number",
+        "wmtk.mem.read_i32(a: number) -> number",
     },
     {
         "wmtk.mem.read_f32",
-        "wmtk.mem.read_f32(a: any) -> number",
+        "wmtk.mem.read_f32(a: number) -> number",
     },
     {
         "wmtk.mem.read_f64",
-        "wmtk.mem.read_f64(a: any) -> number",
+        "wmtk.mem.read_f64(a: number) -> number",
     },
     {
         "wmtk.mem.read_ptr",
-        "wmtk.mem.read_ptr(a: any) -> number",
+        "wmtk.mem.read_ptr(a: number) -> number",
     },
     {
         "wmtk.mem.read_str",
-        "wmtk.mem.read_str(a: any, maxlen: number|nil) -> string",
+        "wmtk.mem.read_str(a: number, maxlen: number?) -> string",
     },
     {
         "wmtk.mem.read_bytes",
-        "wmtk.mem.read_bytes(a: any, n: number) -> string",
+        "wmtk.mem.read_bytes(a: number, n: number) -> string",
     },
     {
         "wmtk.mem.scan_f32",
-        "wmtk.mem.scan_f32(x: number, y: number, z: number, tol: number|nil) "
-        "-> table",
+        "wmtk.mem.scan_f32(x: number, y: number, z: number, tol: number?) -> "
+        "table",
     },
     {
         "wmtk.mem.scan_f64",
-        "wmtk.mem.scan_f64(x: number, y: number, z: number, tol: number|nil) "
-        "-> table",
+        "wmtk.mem.scan_f64(x: number, y: number, z: number, tol: number?) -> "
+        "table",
     },
     {
         "wmtk.mem.write_u8",
-        "wmtk.mem.write_u8(a: any, v: any) -> number",
+        "wmtk.mem.write_u8(a: number, v: number) -> number",
     },
     {
         "wmtk.mem.write_u16",
-        "wmtk.mem.write_u16(a: any, v: any) -> number",
+        "wmtk.mem.write_u16(a: number, v: number) -> number",
     },
     {
         "wmtk.mem.write_u32",
-        "wmtk.mem.write_u32(a: any, v: any) -> number",
+        "wmtk.mem.write_u32(a: number, v: number) -> number",
     },
     {
         "wmtk.mem.write_i32",
-        "wmtk.mem.write_i32(a: any, v: any) -> number",
+        "wmtk.mem.write_i32(a: number, v: number) -> number",
     },
     {
         "wmtk.mem.write_f32",
-        "wmtk.mem.write_f32(a: any, v: number) -> number",
+        "wmtk.mem.write_f32(a: number, v: number) -> number",
     },
     {
         "wmtk.mem.write_f64",
-        "wmtk.mem.write_f64(a: any, v: number) -> number",
+        "wmtk.mem.write_f64(a: number, v: number) -> number",
     },
     {
         "wmtk.mem.write_ptr",
-        "wmtk.mem.write_ptr(a: any, v: any) -> number",
+        "wmtk.mem.write_ptr(a: number, v: number) -> number",
     },
     {
         "wmtk.mem.write_bytes",
-        "wmtk.mem.write_bytes(a: any, s: string) -> boolean",
+        "wmtk.mem.write_bytes(a: number, s: string) -> boolean",
     },
     {
         "wmtk.world.get_current",
-        "wmtk.world.get_current() -> string|nil",
+        "wmtk.world.get_current() -> string?",
     },
     {
         "wmtk.world.is_active",
@@ -237,7 +236,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.thread.defer",
-        "wmtk.thread.defer(fn: any) -> any",
+        "wmtk.thread.defer(fn: string|function) -> any",
     },
     {
         "wmtk.thread._sleep",
@@ -248,56 +247,82 @@ inline constexpr LuaSignature kLuaSignatures[] = {
         "wmtk.g.tsc_state() -> number",
     },
     {
+        "wmtk.input.block",
+        "wmtk.input.block(slot: number, on: boolean) -> boolean",
+    },
+    {
+        "wmtk.input.override",
+        "wmtk.input.override(slot: number, action: number|string, value: "
+        "number) -> boolean",
+    },
+    {
+        "wmtk.input.clear",
+        "wmtk.input.clear(slot: number, action: number|string) -> boolean",
+    },
+    {
+        "wmtk.input.clear_all",
+        "wmtk.input.clear_all()",
+    },
+    {
+        "wmtk.input.get",
+        "wmtk.input.get(slot: number, action: number|string) -> (boolean, "
+        "number)",
+    },
+    {
+        "wmtk.input.action_id",
+        "wmtk.input.action_id(name: string) -> number",
+    },
+    {
         "asm.jmp",
-        "asm.jmp(site: any, target: any) -> string",
+        "asm.jmp(site: number, target: number) -> string",
     },
     {
         "asm.jz",
-        "asm.jz(site: any, target: any) -> string",
+        "asm.jz(site: number, target: number) -> string",
     },
     {
         "asm.jb",
-        "asm.jb(site: any, target: any) -> string",
+        "asm.jb(site: number, target: number) -> string",
     },
     {
         "asm.jnz",
-        "asm.jnz(site: any, target: any) -> string",
+        "asm.jnz(site: number, target: number) -> string",
     },
     {
         "asm.jne",
-        "asm.jne(site: any, target: any) -> string",
+        "asm.jne(site: number, target: number) -> string",
     },
     {
         "asm.jae",
-        "asm.jae(site: any, target: any) -> string",
+        "asm.jae(site: number, target: number) -> string",
     },
     {
         "asm.ja",
-        "asm.ja(site: any, target: any) -> string",
+        "asm.ja(site: number, target: number) -> string",
     },
     {
         "asm.jbe",
-        "asm.jbe(site: any, target: any) -> string",
+        "asm.jbe(site: number, target: number) -> string",
     },
     {
         "asm.jl",
-        "asm.jl(site: any, target: any) -> string",
+        "asm.jl(site: number, target: number) -> string",
     },
     {
         "asm.jge",
-        "asm.jge(site: any, target: any) -> string",
+        "asm.jge(site: number, target: number) -> string",
     },
     {
         "asm.jle",
-        "asm.jle(site: any, target: any) -> string",
+        "asm.jle(site: number, target: number) -> string",
     },
     {
         "asm.jg",
-        "asm.jg(site: any, target: any) -> string",
+        "asm.jg(site: number, target: number) -> string",
     },
     {
         "asm.call",
-        "asm.call(site: any, target: any) -> string",
+        "asm.call(site: number, target: number) -> string",
     },
     {
         "asm.test",
@@ -305,23 +330,23 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "asm.mov",
-        "asm.mov(dst: string, src: string, disp: number|nil) -> string",
+        "asm.mov(dst: string, src: string, disp: number?) -> string",
     },
     {
         "asm.mov_mem",
-        "asm.mov_mem(base: string, disp: number, imm: any) -> string",
+        "asm.mov_mem(base: string, disp: number, imm: number) -> string",
     },
     {
         "asm.mov_imm",
-        "asm.mov_imm(dst: string, imm: any) -> string",
+        "asm.mov_imm(dst: string, imm: number) -> string",
     },
     {
         "asm.mov_abs",
-        "asm.mov_abs(dst: string, addr: any) -> string",
+        "asm.mov_abs(dst: string, addr: number) -> string",
     },
     {
         "asm.mov_abs_al",
-        "asm.mov_abs_al(addr: any) -> string",
+        "asm.mov_abs_al(addr: number) -> string",
     },
     {
         "asm.mov_store",
@@ -329,7 +354,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "asm.mov_store_abs",
-        "asm.mov_store_abs(addr: any, src: string) -> string",
+        "asm.mov_store_abs(addr: number, src: string) -> string",
     },
     {
         "asm.mov_store_imm8",
@@ -337,7 +362,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "asm.mov_store_abs_imm8",
-        "asm.mov_store_abs_imm8(addr: any, imm: number) -> string",
+        "asm.mov_store_abs_imm8(addr: number, imm: number) -> string",
     },
     {
         "asm.movzx",
@@ -345,7 +370,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "asm.movzx_abs",
-        "asm.movzx_abs(dst: string, addr: any) -> string",
+        "asm.movzx_abs(dst: string, addr: number) -> string",
     },
     {
         "asm.lea",
@@ -426,7 +451,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "asm.ret",
-        "asm.ret(imm16: number|nil) -> string",
+        "asm.ret(imm16: number?) -> string",
     },
     {
         "asm.nop",
@@ -434,7 +459,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "asm.u32",
-        "asm.u32(n: any) -> string",
+        "asm.u32(n: number) -> string",
     },
     {
         "asm.hex",
@@ -446,16 +471,18 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "mixin.inject",
-        "mixin.inject(target: any, spec: table, fn: function) -> any",
+        "mixin.inject(target: number|WmtkNamedAddress, spec: WmtkInjectSpec, "
+        "fn: function) -> any",
     },
     {
         "mixin.inject_c",
-        "mixin.inject_c(target: any, spec: table, handler: string, params: "
-        "table) -> any",
+        "mixin.inject_c(target: number|WmtkNamedAddress, spec: WmtkInjectSpec, "
+        "handler: string, params: table?) -> any",
     },
     {
         "mixin.bytes",
-        "mixin.bytes(site_o: any, expect: string, repl: string) -> boolean",
+        "mixin.bytes(site_o: number|WmtkNamedAddress, expect: string, repl: "
+        "string) -> boolean",
     },
     {
         "mixin.alloc",
@@ -463,7 +490,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "mixin.resolve",
-        "mixin.resolve(name: string) -> boolean",
+        "mixin.resolve(name: WmtkNamedAddress) -> boolean",
     },
     {
         "mixin.set_params",
@@ -471,15 +498,21 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.call",
-        "wmtk.call(args: any) -> any",
+        "wmtk.call(target: number|WmtkNamedAddress, opts: WmtkCallOpts?, a1: "
+        "WmtkCallArg?, a2: WmtkCallArg?, a3: WmtkCallArg?, a4: WmtkCallArg?) "
+        "-> any",
     },
     {
         "wmtk.call_thiscall",
-        "wmtk.call_thiscall(args: any) -> any",
+        "wmtk.call_thiscall(target: number|WmtkNamedAddress, opts: "
+        "WmtkCallOpts?, a1: WmtkCallArg?, a2: WmtkCallArg?, a3: WmtkCallArg?, "
+        "a4: WmtkCallArg?) -> any",
     },
     {
         "wmtk.call_cdecl",
-        "wmtk.call_cdecl(args: any) -> any",
+        "wmtk.call_cdecl(target: number|WmtkNamedAddress, opts: WmtkCallOpts?, "
+        "a1: WmtkCallArg?, a2: WmtkCallArg?, a3: WmtkCallArg?, a4: "
+        "WmtkCallArg?) -> any",
     },
     {
         "wmtk.state_block",
@@ -487,7 +520,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.begin",
-        "wmtk.ui.begin(name: any, flags: number|nil) -> boolean",
+        "wmtk.ui.begin(name: string, flags: number?) -> boolean",
     },
     {
         "wmtk.ui.end_",
@@ -499,8 +532,8 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.begin_child",
-        "wmtk.ui.begin_child(id: any, w: number|nil, h: number|nil, border: "
-        "boolean|nil, flags: number|nil) -> boolean",
+        "wmtk.ui.begin_child(id: string, w: number?, h: number?, border: "
+        "boolean?, flags: number?) -> boolean",
     },
     {
         "wmtk.ui.end_child",
@@ -508,15 +541,15 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.set_next_window_pos",
-        "wmtk.ui.set_next_window_pos(x: any, y: any, cond: number|nil)",
+        "wmtk.ui.set_next_window_pos(x: number, y: number, cond: number?)",
     },
     {
         "wmtk.ui.set_next_window_size",
-        "wmtk.ui.set_next_window_size(w: any, h: any, cond: number|nil)",
+        "wmtk.ui.set_next_window_size(w: number, h: number, cond: number?)",
     },
     {
         "wmtk.ui.set_next_window_collapsed",
-        "wmtk.ui.set_next_window_collapsed(c: boolean, cond: number|nil)",
+        "wmtk.ui.set_next_window_collapsed(c: boolean, cond: number?)",
     },
     {
         "wmtk.ui.set_next_window_focus",
@@ -532,37 +565,38 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.button",
-        "wmtk.ui.button(label: any, w: number|nil, h: number|nil) -> boolean",
+        "wmtk.ui.button(label: string, w: number?, h: number?) -> boolean",
     },
     {
         "wmtk.ui.small_button",
-        "wmtk.ui.small_button(label: any) -> boolean",
+        "wmtk.ui.small_button(label: string) -> boolean",
     },
     {
         "wmtk.ui.arrow_button",
-        "wmtk.ui.arrow_button(id: any, dir: any) -> boolean",
+        "wmtk.ui.arrow_button(id: string, dir: number|string) -> boolean",
     },
     {
         "wmtk.ui.checkbox",
-        "wmtk.ui.checkbox(label: any, v: boolean) -> any",
+        "wmtk.ui.checkbox(label: string, v: boolean) -> any",
     },
     {
         "wmtk.ui.radio_button",
-        "wmtk.ui.radio_button(label: any, active: boolean) -> boolean",
+        "wmtk.ui.radio_button(label: string, active: boolean) -> boolean",
     },
     {
         "wmtk.ui.radio_button_int",
-        "wmtk.ui.radio_button_int(label: any, v: any, btn: any) -> number",
+        "wmtk.ui.radio_button_int(label: string, v: number, btn: number) -> "
+        "number",
     },
     {
         "wmtk.ui.selectable",
-        "wmtk.ui.selectable(label: any, selected: boolean|nil, w: number|nil, "
-        "h: number|nil, flags: number|nil) -> boolean",
+        "wmtk.ui.selectable(label: string, selected: boolean?, w: number?, h: "
+        "number?, flags: number?) -> boolean",
     },
     {
         "wmtk.ui.progress_bar",
-        "wmtk.ui.progress_bar(fraction: number, w: number|nil, h: number|nil, "
-        "overlay: any|nil)",
+        "wmtk.ui.progress_bar(fraction: number, w: number?, h: number?, "
+        "overlay: string?)",
     },
     {
         "wmtk.ui.bullet",
@@ -582,15 +616,15 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.indent",
-        "wmtk.ui.indent(w: number|nil)",
+        "wmtk.ui.indent(w: number?)",
     },
     {
         "wmtk.ui.unindent",
-        "wmtk.ui.unindent(w: number|nil)",
+        "wmtk.ui.unindent(w: number?)",
     },
     {
         "wmtk.ui.same_line",
-        "wmtk.ui.same_line(offset: number|nil, spacing: number|nil)",
+        "wmtk.ui.same_line(offset: number?, spacing: number?)",
     },
     {
         "wmtk.ui.new_line",
@@ -598,7 +632,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.tree_node",
-        "wmtk.ui.tree_node(label: any, flags: number|nil) -> boolean",
+        "wmtk.ui.tree_node(label: string, flags: number?) -> boolean",
     },
     {
         "wmtk.ui.tree_pop",
@@ -606,129 +640,131 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.collapsing_header",
-        "wmtk.ui.collapsing_header(label: any, flags: number|nil) -> boolean",
+        "wmtk.ui.collapsing_header(label: string, flags: number?) -> boolean",
     },
     {
         "wmtk.ui._text",
-        "wmtk.ui._text(s: any)",
+        "wmtk.ui._text(s: string)",
     },
     {
         "wmtk.ui._text_colored",
-        "wmtk.ui._text_colored(r: any, g: any, b: any, a: any, s: any)",
+        "wmtk.ui._text_colored(r: number, g: number, b: number, a: number, s: "
+        "string)",
     },
     {
         "wmtk.ui._text_disabled",
-        "wmtk.ui._text_disabled(s: any)",
+        "wmtk.ui._text_disabled(s: string)",
     },
     {
         "wmtk.ui._text_wrapped",
-        "wmtk.ui._text_wrapped(s: any)",
+        "wmtk.ui._text_wrapped(s: string)",
     },
     {
         "wmtk.ui._bullet_text",
-        "wmtk.ui._bullet_text(s: any)",
+        "wmtk.ui._bullet_text(s: string)",
     },
     {
         "wmtk.ui._label_text",
-        "wmtk.ui._label_text(label: any, s: any)",
+        "wmtk.ui._label_text(label: string, s: string)",
     },
     {
         "wmtk.ui._separator_text",
-        "wmtk.ui._separator_text(label: any)",
+        "wmtk.ui._separator_text(label: string)",
     },
     {
         "wmtk.ui._unpack_color",
-        "wmtk.ui._unpack_color(a: any, b: any|nil, c: any|nil, d: any|nil) -> "
-        "(number, number, number, number)",
+        "wmtk.ui._unpack_color(a: number|table, b: number?, c: number?, d: "
+        "number?) -> (number, number, number, number)",
     },
     {
         "wmtk.ui.slider_float",
-        "wmtk.ui.slider_float(label: any, v: any, vmin: any, vmax: any, "
-        "format: any|nil, flags: number|nil) -> (boolean, any)",
+        "wmtk.ui.slider_float(label: string, v: number, vmin: number, vmax: "
+        "number, format: string?, flags: number?) -> (boolean, any)",
     },
     {
         "wmtk.ui.slider_int",
-        "wmtk.ui.slider_int(label: any, v: any, vmin: any, vmax: any, format: "
-        "any|nil, flags: number|nil) -> (boolean, number)",
+        "wmtk.ui.slider_int(label: string, v: number, vmin: number, vmax: "
+        "number, format: string?, flags: number?) -> (boolean, number)",
     },
     {
         "wmtk.ui.drag_float",
-        "wmtk.ui.drag_float(label: any, v: any, speed: number|nil, vmin: "
-        "number|nil, vmax: number|nil, format: any|nil, flags: number|nil) -> "
-        "(boolean, any)",
+        "wmtk.ui.drag_float(label: string, v: number, speed: number?, vmin: "
+        "number?, vmax: number?, format: string?, flags: number?) -> (boolean, "
+        "any)",
     },
     {
         "wmtk.ui.drag_int",
-        "wmtk.ui.drag_int(label: any, v: any, speed: number|nil, vmin: "
-        "number|nil, vmax: number|nil, format: any|nil, flags: number|nil) -> "
-        "(boolean, number)",
+        "wmtk.ui.drag_int(label: string, v: number, speed: number?, vmin: "
+        "number?, vmax: number?, format: string?, flags: number?) -> (boolean, "
+        "number)",
     },
     {
         "wmtk.ui.input_float",
-        "wmtk.ui.input_float(label: any, v: any, step: number|nil, step_fast: "
-        "number|nil, format: any|nil, flags: number|nil) -> (boolean, any)",
+        "wmtk.ui.input_float(label: string, v: number, step: number?, "
+        "step_fast: number?, format: string?, flags: number?) -> (boolean, any)",
     },
     {
         "wmtk.ui.input_int",
-        "wmtk.ui.input_int(label: any, v: any, step: number|nil, step_fast: "
-        "number|nil, flags: number|nil) -> (boolean, number)",
+        "wmtk.ui.input_int(label: string, v: number, step: number?, step_fast: "
+        "number?, flags: number?) -> (boolean, number)",
     },
     {
         "wmtk.ui.input_text",
-        "wmtk.ui.input_text(label: any, value: any|nil, flags: number|nil) -> "
+        "wmtk.ui.input_text(label: string, value: string?, flags: number?) -> "
         "(boolean, string)",
     },
     {
         "wmtk.ui.input_text_with_hint",
-        "wmtk.ui.input_text_with_hint(label: any, hint: any, value: any|nil, "
-        "flags: number|nil) -> (boolean, string)",
+        "wmtk.ui.input_text_with_hint(label: string, hint: string, value: "
+        "string?, flags: number?) -> (boolean, string)",
     },
     {
         "wmtk.ui.input_text_multiline",
-        "wmtk.ui.input_text_multiline(label: any, value: any|nil, w: "
-        "number|nil, h: number|nil, flags: number|nil) -> (boolean, string)",
+        "wmtk.ui.input_text_multiline(label: string, value: string?, w: "
+        "number?, h: number?, flags: number?) -> (boolean, string)",
     },
     {
         "wmtk.ui.combo",
-        "wmtk.ui.combo(label: any, current: any, items: any, popup_h: "
-        "number|nil) -> number",
+        "wmtk.ui.combo(label: string, current: number, items: table, popup_h: "
+        "number?) -> number",
     },
     {
         "wmtk.ui._color_edit4",
-        "wmtk.ui._color_edit4(label: any, r: any, g: any, b: any, a: any, "
-        "flags: number|nil) -> table",
+        "wmtk.ui._color_edit4(label: string, r: number, g: number, b: number, "
+        "a: number, flags: number?) -> table",
     },
     {
         "wmtk.ui.is_key_pressed",
-        "wmtk.ui.is_key_pressed(key: any, repeat: boolean|nil) -> boolean",
+        "wmtk.ui.is_key_pressed(key: number|string, repeat: boolean?) -> "
+        "boolean",
     },
     {
         "wmtk.ui.is_key_down",
-        "wmtk.ui.is_key_down(key: any) -> boolean",
+        "wmtk.ui.is_key_down(key: number|string) -> boolean",
     },
     {
         "wmtk.ui.is_key_released",
-        "wmtk.ui.is_key_released(key: any) -> boolean",
+        "wmtk.ui.is_key_released(key: number|string) -> boolean",
     },
     {
         "wmtk.ui.is_mouse_clicked",
-        "wmtk.ui.is_mouse_clicked(btn: number|nil) -> boolean",
+        "wmtk.ui.is_mouse_clicked(btn: number?) -> boolean",
     },
     {
         "wmtk.ui.is_mouse_down",
-        "wmtk.ui.is_mouse_down(btn: number|nil) -> boolean",
+        "wmtk.ui.is_mouse_down(btn: number?) -> boolean",
     },
     {
         "wmtk.ui.is_mouse_released",
-        "wmtk.ui.is_mouse_released(btn: number|nil) -> boolean",
+        "wmtk.ui.is_mouse_released(btn: number?) -> boolean",
     },
     {
         "wmtk.ui.is_mouse_double_clicked",
-        "wmtk.ui.is_mouse_double_clicked(btn: number|nil) -> boolean",
+        "wmtk.ui.is_mouse_double_clicked(btn: number?) -> boolean",
     },
     {
         "wmtk.ui.is_item_hovered",
-        "wmtk.ui.is_item_hovered(flags: number|nil) -> boolean",
+        "wmtk.ui.is_item_hovered(flags: number?) -> boolean",
     },
     {
         "wmtk.ui.is_item_active",
@@ -768,7 +804,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.set_keyboard_focus_here",
-        "wmtk.ui.set_keyboard_focus_here(offset: number|nil)",
+        "wmtk.ui.set_keyboard_focus_here(offset: number?)",
     },
     {
         "wmtk.ui.set_item_default_focus",
@@ -780,7 +816,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.push_text_wrap_pos",
-        "wmtk.ui.push_text_wrap_pos(x: number|nil)",
+        "wmtk.ui.push_text_wrap_pos(x: number?)",
     },
     {
         "wmtk.ui.pop_text_wrap_pos",
@@ -812,19 +848,19 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.set_scroll_here_x",
-        "wmtk.ui.set_scroll_here_x(ratio: number|nil)",
+        "wmtk.ui.set_scroll_here_x(ratio: number?)",
     },
     {
         "wmtk.ui.set_scroll_here_y",
-        "wmtk.ui.set_scroll_here_y(ratio: number|nil)",
+        "wmtk.ui.set_scroll_here_y(ratio: number?)",
     },
     {
         "wmtk.ui.set_scroll_from_pos_x",
-        "wmtk.ui.set_scroll_from_pos_x(pos: number, ratio: number|nil)",
+        "wmtk.ui.set_scroll_from_pos_x(pos: number, ratio: number?)",
     },
     {
         "wmtk.ui.set_scroll_from_pos_y",
-        "wmtk.ui.set_scroll_from_pos_y(pos: number, ratio: number|nil)",
+        "wmtk.ui.set_scroll_from_pos_y(pos: number, ratio: number?)",
     },
     {
         "wmtk.ui.get_cursor_pos",
@@ -876,32 +912,33 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.calc_text_size",
-        "wmtk.ui.calc_text_size(text: any, hide_hash: boolean|nil, wrap: "
-        "number|nil) -> (any, number)",
+        "wmtk.ui.calc_text_size(text: string, hide_hash: boolean?, wrap: "
+        "number?) -> (any, number)",
     },
     {
         "wmtk.ui._push_style_color",
-        "wmtk.ui._push_style_color(idx: any, r: any, g: any, b: any, a: any)",
+        "wmtk.ui._push_style_color(idx: number, r: number, g: number, b: "
+        "number, a: number)",
     },
     {
         "wmtk.ui.pop_style_color",
-        "wmtk.ui.pop_style_color(count: number|nil)",
+        "wmtk.ui.pop_style_color(count: number?)",
     },
     {
         "wmtk.ui.push_style_var",
-        "wmtk.ui.push_style_var(idx: any, v: any)",
+        "wmtk.ui.push_style_var(idx: number, v: number)",
     },
     {
         "wmtk.ui.push_style_var2",
-        "wmtk.ui.push_style_var2(idx: any, x: any, y: any)",
+        "wmtk.ui.push_style_var2(idx: number, x: number, y: number)",
     },
     {
         "wmtk.ui.pop_style_var",
-        "wmtk.ui.pop_style_var(count: number|nil)",
+        "wmtk.ui.pop_style_var(count: number?)",
     },
     {
         "wmtk.ui.columns",
-        "wmtk.ui.columns(count: number|nil, id: any|nil, borders: boolean|nil)",
+        "wmtk.ui.columns(count: number?, id: string?, borders: boolean?)",
     },
     {
         "wmtk.ui.next_column",
@@ -909,7 +946,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.set_column_width",
-        "wmtk.ui.set_column_width(col: number|nil, width: number)",
+        "wmtk.ui.set_column_width(col: number?, width: number)",
     },
     {
         "wmtk.ui.get_columns_count",
@@ -925,7 +962,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.begin_menu",
-        "wmtk.ui.begin_menu(label: any, enabled: boolean|nil) -> boolean",
+        "wmtk.ui.begin_menu(label: string, enabled: boolean?) -> boolean",
     },
     {
         "wmtk.ui.end_menu",
@@ -933,15 +970,15 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.open_popup",
-        "wmtk.ui.open_popup(id: any)",
+        "wmtk.ui.open_popup(id: string)",
     },
     {
         "wmtk.ui.open_popup_on_item_click",
-        "wmtk.ui.open_popup_on_item_click(id: any, popup_flags: number|nil)",
+        "wmtk.ui.open_popup_on_item_click(id: string, popup_flags: number?)",
     },
     {
         "wmtk.ui.begin_popup",
-        "wmtk.ui.begin_popup(id: any, flags: number|nil) -> boolean",
+        "wmtk.ui.begin_popup(id: string, flags: number?) -> boolean",
     },
     {
         "wmtk.ui.end_popup",
@@ -953,7 +990,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.is_popup_open",
-        "wmtk.ui.is_popup_open(id: any, flags: number|nil) -> boolean",
+        "wmtk.ui.is_popup_open(id: string, flags: number?) -> boolean",
     },
     {
         "wmtk.ui.begin_tooltip",
@@ -965,11 +1002,11 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.set_item_tooltip",
-        "wmtk.ui.set_item_tooltip(s: any)",
+        "wmtk.ui.set_item_tooltip(s: string)",
     },
     {
         "wmtk.ui.begin_tab_bar",
-        "wmtk.ui.begin_tab_bar(id: any, flags: number|nil) -> boolean",
+        "wmtk.ui.begin_tab_bar(id: string, flags: number?) -> boolean",
     },
     {
         "wmtk.ui.end_tab_bar",
@@ -977,7 +1014,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.begin_tab_item",
-        "wmtk.ui.begin_tab_item(label: any, flags: number|nil) -> boolean",
+        "wmtk.ui.begin_tab_item(label: string, flags: number?) -> boolean",
     },
     {
         "wmtk.ui.end_tab_item",
@@ -985,8 +1022,8 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.begin_table",
-        "wmtk.ui.begin_table(id: any, columns: any, outer_w: number|nil, "
-        "outer_h: number|nil, flags: number|nil) -> boolean",
+        "wmtk.ui.begin_table(id: string, columns: number, outer_w: number?, "
+        "outer_h: number?, flags: number?) -> boolean",
     },
     {
         "wmtk.ui.end_table",
@@ -994,7 +1031,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.table_next_row",
-        "wmtk.ui.table_next_row(flags: number|nil, min_height: number|nil)",
+        "wmtk.ui.table_next_row(flags: number?, min_height: number?)",
     },
     {
         "wmtk.ui.table_next_column",
@@ -1002,7 +1039,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.table_set_column_index",
-        "wmtk.ui.table_set_column_index(col: any)",
+        "wmtk.ui.table_set_column_index(col: number)",
     },
     {
         "wmtk.ui.table_headers_row",
@@ -1038,11 +1075,11 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.io.mouse_clicked",
-        "wmtk.ui.io.mouse_clicked(btn: number|nil) -> boolean",
+        "wmtk.ui.io.mouse_clicked(btn: number?) -> boolean",
     },
     {
         "wmtk.ui.set_clipboard_text",
-        "wmtk.ui.set_clipboard_text(s: any)",
+        "wmtk.ui.set_clipboard_text(s: string)",
     },
     {
         "wmtk.ui.get_clipboard_text",
@@ -1054,7 +1091,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.text_colored",
-        "wmtk.ui.text_colored(c: any, f: string, ...)",
+        "wmtk.ui.text_colored(c: number|table, f: string, ...)",
     },
     {
         "wmtk.ui.text_disabled",
@@ -1078,12 +1115,12 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.ui.push_style_color",
-        "wmtk.ui.push_style_color(idx: any, ...)",
+        "wmtk.ui.push_style_color(idx: number, ...)",
     },
     {
         "wmtk.ui.color_edit4",
-        "wmtk.ui.color_edit4(label: string, col: any, flags: any) -> (table, "
-        "boolean)",
+        "wmtk.ui.color_edit4(label: string, col: number|table, flags: number?) "
+        "-> (table, boolean)",
     },
     {
         "wmtk.log.trace",
