@@ -1,7 +1,7 @@
 #pragma once
 
-// Mixin library (tiers 1-4): boundary hooks, statement sites with named
-// locals, semantic anchors (after_call/before_call), raw register specs.
+// Mixin library (tiers 1-4): boundary hooks, addr sites with named
+// locals, call sites (target/shift/nth), raw register specs.
 // Lua surface: mixin.inject / mixin.inject_c / mixin.bytes / mixin.alloc,
 // wmtk.call (unified convention dispatch), wmtk.state_block (shared blocks)
 // C++ surface: register_c handlers (WmtkHookHandler, include/wmtk/mixin_api.h)

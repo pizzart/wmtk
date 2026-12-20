@@ -472,7 +472,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     {
         "mixin.inject",
         "mixin.inject(target: number|WmtkNamedAddress, spec: WmtkInjectSpec, "
-        "fn: function) -> any",
+        "fn: fun(ctx: WmtkMixinCtx)) -> any",
     },
     {
         "mixin.inject_c",

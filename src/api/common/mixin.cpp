@@ -1,7 +1,7 @@
 // mixin.cpp - tiered mixin library (see mixin.h / include/wmtk/mixin_api.h)
 // Tier 1: head/return boundary hooks (typed args/ret)
-// Tier 2: statement sites with named locals (reg/stack/field/global cells)
-// Tier 3: semantic anchors (after_call / before_call scans)
+// Tier 2: addr sites with named locals (reg/stack/field/global cells)
+// Tier 3: call sites (nth direct call to target, shift before/after)
 // Tier 4: raw register cells (locals spec with reg=)
 // Trampoline: save flags+regs+x87 env, C++ bridge builds Lua ctx (or calls
 // a registered C handler), commits snapshot cells, resumes (replay stolen
@@ -19,6 +19,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
+#include <set>
 #include <map>
 #include <memory>
 #include <shared_mutex>
@@ -65,16 +67,18 @@ enum MetaIdx {
   kMetaRetHi,
   kMetaHasRet,
   kMetaOrigEsp,
-  kMetaReplay
+  kMetaReplay,
+  kMetaPhase // 0=before/no phase, 1=call after
 };
 enum class Type { Void, U8, I8, U16, I16, U32, I32, Ptr, F32, F64, I64, U64 };
 enum class Conv { Cdecl, Thiscall, Stdcall, Fastcall };
-enum class Mode { Head, Return, Site };
+enum class Mode { Head, Return, Addr, Call };
 
 struct CellSpec {
   string name;
   enum Kind {
     Arg,
+    CallArg,
     Reg,
     StackEsp,
     StackEbp,
@@ -96,7 +100,13 @@ struct Inject {
   uintptr_t cont = 0; // runtime resume after stolen bytes
   uintptr_t exit_label = 0;
   Mode mode = Mode::Head;
-  Conv conv = Conv::Cdecl;
+  bool callee_cleans = false; // fake EXIT emits ret stack_bytes
+  bool redirect = false;     // consume stolen insn(s)/call instead of replaying
+  bool call_after = false;   // at=call: shift after vs before
+  uintptr_t call_target = 0; // runtime callee VA (at=call)
+  int call_nth = 1;
+  int call_cleanup = 0; // callee cleanup bytes for call_args base (after)
+  bool call_cleanup_known = false;
   Type ret_type = Type::I32;
   int stack_bytes = 0; // callee-cleanup amount for EXIT at head
   vector<CellSpec> cells;
@@ -319,6 +329,13 @@ int64_t spec_num(const sol::table &spec, const char *key, int64_t def) {
   return def;
 }
 
+// table_proxy::get_type() yields type::none (not lua_nil) for missing keys;
+// presence must go through sol::object conversion + valid()
+bool spec_has(const sol::table &spec, const char *key) {
+  sol::object o = spec[key];
+  return o.valid();
+}
+
 string type_str_of(const sol::table &t) {
   sol::object o = t["type"];
   if (o.get_type() == sol::type::lua_nil)
@@ -353,6 +370,14 @@ uintptr_t cell_addr(const BridgeCtx &b, const CellSpec &c) {
   switch (c.kind) {
   case CellSpec::Arg:
     return orig_esp_of(b) + 4 + static_cast<uintptr_t>(c.off);
+  case CellSpec::CallArg: {
+    // arg0 at esp at callsite; after callee-clean call, esp moved by cleanup
+    int64_t base = static_cast<int64_t>(orig_esp_of(b)) + c.off;
+    if (b.inj->mode == Mode::Call && b.inj->call_after &&
+        b.inj->call_cleanup_known)
+      base -= b.inj->call_cleanup;
+    return static_cast<uintptr_t>(base);
+  }
   case CellSpec::Reg:
     return reinterpret_cast<uintptr_t>(&b.snap[c.reg_snap]);
   case CellSpec::StackEsp:
@@ -474,10 +499,20 @@ sol::object ctx_index(MixinCtx &self, const string &key) {
   if (key == "this")
     return sol::make_object(lua, static_cast<double>(b.snap[kSnapEcx]));
   if (key == "return_addr") {
+    if (b.inj->mode == Mode::Call)
+      return sol::make_object(lua, static_cast<double>(b.inj->cont));
     uint32_t ra = 0;
     mem_read<uint32_t>(orig_esp_of(b), ra);
     return sol::make_object(lua, static_cast<double>(ra));
   }
+  if (key == "phase" && b.inj->mode == Mode::Call)
+    return sol::make_object(lua, b.inj->call_after ? "after" : "before");
+  if (key == "shift" && b.inj->mode == Mode::Call)
+    return sol::make_object(lua, b.inj->call_after ? "after" : "before");
+  if (key == "call_target" && b.inj->mode == Mode::Call)
+    return sol::make_object(lua, static_cast<double>(b.inj->call_target));
+  if (key == "call_nth" && b.inj->mode == Mode::Call)
+    return sol::make_object(lua, static_cast<double>(b.inj->call_nth));
   if (key == "ret")
     return sol::make_object(lua, get_ret_value(b));
   if (key == "params" && b.inj->params.valid())
@@ -495,8 +530,18 @@ void ctx_new_index(MixinCtx &self, const string &key, const sol::object &v) {
 
 void ctx_cancel(MixinCtx &self, sol::optional<double> v) {
   BridgeCtx &b = self.b;
-  if (b.inj->mode == Mode::Site) {
-    SPDLOG_ERROR("wmtk.mixin: cancel only valid at head/return hooks");
+  if (b.inj->mode == Mode::Addr) {
+    SPDLOG_ERROR("wmtk.mixin: cancel only valid at head/return/call hooks");
+    return;
+  }
+  if (b.inj->mode == Mode::Call) {
+    if (b.inj->call_after) {
+      SPDLOG_ERROR("wmtk.mixin: cancel at call only valid shift=before");
+      return;
+    }
+    if (v.has_value())
+      set_ret_value(b, sol::make_object(theLua(), v.value()));
+    b.meta[kMetaAction] = WMTK_ACT_SKIP_CALL;
     return;
   }
   if (v.has_value())
@@ -507,12 +552,12 @@ void ctx_cancel(MixinCtx &self, sol::optional<double> v) {
 
 void ctx_exit(MixinCtx &self, sol::optional<double> v) {
   BridgeCtx &b = self.b;
-  if (b.inj->mode != Mode::Site) {
+  if (b.inj->mode != Mode::Addr && b.inj->mode != Mode::Call) {
     ctx_cancel(self, v);
     return;
   }
   if (b.inj->exit_label == 0) {
-    SPDLOG_ERROR("wmtk.mixin: ctx:exit at site needs spec.exit label");
+    SPDLOG_ERROR("wmtk.mixin: ctx:exit at addr/call needs spec.exit label");
     return;
   }
   if (v.has_value())
@@ -640,8 +685,8 @@ string build_cave(const Inject &inj, const string &stolen, uintptr_t cave_at,
     cb.code += encode_mov_rm(2, 4, 44); // mov edx,[esp+44] ret_hi
   cb.label("pass_no_ret");
   emit_pop_snapshot(cb);
-  if (inj.mode == Mode::Site) {
-    // replay stolen bytes only when the bridge skipped the callback
+  if (inj.mode == Mode::Addr && inj.redirect) {
+    // consume stolen bytes: replay only when the bridge skipped the callback
     // (non-main thread): cmp meta replay flag at [esp-24] (meta+24,
     // esp is back at orig_esp here, meta base is orig-48+24 = -24...
     // at this point esp == orig_esp, meta replay dword at [esp-24+4];
@@ -653,7 +698,8 @@ string build_cave(const Inject &inj, const string &stolen, uintptr_t cave_at,
     cb.code += stolen;
     cb.label("cont");
   } else {
-    cb.code += stolen; // replay stolen head/epilogue bytes
+    // not consumed: replay stolen bytes (addr default, head/epilogue)
+    cb.code += stolen;
   }
   cb.jmp_abs(inj.cont);
   // exit path (head cancel only; bridge validates)
@@ -667,7 +713,7 @@ string build_cave(const Inject &inj, const string &stolen, uintptr_t cave_at,
   if (inj.ret_type == Type::F64)
     cb.bytes("\xDB\x44\x24\x28", 4); // fld qword [esp+40]
   emit_pop_snapshot(cb);
-  if (inj.conv == Conv::Thiscall || inj.conv == Conv::Stdcall)
+  if (inj.callee_cleans)
     cb.code += encode_ret(inj.stack_bytes);
   else
     cb.code += encode_ret(sol::nullopt);
@@ -676,6 +722,111 @@ string build_cave(const Inject &inj, const string &stolen, uintptr_t cave_at,
   emit_restore_regs(cb);
   emit_pop_snapshot(cb);
   cb.bytes("\xFF\x64\x24\xD4", 4); // jmp dword [esp-44]
+  cb.finish();
+  return cb.code;
+}
+
+// at=call cave: patches only the 5-byte E8; relocated call runs in cave
+// shift=before: save -> bridge -> restore -> call target -> cont
+// shift=after:  call target -> save -> bridge -> restore -> cont
+string build_call_cave(const Inject &inj, uintptr_t cave_at,
+                       uintptr_t bridge_addr) {
+  using namespace patch_asm;
+  CaveBuilder cb;
+  cb.at = cave_at;
+  auto emit_call_cleanup = [&]() {
+    if (inj.call_cleanup_known && inj.call_cleanup > 0) {
+      if (inj.call_cleanup < 128) {
+        cb.bytes("\x83\xC4", 2); // add esp, imm8
+        cb.byte(static_cast<uint8_t>(inj.call_cleanup));
+      } else {
+        cb.bytes("\x81\xC4", 2); // add esp, imm32
+        cb.code += pack_u32(static_cast<uint32_t>(inj.call_cleanup));
+      }
+    }
+  };
+  if (inj.call_after)
+    cb.code += encode_call(cave_at, inj.call_target);
+  cb.bytes("\x81\xEC\x30\x00\x00\x00", 6); // sub esp,48
+  cb.byte(0x9C);                           // pushfd
+  for (int r : {0, 1, 2, 3, 6, 7, 5})
+    cb.code += encode_push(r);
+  cb.bytes("\x81\xEC\xF0\x00\x00\x00", 6);     // sub esp,240
+  cb.bytes("\xDD\x34\x24", 3);                 // fsave [esp]
+  cb.bytes("\x0F\xAE\x5C\x24\x6C", 5);         // stmxcsr [esp+108]
+  cb.byte(0xFC);                               // cld
+  cb.bytes("\x8D\x84\x24\xF0\x00\x00\x00", 7); // lea eax,[esp+240] (snap)
+  cb.code += encode_push(0);                   // push snap
+  cb.byte(0x68);                               // push id
+  cb.code += pack_u32(inj.id);
+  cb.code += encode_call(cave_at + cb.code.size(), bridge_addr);
+  cb.bytes("\x83\xC4\x08", 3);             // add esp,8
+  cb.bytes("\x0F\xAE\x54\x24\x6C", 5);     // ldmxcsr [esp+108]
+  cb.bytes("\xDD\x24\x24", 3);             // frstor [esp]
+  cb.bytes("\x81\xC4\xF0\x00\x00\x00", 6); // add esp,240
+  cb.bytes("\x83\x7C\x24\x20\x03", 5);     // cmp dword [esp+32],3 (skip call)
+  cb.jcc(0x84, "skipcall");
+  cb.bytes("\x83\x7C\x24\x20\x02", 5); // cmp dword [esp+32],2
+  cb.jcc(0x82, "pass_or_exit");
+  cb.jmp_label("jump");
+  cb.label("pass_or_exit");
+  cb.bytes("\x83\x7C\x24\x20\x01", 5); // cmp dword [esp+32],1
+  cb.jcc(0x84, "exit");
+  cb.label("pass");
+  emit_restore_regs(cb);
+  if (inj.call_after || inj.redirect) {
+    cb.bytes("\x83\x7C\x24\x30\x00", 5); // has_ret: load eax/edx from meta
+    cb.jcc(0x84, "pass_no_ret");
+    cb.code += encode_mov_rm(0, 4, 40);
+    if (inj.ret_type == Type::I64 || inj.ret_type == Type::U64 ||
+        inj.ret_type == Type::F64)
+      cb.code += encode_mov_rm(2, 4, 44);
+    cb.label("pass_no_ret");
+  }
+  emit_pop_snapshot(cb);
+  if (!inj.call_after) {
+    if (inj.redirect)
+      emit_call_cleanup(); // consumed: skip call, resume cont
+    else
+      cb.code += encode_call(cave_at + cb.code.size(), inj.call_target);
+  }
+  cb.jmp_abs(inj.cont);
+  cb.label("exit");
+  cb.code += encode_mov_rm(0, 4, 40);
+  if (inj.ret_type == Type::I64 || inj.ret_type == Type::U64 ||
+      inj.ret_type == Type::F64)
+    cb.code += encode_mov_rm(2, 4, 44);
+  if (inj.ret_type == Type::F32)
+    cb.bytes("\xD9\x44\x24\x28", 4);
+  if (inj.ret_type == Type::F64)
+    cb.bytes("\xDB\x44\x24\x28", 4);
+  emit_pop_snapshot(cb);
+  if (inj.callee_cleans)
+    cb.code += encode_ret(inj.stack_bytes);
+  else
+    cb.code += encode_ret(sol::nullopt);
+  cb.label("jump");
+  emit_restore_regs(cb);
+  emit_pop_snapshot(cb);
+  cb.bytes("\xFF\x64\x24\xD4", 4); // jmp dword [esp-44]
+  // skipcall (ctx:cancel at shift=before): restore, apply ret regs,
+  // pop snapshot, clean callee args, resume at cont without calling
+  cb.label("skipcall");
+  emit_restore_regs(cb);
+  cb.bytes("\x83\x7C\x24\x30\x00", 5); // cmp has_ret
+  cb.jcc(0x84, "skip_no_ret");
+  cb.code += encode_mov_rm(0, 4, 40);
+  if (inj.ret_type == Type::I64 || inj.ret_type == Type::U64 ||
+      inj.ret_type == Type::F64)
+    cb.code += encode_mov_rm(2, 4, 44);
+  if (inj.ret_type == Type::F32)
+    cb.bytes("\xD9\x44\x24\x28", 4);
+  if (inj.ret_type == Type::F64)
+    cb.bytes("\xDB\x44\x24\x28", 4);
+  cb.label("skip_no_ret");
+  emit_pop_snapshot(cb);
+  emit_call_cleanup();
+  cb.jmp_abs(inj.cont);
   cb.finish();
   return cb.code;
 }
@@ -692,6 +843,7 @@ extern "C" int mixin_bridge(int id, uint32_t *snap) {
   meta[kMetaRetHi] = 0;
   meta[kMetaHasRet] = 0;
   meta[kMetaReplay] = 0;
+  meta[kMetaPhase] = 0;
   meta[kMetaOrigEsp] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(snap) +
                                              32 + kMetaBytes);
   Inject *inj = nullptr;
@@ -703,13 +855,22 @@ extern "C" int mixin_bridge(int id, uint32_t *snap) {
   }
   if (inj == nullptr)
     return 0;
+  if (inj->mode == Mode::Call) {
+    meta[kMetaPhase] = inj->call_after ? 1 : 0;
+    if (inj->call_after && inj->ret_type != Type::Void &&
+        inj->ret_type != Type::F32 && inj->ret_type != Type::F64) {
+      meta[kMetaRetLo] = snap[kSnapEax];
+      meta[kMetaRetHi] = snap[kSnapEdx];
+      meta[kMetaHasRet] = 1;
+    }
+  }
   // Lua state is single-threaded: Lua callbacks only on the owner thread.
   // C handlers below run on any thread (they never enter the VM)
   if (inj->handler.empty() && g_lua_thread != 0 &&
       GetCurrentThreadId() != g_lua_thread) {
     // Site-mode stolen insns are normally replicated by the callback;
     // with no callback on this thread, replay them verbatim instead
-    if (inj->mode == Mode::Site)
+    if (inj->mode == Mode::Addr)
       meta[kMetaReplay] = 1;
     return 0;
   }
@@ -728,7 +889,17 @@ extern "C" int mixin_bridge(int id, uint32_t *snap) {
     hc.ebp = snap[kSnapEbp];
     hc.eflags = snap[kSnapFlags];
     hc.orig_esp = meta[kMetaOrigEsp];
-    mem_read<uint32_t>(hc.orig_esp, hc.return_addr);
+    if (inj->mode == Mode::Call && inj->call_after &&
+        inj->ret_type != Type::Void && inj->ret_type != Type::F32 &&
+        inj->ret_type != Type::F64) {
+      hc.ret_lo = snap[kSnapEax];
+      hc.ret_hi = snap[kSnapEdx];
+      hc.has_ret = 1;
+    }
+    if (inj->mode == Mode::Call)
+      hc.return_addr = static_cast<uint32_t>(inj->cont);
+    else
+      mem_read<uint32_t>(hc.orig_esp, hc.return_addr);
     hc.action = WMTK_ACT_PASS;
     hc.user = inj;
     it->second(&hc);
@@ -771,24 +942,6 @@ uintptr_t func_bound(uintptr_t func_pref_runtime) {
       bound = rt;
   }
   return bound;
-}
-
-uintptr_t scan_call(const Inject &, uintptr_t func_rt, uintptr_t call_rt,
-                    int nth) {
-  uintptr_t bound = func_bound(func_rt);
-  int seen = 0;
-  for (uintptr_t p = func_rt; p + 5 <= bound; ++p) {
-    uint8_t op = 0;
-    if (!mem_read<uint8_t>(p, op) || op != 0xE8)
-      continue;
-    int32_t rel = 0;
-    if (!mem_read<int32_t>(p + 1, rel))
-      continue;
-    if (p + 5 + static_cast<uintptr_t>(static_cast<int64_t>(rel)) == call_rt &&
-        ++seen == nth)
-      return p;
-  }
-  return 0;
 }
 
 // Read n bytes at addr (empty on fault)
@@ -1067,6 +1220,141 @@ size_t x86_site_boundary(const uint8_t *p, size_t avail, size_t min_len) {
   return total;
 }
 
+struct FuncScan {
+  bool ok = false;       // reachable graph fully decoded
+  bool tail_out = false; // path leaves function (tail jmp/indirect)
+  std::set<int> rets;    // cleanup imm per reachable ret (C3=0)
+  vector<std::pair<uintptr_t, uintptr_t>> calls; // (site, target)
+};
+
+// CFG-reachable sweep from func entry, bounded to [func_rt, bound)
+FuncScan scan_function(uintptr_t func_rt, uintptr_t bound) {
+  FuncScan sc;
+  std::set<uintptr_t> visited;
+  vector<uintptr_t> work{func_rt};
+  auto inside = [&](uintptr_t t) { return t >= func_rt && t < bound; };
+  while (!work.empty()) {
+    uintptr_t pc = work.back();
+    work.pop_back();
+    if (!inside(pc) || !visited.insert(pc).second)
+      continue;
+    if (visited.size() > 200000)
+      return sc;
+    string bytes_s = read_bytes_at(pc, 15);
+    if (bytes_s.size() < 15)
+      return sc;
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(bytes_s.data());
+    size_t len = 0;
+    if (!x86_len_one(p, bytes_s.size(), len) || len == 0)
+      return sc;
+    size_t pf = 0;
+    while (pf < len &&
+           (p[pf] == 0x66 || p[pf] == 0x67 || p[pf] == 0xF0 || p[pf] == 0xF2 ||
+            p[pf] == 0xF3 || p[pf] == 0x2E || p[pf] == 0x36 || p[pf] == 0x3E ||
+            p[pf] == 0x26 || p[pf] == 0x64 || p[pf] == 0x65))
+      ++pf;
+    if (pf >= len)
+      return sc;
+    const uint8_t op = p[pf];
+    const bool is0f = op == 0x0F;
+    const uint8_t op2 =
+        (is0f && pf + 1 < len) ? p[pf + 1] : static_cast<uint8_t>(0);
+    const uintptr_t next = pc + len;
+    auto rel8_target = [&]() {
+      return static_cast<uintptr_t>(
+          static_cast<int64_t>(pc + len) +
+          static_cast<int64_t>(static_cast<int8_t>(p[pf + 1])));
+    };
+    auto rel32_target = [&](size_t off) {
+      int32_t r = 0;
+      std::memcpy(&r, p + off, 4);
+      return static_cast<uintptr_t>(static_cast<int64_t>(pc + len) +
+                                    static_cast<int64_t>(r));
+    };
+    auto push_next = [&]() {
+      if (inside(next))
+        work.push_back(next);
+      else
+        sc.tail_out = true;
+    };
+    auto push_branch = [&](uintptr_t t, bool falls_through) {
+      if (inside(t))
+        work.push_back(t);
+      else
+        sc.tail_out = true;
+      if (falls_through)
+        push_next();
+    };
+    if (op == 0xC2) {
+      int imm = (pf + 2 < len) ? (p[pf + 1] | (p[pf + 2] << 8)) : 0;
+      sc.rets.insert(imm);
+      continue;
+    }
+    if (op == 0xC3) {
+      sc.rets.insert(0);
+      continue;
+    }
+    if (op == 0xCA || op == 0xCB || op == 0xCC || op == 0xF4) {
+      if (op == 0xCA || op == 0xCB)
+        sc.tail_out = true;
+      continue;
+    }
+    if (op == 0xE8) {
+      sc.calls.emplace_back(pc, rel32_target(pf + 1));
+      push_next();
+      continue;
+    }
+    if (op == 0xE9) {
+      push_branch(rel32_target(pf + 1), false);
+      continue;
+    }
+    if (op == 0xEB) {
+      push_branch(rel8_target(), false);
+      continue;
+    }
+    if ((op >= 0x70 && op <= 0x7F) || (op >= 0xE0 && op <= 0xE3)) {
+      push_branch(rel8_target(), true);
+      continue;
+    }
+    if (is0f && op2 >= 0x80 && op2 <= 0x8F) {
+      push_branch(rel32_target(pf + 2), true);
+      continue;
+    }
+    if (op == 0xFF) {
+      if (pf + 1 < len) {
+        int reg = (p[pf + 1] >> 3) & 7;
+        if (reg == 4 || reg == 5) { // jmp indirect / far jmp
+          sc.tail_out = true;
+          continue;
+        }
+      }
+      push_next();
+      continue;
+    }
+    push_next();
+  }
+  sc.ok = true;
+  return sc;
+}
+
+// Single reachable-ret cleanup imm, nullopt when ambiguous/unresolved
+std::optional<int> detect_ret_cleanup(uintptr_t func_rt) {
+  FuncScan sc = scan_function(func_rt, func_bound(func_rt));
+  if (!sc.ok || sc.tail_out || sc.rets.size() != 1)
+    return std::nullopt;
+  return *sc.rets.begin();
+}
+
+vector<uintptr_t> find_call_sites(uintptr_t func_rt, uintptr_t call_rt) {
+  FuncScan sc = scan_function(func_rt, func_bound(func_rt));
+  vector<uintptr_t> out;
+  for (auto &c : sc.calls)
+    if (c.second == call_rt)
+      out.push_back(c.first);
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
 int install_inject_inner(const sol::object &target, const sol::table &spec,
                          const sol::function &fn, const string &handler,
                          const sol::table &params) {
@@ -1080,36 +1368,72 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
   inj.handler = handler;
   inj.params = params;
 
+  if (spec_has(spec, "off"))
+    throw sol::error("mixin: spec.off removed, use spec.addr");
+  if (spec_has(spec, "after_call") || spec_has(spec, "before_call"))
+    throw sol::error("mixin: after_call/before_call removed, use at=call "
+                     "target/shift");
+
   string at = spec_str(spec, "at", "head");
-  inj.mode = at == "return"                 ? Mode::Return
-             : at == "site" || at == "stmt" ? Mode::Site
-                                            : Mode::Head;
+  if (at == "head")
+    inj.mode = Mode::Head;
+  else if (at == "return")
+    inj.mode = Mode::Return;
+  else if (at == "addr")
+    inj.mode = Mode::Addr;
+  else if (at == "call")
+    inj.mode = Mode::Call;
+  else
+    throw sol::error("mixin: unknown at '" + at + "' (head|return|addr|call)");
   inj.func = resolve_target(target, "target");
   string target_name = target.is<string>() ? target.as<string>() : string();
   string conv_s = spec_str(spec, "conv", "");
-  inj.conv = conv_s.empty()
-                 ? (target_name.find("::") != string::npos ? Conv::Thiscall
-                                                           : Conv::Cdecl)
-                 : parse_conv(conv_s);
-  inj.ret_type = parse_type(
-      spec_str(spec, "ret", inj.mode == Mode::Site ? "void" : "i32"));
+  bool conv_explicit = !conv_s.empty();
+  Conv conv_val = conv_explicit ? parse_conv(conv_s) : Conv::Cdecl;
+  bool stack_bytes_explicit =
+      spec["stack_bytes"].is<double>() || spec["stack_bytes"].is<int64_t>();
+  inj.ret_type = parse_type(spec_str(
+      spec, "ret",
+      (inj.mode == Mode::Addr || inj.mode == Mode::Call) ? "void" : "i32"));
 
-  int64_t off = spec_num(spec, "off", 0);
-  // tier 3 anchors
-  sol::object after_call = spec["after_call"];
-  sol::object before_call = spec["before_call"];
+  int64_t addr_off = spec_num(spec, "addr", 0);
   int nth = static_cast<int>(spec_num(spec, "nth", 1));
-  uintptr_t site = inj.func + static_cast<uintptr_t>(off);
-  if (after_call.is<string>() || before_call.is<string>()) {
-    const sol::object &anchor =
-        after_call.is<string>() ? after_call : before_call;
-    uintptr_t call_rt = resolve_target(anchor, "anchor call");
-    uintptr_t call_at = scan_call(inj, inj.func, call_rt, nth);
-    if (call_at == 0)
+  uintptr_t site = inj.func + static_cast<uintptr_t>(addr_off);
+  sol::object call_target_o = spec["target"];
+  string shift_s = spec_str(spec, "shift", "");
+  sol::object redirect_o = spec["redirect"];
+  inj.redirect = redirect_o.is<bool>() && redirect_o.as<bool>();
+  if (inj.redirect && inj.mode != Mode::Addr && inj.mode != Mode::Call)
+    throw sol::error("mixin: spec.redirect only valid at=addr|call");
+  if (inj.mode == Mode::Call) {
+    if (!call_target_o.valid())
+      throw sol::error("mixin: at=call needs spec.target");
+    if (!shift_s.empty() && shift_s != "before" && shift_s != "after")
+      throw sol::error("mixin: shift must be before|after");
+    if (spec_has(spec, "args"))
+      throw sol::error("mixin: args invalid at=call, use call_args");
+    inj.call_target = resolve_target(call_target_o, "call target");
+    inj.call_after = shift_s == "after";
+    if (inj.redirect && inj.call_after)
+      throw sol::error("mixin: spec.redirect at=call only valid shift=before");
+    if (inj.call_after && !spec_has(spec, "ret"))
+      inj.ret_type = parse_type("i32");
+    inj.call_nth = nth;
+    vector<uintptr_t> sites = find_call_sites(inj.func, inj.call_target);
+    int idx = nth == -1 ? static_cast<int>(sites.size()) - 1 : nth - 1;
+    if (nth == 0 || nth < -1 || idx < 0 ||
+        idx >= static_cast<int>(sites.size()))
       throw sol::error(
-          "mixin: anchor call not found (nth=" + std::to_string(nth) + ")");
-    site = after_call.is<string>() ? call_at + 5 : call_at;
-    inj.mode = Mode::Site;
+          "mixin: call target not found (nth=" + std::to_string(nth) +
+          ", found=" + std::to_string(sites.size()) + ")");
+    site = sites[static_cast<size_t>(idx)];
+  } else {
+    if (call_target_o.valid())
+      throw sol::error("mixin: spec.target only valid at=call");
+    if (!shift_s.empty())
+      throw sol::error("mixin: spec.shift only valid at=call");
+    if (spec_has(spec, "call_args"))
+      throw sol::error("mixin: spec.call_args only valid at=call");
   }
   inj.site = site;
 
@@ -1121,32 +1445,70 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
   size_t site_len = len64 > 0 ? static_cast<size_t>(len64)
                               : (!expect.empty() ? expect.size() : 5);
   site_len = std::max(site_len, expect.size());
-  if (site_len < 5)
-    throw sol::error("mixin: site len/expect must cover >= 5 bytes");
-
-  // Never resume mid-instruction when len/expect stop inside an instruction
-  string look = read_bytes_at(site, site_len + 15);
-  if (look.size() == site_len + 15) {
-    const size_t full = x86_site_boundary(
-        reinterpret_cast<const uint8_t *>(look.data()), look.size(), site_len);
-    if (full > site_len) {
-      SPDLOG_WARN("wmtk.mixin: site 0x{:X} len {} splits instruction; "
-                  "extending to {}",
-                  site, site_len, full);
-      site_len = full;
-    } else if (full == 0) {
-      SPDLOG_WARN(
-          "wmtk.mixin: site 0x{:X} length decode failed; keeping len {}", site,
-          site_len);
+  if (inj.mode == Mode::Call) {
+    if (len64 > 0 && len64 != 5)
+      throw sol::error("mixin: at=call len fixed at 5 (E8 rel32)");
+    site_len = 5;
+  } else {
+    if (site_len < 5)
+      throw sol::error("mixin: site len/expect must cover >= 5 bytes");
+    // Never resume mid-instruction when len/expect stop inside an instruction
+    string look = read_bytes_at(site, site_len + 15);
+    if (look.size() == site_len + 15) {
+      const size_t full =
+          x86_site_boundary(reinterpret_cast<const uint8_t *>(look.data()),
+                            look.size(), site_len);
+      if (full > site_len) {
+        SPDLOG_WARN("wmtk.mixin: site 0x{:X} len {} splits instruction; "
+                    "extending to {}",
+                    site, site_len, full);
+        site_len = full;
+      } else if (full == 0) {
+        SPDLOG_WARN("wmtk.mixin: site 0x{:X} length decode failed; keeping "
+                    "len {}",
+                    site, site_len);
+      }
     }
   }
 
   string stolen = read_bytes_at(site, site_len);
   if (stolen.size() != site_len)
     throw sol::error("mixin: cannot read site bytes");
-  if (!expect.empty() && stolen.compare(0, expect.size(), expect) != 0)
-    throw sol::error("mixin: expect bytes mismatch at site 0x" +
-                     std::to_string(site));
+  if (!expect.empty()) {
+    size_t cmp_len = inj.mode == Mode::Call ? std::min(expect.size(), size_t{5})
+                                            : expect.size();
+    if (stolen.compare(0, cmp_len, expect, 0, cmp_len) != 0)
+      throw sol::error("mixin: expect bytes mismatch at site 0x" +
+                       std::to_string(site));
+  }
+  if (inj.mode == Mode::Addr && !inj.redirect) {
+    const uint8_t *sp = reinterpret_cast<const uint8_t *>(stolen.data());
+    for (size_t off = 0; off < stolen.size();) {
+      size_t one = 0;
+      if (!x86_len_one(sp + off, stolen.size() - off, one) || one == 0)
+        break;
+      size_t pf = off;
+      while (pf < off + one &&
+             (sp[pf] == 0x66 || sp[pf] == 0x67 || sp[pf] == 0xF0 ||
+              sp[pf] == 0xF2 || sp[pf] == 0xF3 || sp[pf] == 0x2E ||
+              sp[pf] == 0x36 || sp[pf] == 0x3E || sp[pf] == 0x26 ||
+              sp[pf] == 0x64 || sp[pf] == 0x65))
+        ++pf;
+      uint8_t op = pf < off + one ? sp[pf] : 0;
+      uint8_t op2 = (op == 0x0F && pf + 1 < off + one) ? sp[pf + 1] : 0;
+      if (op == 0xE8 || op == 0xE9 || op == 0xEB || op == 0xEA ||
+          (op >= 0x70 && op <= 0x7F) || (op >= 0xE0 && op <= 0xE3) ||
+          op == 0xC2 || op == 0xC3 || op == 0xCA || op == 0xCB ||
+          (op == 0x0F && op2 >= 0x80 && op2 <= 0x8F)) {
+        SPDLOG_WARN("wmtk.mixin: addr replay at 0x{:X} contains "
+                    "position-dependent insn at +{}; use redirect=true "
+                    "if callback replicates it",
+                    site, pf);
+        break;
+      }
+      off += one;
+    }
+  }
 
   // args first (byte offsets feed FieldArg bases)
   std::map<string, int> arg_off;
@@ -1184,8 +1546,75 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
       ++arg_seq;
     }
   }
-  inj.stack_bytes =
-      static_cast<int>(spec_num(spec, "stack_bytes", total_arg_bytes));
+  // conv/stack_bytes: explicit spec > detected ret cleanup > name inference
+  {
+    int64_t sb_spec = spec_num(spec, "stack_bytes", 0);
+    std::optional<int> detected;
+    if (inj.mode == Mode::Head || inj.mode == Mode::Return ||
+        inj.mode == Mode::Call)
+      detected = detect_ret_cleanup(inj.func);
+    if (conv_explicit) {
+      inj.callee_cleans = conv_val == Conv::Thiscall ||
+                          conv_val == Conv::Stdcall ||
+                          conv_val == Conv::Fastcall;
+      inj.stack_bytes = stack_bytes_explicit
+                            ? static_cast<int>(sb_spec)
+                            : (detected ? *detected : total_arg_bytes);
+    } else if (detected) {
+      inj.stack_bytes =
+          stack_bytes_explicit ? static_cast<int>(sb_spec) : *detected;
+      inj.callee_cleans = inj.stack_bytes > 0;
+    } else {
+      inj.callee_cleans = target_name.find("::") != string::npos;
+      inj.stack_bytes =
+          stack_bytes_explicit ? static_cast<int>(sb_spec) : total_arg_bytes;
+    }
+    if (inj.mode == Mode::Call) {
+      std::optional<int> cdet = detect_ret_cleanup(inj.call_target);
+      if (cdet) {
+        inj.call_cleanup = *cdet;
+        inj.call_cleanup_known = true;
+      } else {
+        SPDLOG_WARN("wmtk.mixin: call cleanup undetected at 0x{:X}; "
+                    "ctx:cancel assumes cdecl (no arg cleanup)",
+                    inj.call_target);
+      }
+    }
+  }
+
+  // call_args (at=call only): stack args at callsite, arg0 at esp
+  {
+    sol::object ca_o = spec["call_args"];
+    if (ca_o.is<sol::table>()) {
+      if (args_o.is<sol::table>())
+        throw sol::error("mixin: args and call_args are mutually exclusive");
+      int ca_seq = 0;
+      for (auto &kv : ca_o.as<sol::table>()) {
+        if (!kv.first.is<string>())
+          continue;
+        CellSpec c;
+        c.name = kv.first.as<string>();
+        c.kind = CellSpec::CallArg;
+        int idx = ca_seq;
+        if (kv.second.is<string>()) {
+          c.type = parse_type(kv.second.as<string>());
+        } else if (kv.second.is<sol::table>()) {
+          auto t = kv.second.as<sol::table>();
+          c.type = parse_type(type_str_of(t));
+          sol::object io = t["idx"];
+          if (io.get_type() == sol::type::lua_nil)
+            io = t["i"];
+          if (io.is<double>())
+            idx = static_cast<int>(io.as<double>());
+        } else {
+          continue;
+        }
+        c.off = static_cast<int64_t>(idx * 4);
+        inj.cells.push_back(c);
+        ++ca_seq;
+      }
+    }
+  }
 
   // locals (tier 2/4 cells)
   sol::object locals_o = spec["locals"];
@@ -1266,7 +1695,7 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
     throw sol::error("mixin: unknown C handler '" + handler + "'");
 
   inj.cont = site + site_len;
-  if (inj.mode != Mode::Site) {
+  if (inj.mode == Mode::Head || inj.mode == Mode::Return) {
     // verbatim replay breaks on position-dependent relative branches;
     // heuristic byte scan (false positives possible, warning only)
     for (size_t i = 0; i + 1 < stolen.size(); ++i) {
@@ -1280,11 +1709,15 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
       }
     }
   }
-  string code = build_cave(inj, stolen, 0, addr_of(&mixin_bridge));
+  string code = inj.mode == Mode::Call
+                    ? build_call_cave(inj, 0, addr_of(&mixin_bridge))
+                    : build_cave(inj, stolen, 0, addr_of(&mixin_bridge));
   uintptr_t cave = patch_asm::find_code_cave(code.size() + 16);
   if (cave == 0)
     throw sol::error("mixin: no code cave found");
-  code = build_cave(inj, stolen, cave, addr_of(&mixin_bridge));
+  code = inj.mode == Mode::Call
+             ? build_call_cave(inj, cave, addr_of(&mixin_bridge))
+             : build_cave(inj, stolen, cave, addr_of(&mixin_bridge));
   if (!patch_asm::protect_write(cave, code.data(), code.size()))
     throw sol::error("mixin: cave write failed");
 

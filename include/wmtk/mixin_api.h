@@ -18,6 +18,8 @@ typedef enum WmtkHookAction {
   WMTK_ACT_PASS = 0, // resume normally (cont / replay stolen bytes)
   WMTK_ACT_EXIT = 1, // fake return at function head (ret regs from ret_lo/hi)
   WMTK_ACT_JUMP = 2, // resume at jump_target (runtime VA)
+  WMTK_ACT_SKIP_CALL = 3, // at=call shift=before: skip call, resume cont
+                          // (ret regs from ret_lo/hi, cave cleans call args)
 } WmtkHookAction;
 
 // Snapshot handed to C handlers. Registers are the values at the hook site;

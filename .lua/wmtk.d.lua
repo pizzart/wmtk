@@ -86,21 +86,38 @@
 ---@field base? string
 
 ---@class WmtkInjectSpec
----@field at? "head"|"return"|"site"|"stmt"
+---@field at? "head"|"return"|"addr"|"call"
 ---@field conv? WmtkCallConv
 ---@field ret? WmtkCType
----@field off? number
+---@field addr? number
 ---@field len? number
 ---@field expect? string
 ---@field stack_bytes? number
----@field after_call? WmtkNamedAddress
----@field before_call? WmtkNamedAddress
+---@field target? WmtkNamedAddress
+---@field shift? "before"|"after"
+---@field redirect? boolean
 ---@field nth? number
 ---@field args? table<string, WmtkCType|WmtkInjectArg>
+---@field call_args? table<string, WmtkCType|WmtkInjectArg>
 ---@field locals? table<string, WmtkReg|WmtkInjectLocal>
 ---@field fields? table<string, WmtkInjectField>
 ---@field exit? number|WmtkNamedAddress
 ---@field exit_off? number
+
+---@class WmtkMixinCtx
+---@field this number
+---@field return_addr number
+---@field ret number
+---@field params table
+---@field phase? "before"|"after"
+---@field shift? "before"|"after"
+---@field call_target? number
+---@field call_nth? number
+---@field cancel fun(self: WmtkMixinCtx, v?: number)
+---@field exit fun(self: WmtkMixinCtx, v?: number)
+---@field jump fun(self: WmtkMixinCtx, target: number|WmtkNamedAddress, off?: number)
+---@field set fun(self: WmtkMixinCtx, name: string, v: number)
+---@field [string] number
 
 --- wmtk toolkit Lua API.
 ---@class wmtk
@@ -110,41 +127,32 @@ wmtk = {}
 ---@return number
 function wmtk.addr(name) end
 
----@overload fun(target: number|WmtkNamedAddress): any
----@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts): any
----@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg, a4: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg, a4: WmtkCallArg): any
-function wmtk.call() end
+---@param target number|WmtkNamedAddress
+---@param opts? WmtkCallOpts
+---@param a1? WmtkCallArg
+---@param a2? WmtkCallArg
+---@param a3? WmtkCallArg
+---@param a4? WmtkCallArg
+---@return any
+function wmtk.call(target, opts, a1, a2, a3, a4) end
 
----@overload fun(target: number|WmtkNamedAddress): any
----@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts): any
----@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg, a4: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg, a4: WmtkCallArg): any
-function wmtk.call_cdecl() end
+---@param target number|WmtkNamedAddress
+---@param opts? WmtkCallOpts
+---@param a1? WmtkCallArg
+---@param a2? WmtkCallArg
+---@param a3? WmtkCallArg
+---@param a4? WmtkCallArg
+---@return any
+function wmtk.call_cdecl(target, opts, a1, a2, a3, a4) end
 
----@overload fun(target: number|WmtkNamedAddress): any
----@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts): any
----@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg, a4: WmtkCallArg): any
----@overload fun(target: number|WmtkNamedAddress, opts: WmtkCallOpts, a1: WmtkCallArg, a2: WmtkCallArg, a3: WmtkCallArg, a4: WmtkCallArg): any
-function wmtk.call_thiscall() end
+---@param target number|WmtkNamedAddress
+---@param opts? WmtkCallOpts
+---@param a1? WmtkCallArg
+---@param a2? WmtkCallArg
+---@param a3? WmtkCallArg
+---@param a4? WmtkCallArg
+---@return any
+function wmtk.call_thiscall(target, opts, a1, a2, a3, a4) end
 
 ---@return any
 function wmtk.close_menu_dialogs() end
@@ -2431,7 +2439,7 @@ function mixin.bytes(site_o, expect, repl) end
 
 ---@param target number|WmtkNamedAddress
 ---@param spec WmtkInjectSpec
----@param fn function
+---@param fn fun(ctx: WmtkMixinCtx)
 ---@return any
 function mixin.inject(target, spec, fn) end
 

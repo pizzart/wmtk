@@ -986,21 +986,38 @@ API_CLASSES = """---@alias WmtkNamedAddress string
 ---@field base? string
 
 ---@class WmtkInjectSpec
----@field at? "head"|"return"|"site"|"stmt"
+---@field at? "head"|"return"|"addr"|"call"
 ---@field conv? WmtkCallConv
 ---@field ret? WmtkCType
----@field off? number
+---@field addr? number
 ---@field len? number
 ---@field expect? string
 ---@field stack_bytes? number
----@field after_call? WmtkNamedAddress
----@field before_call? WmtkNamedAddress
+---@field target? WmtkNamedAddress
+---@field shift? "before"|"after"
+---@field redirect? boolean
 ---@field nth? number
 ---@field args? table<string, WmtkCType|WmtkInjectArg>
+---@field call_args? table<string, WmtkCType|WmtkInjectArg>
 ---@field locals? table<string, WmtkReg|WmtkInjectLocal>
 ---@field fields? table<string, WmtkInjectField>
 ---@field exit? number|WmtkNamedAddress
 ---@field exit_off? number
+
+---@class WmtkMixinCtx
+---@field this number
+---@field return_addr number
+---@field ret number
+---@field params table
+---@field phase? "before"|"after"
+---@field shift? "before"|"after"
+---@field call_target? number
+---@field call_nth? number
+---@field cancel fun(self: WmtkMixinCtx, v?: number)
+---@field exit fun(self: WmtkMixinCtx, v?: number)
+---@field jump fun(self: WmtkMixinCtx, target: number|WmtkNamedAddress, off?: number)
+---@field set fun(self: WmtkMixinCtx, name: string, v: number)
+---@field [string] number
 """
 
 # wmtk.g.* accessor docs (create_table_with entries).
@@ -1115,6 +1132,7 @@ ADDRESS_NAME_PARAMS = {
 
 PARAM_TYPE_OVERRIDES = {
     ("mixin.inject", "spec"): "WmtkInjectSpec",
+    ("mixin.inject", "fn"): "fun(ctx: WmtkMixinCtx)",
     ("mixin.inject_c", "spec"): "WmtkInjectSpec",
 }
 
@@ -1256,18 +1274,6 @@ def apply_address_name_alias(funcs):
     return out
 
 
-def call_overloads():
-    """Overload param lists for wmtk.call/call_thiscall/call_cdecl."""
-    out = []
-    target = [("target", f"number|{NAMED_ADDRESS_ALIAS}")]
-    opts = [("opts", "WmtkCallOpts")]
-    for n in range(CALL_MAX_ARGS + 1):
-        args = [(f"a{i + 1}", CALL_ARG_TYPE) for i in range(n)]
-        out.append(target + args)
-        out.append(target + opts + args)
-    return out
-
-
 def call_signature_params():
     """Compact one-line param summary for the console tooltip."""
     ps = [
@@ -1387,10 +1393,16 @@ def emit_api(path_funcs, consts, out):
                 rtype = rets[0] if len(rets) == 1 else (
                     "(" + ", ".join(rets) + ")" if rets else "any"
                 )
-                for ov in call_overloads():
-                    ovargs = ", ".join(f"{n}: {t}" for n, t in ov)
-                    a(f"---@overload fun({ovargs}): {rtype}")
-                a(f"function {lua_path}() end")
+                a(f"---@param target number|{NAMED_ADDRESS_ALIAS}")
+                a("---@param opts? WmtkCallOpts")
+                for i in range(1, CALL_MAX_ARGS + 1):
+                    a(f"---@param a{i}? {CALL_ARG_TYPE}")
+                a(f"---@return {rtype}")
+                arglist = ", ".join(
+                    ["target", "opts"]
+                    + [f"a{i}" for i in range(1, CALL_MAX_ARGS + 1)]
+                )
+                a(f"function {lua_path}({arglist}) end")
                 a("")
                 continue
             sparams = [(sanitize(p[0]), p[1]) for p in params]
