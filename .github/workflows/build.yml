@@ -63,8 +63,6 @@ jobs:
       run: |
         cmd /d /s /c ('"' + (& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath) + '\VC\Auxiliary\Build\vcvarsall.bat" x86 && cmake -B build -GNinja -DLLVM_WIDBERG="C:\Tools\llvm-widberg" -DDXSDK_DIR=C:\Tools\DXSDK_Aug08\DXSDK && cmake --build build')
 
-    # The DLL is named dinput8.dll (proxy). Drop it next to WALL-E.exe along
-    # with the mods/ folder.
     - name: Package dinput8.dll
       shell: pwsh
       run: |
@@ -72,7 +70,6 @@ jobs:
         if (-not $dll) { throw "dinput8.dll not found in build output" }
         New-Item -ItemType Directory -Force pkg | Out-Null
         Copy-Item $dll.FullName pkg/dinput8.dll
-        if (Test-Path mods/*.lua) { New-Item -ItemType Directory -Force pkg/mods | Out-Null; Copy-Item mods/*.lua pkg/mods/ }
         Compress-Archive -Path pkg/* -DestinationPath wmtk-dinput8.zip
 
     - name: Upload artifact
