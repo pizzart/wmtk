@@ -110,16 +110,16 @@ if(Python3_Interpreter_FOUND)
 	# lua_signatures.h is included by console.cpp - generate it before compiling
 	add_dependencies(wmtk wmtk_lua_ls)
 
-	# Regenerate src/core/tsc_commands.h + the tsc_commands.md table from
-	# data/tsc_commands.csv (the source of truth) whenever the CSV or generator
-	# changes. The header is compiled into the DLL, so build it first.
+	# Regenerate src/core/tsc_commands.h from data/tsc_commands.csv (the source
+	# of truth) whenever the CSV or generator changes. The header is compiled
+	# into the DLL, so build it first. Markdown is not a build input.
 	add_custom_command(
-		OUTPUT ${CMAKE_SOURCE_DIR}/src/core/tsc_commands.h ${CMAKE_SOURCE_DIR}/tsc_commands.md
+		OUTPUT ${CMAKE_SOURCE_DIR}/src/core/tsc_commands.h
 		COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/gen_tsc_commands.py
 		DEPENDS data/tsc_commands.csv tools/gen_tsc_commands.py
-		COMMENT "Generating tsc_commands.h + tsc_commands.md table from data/tsc_commands.csv"
+		COMMENT "Generating tsc_commands.h from data/tsc_commands.csv"
 		VERBATIM)
-	add_custom_target(wmtk_tsc_gen ALL DEPENDS ${CMAKE_SOURCE_DIR}/src/core/tsc_commands.h ${CMAKE_SOURCE_DIR}/tsc_commands.md)
+	add_custom_target(wmtk_tsc_gen ALL DEPENDS ${CMAKE_SOURCE_DIR}/src/core/tsc_commands.h)
 	add_dependencies(wmtk wmtk_tsc_gen)
 endif()
 
