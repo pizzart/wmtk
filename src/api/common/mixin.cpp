@@ -3010,50 +3010,50 @@ int install_inject(const sol::object &target, const sol::table &spec,
 // --- wmtk.call dispatch ---------------------------------------------------
 
 template <typename R> R ct0(uintptr_t a, void *t) {
-  typedef R Fn(void *) WMTK_THISCALL;
-  return ((Fn *)a)(t);
+  typedef R(WMTK_THISCALL * Fn)(void *);
+  return (reinterpret_cast<Fn>(a))(t);
 }
 template <typename R> R ct1(uintptr_t a, void *t, uintptr_t x) {
-  typedef R Fn(void *, uintptr_t) WMTK_THISCALL;
-  return ((Fn *)a)(t, x);
+  typedef R(WMTK_THISCALL * Fn)(void *, uintptr_t);
+  return (reinterpret_cast<Fn>(a))(t, x);
 }
 template <typename R> R ct2(uintptr_t a, void *t, uintptr_t x, uintptr_t y) {
-  typedef R Fn(void *, uintptr_t, uintptr_t) WMTK_THISCALL;
-  return ((Fn *)a)(t, x, y);
+  typedef R(WMTK_THISCALL * Fn)(void *, uintptr_t, uintptr_t);
+  return (reinterpret_cast<Fn>(a))(t, x, y);
 }
 template <typename R>
 R ct3(uintptr_t a, void *t, uintptr_t x, uintptr_t y, uintptr_t z) {
-  typedef R Fn(void *, uintptr_t, uintptr_t, uintptr_t) WMTK_THISCALL;
-  return ((Fn *)a)(t, x, y, z);
+  typedef R(WMTK_THISCALL * Fn)(void *, uintptr_t, uintptr_t, uintptr_t);
+  return (reinterpret_cast<Fn>(a))(t, x, y, z);
 }
 template <typename R>
 R ct4(uintptr_t a, void *t, uintptr_t x, uintptr_t y, uintptr_t z,
       uintptr_t w) {
-  typedef R Fn(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
-      WMTK_THISCALL;
-  return ((Fn *)a)(t, x, y, z, w);
+  typedef R(WMTK_THISCALL * Fn)(void *, uintptr_t, uintptr_t, uintptr_t,
+                                uintptr_t);
+  return (reinterpret_cast<Fn>(a))(t, x, y, z, w);
 }
 template <typename R> R cc0(uintptr_t a) {
-  typedef R Fn() __cdecl;
-  return ((Fn *)a)();
+  typedef R(__cdecl * Fn)();
+  return (reinterpret_cast<Fn>(a))();
 }
 template <typename R> R cc1(uintptr_t a, uintptr_t x) {
-  typedef R Fn(uintptr_t) __cdecl;
-  return ((Fn *)a)(x);
+  typedef R(__cdecl * Fn)(uintptr_t);
+  return (reinterpret_cast<Fn>(a))(x);
 }
 template <typename R> R cc2(uintptr_t a, uintptr_t x, uintptr_t y) {
-  typedef R Fn(uintptr_t, uintptr_t) __cdecl;
-  return ((Fn *)a)(x, y);
+  typedef R(__cdecl * Fn)(uintptr_t, uintptr_t);
+  return (reinterpret_cast<Fn>(a))(x, y);
 }
 template <typename R>
 R cc3(uintptr_t a, uintptr_t x, uintptr_t y, uintptr_t z) {
-  typedef R Fn(uintptr_t, uintptr_t, uintptr_t) __cdecl;
-  return ((Fn *)a)(x, y, z);
+  typedef R(__cdecl * Fn)(uintptr_t, uintptr_t, uintptr_t);
+  return (reinterpret_cast<Fn>(a))(x, y, z);
 }
 template <typename R>
 R cc4(uintptr_t a, uintptr_t x, uintptr_t y, uintptr_t z, uintptr_t w) {
-  typedef R Fn(uintptr_t, uintptr_t, uintptr_t, uintptr_t) __cdecl;
-  return ((Fn *)a)(x, y, z, w);
+  typedef R(__cdecl * Fn)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+  return (reinterpret_cast<Fn>(a))(x, y, z, w);
 }
 template <typename R> R cs1(uintptr_t a, uintptr_t x) {
   typedef R Fn(uintptr_t) __attribute__((stdcall));

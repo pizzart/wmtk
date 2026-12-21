@@ -24,9 +24,9 @@ constexpr uintptr_t kMenuManagerUnregVa =
     0x706ac0; // MenuManager_G::UnRegisterFromGame
 constexpr uintptr_t kMaxMenuDialogs = 512;
 
-typedef void *GetDialogImpl(void *mgr, int index) WMTK_THISCALL;
-typedef void ChangeDialogStateImpl(void *dialog, int state) WMTK_THISCALL;
-typedef uint8_t DialogIsToBeDrawnImpl(void *dialog) WMTK_THISCALL;
+typedef void *(WMTK_THISCALL *GetDialogFn)(void *mgr, int index);
+typedef void(WMTK_THISCALL *ChangeDialogStateFn)(void *dialog, int state);
+typedef uint8_t(WMTK_THISCALL *DialogIsToBeDrawnFn)(void *dialog);
 
 template <typename Fn> Fn resolve_fn(const char *name) {
   if (!we::resolve_exe_module())
@@ -133,8 +133,7 @@ void resume_after_dialog_close(void *mgr) {
   mem_write<uint8_t>(addr_of(mgr) + 0x13f9, 1);
   mem_write<uint8_t>(addr_of(mgr) + 0x12a0, 0);
 
-  auto change_state =
-      resolve_fn<ChangeDialogStateImpl *>("Dialog_G::ChangeState");
+  auto change_state = resolve_fn<ChangeDialogStateFn>("Dialog_G::ChangeState");
   if (change_state != nullptr) {
     void *gdmgr = resolve_game_object(0x400);
     if (gdmgr != nullptr && region_ok(gdmgr, 0xa0)) {
@@ -157,10 +156,9 @@ void resume_after_dialog_close(void *mgr) {
 }
 
 int close_menu_dialogs() {
-  auto change_state =
-      resolve_fn<ChangeDialogStateImpl *>("Dialog_G::ChangeState");
+  auto change_state = resolve_fn<ChangeDialogStateFn>("Dialog_G::ChangeState");
   auto is_to_be_drawn =
-      resolve_fn<DialogIsToBeDrawnImpl *>("Dialog_G::IsToBeDrawn");
+      resolve_fn<DialogIsToBeDrawnFn>("Dialog_G::IsToBeDrawn");
   if (change_state == nullptr)
     return 0;
 
@@ -197,7 +195,7 @@ int close_menu_dialogs() {
 
 int menu_dialog_count() {
   auto is_to_be_drawn =
-      resolve_fn<DialogIsToBeDrawnImpl *>("Dialog_G::IsToBeDrawn");
+      resolve_fn<DialogIsToBeDrawnFn>("Dialog_G::IsToBeDrawn");
   std::vector<void *> managers;
   collect_menu_managers(managers);
   int drawn = 0;

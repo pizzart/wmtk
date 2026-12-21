@@ -50244,9 +50244,8 @@ inline bool engine_ready() {
 // Console_Z::InterpCommand: TSC/script parser+dispatcher (thiscall
 // ecx=tsc_state, args cmd,0). Gameplay commands (PlayLevel, SwitchGameToMUlti,
 // …) go here
-typedef void ExecScriptImpl(void *state, const char *cmd,
-                            int flags) WMTK_THISCALL;
-using ExecScriptFn = ExecScriptImpl *;
+typedef void(WMTK_THISCALL *ExecScriptFn)(void *state, const char *cmd,
+                                          int flags);
 inline ExecScriptFn exec_script = nullptr; // Console_Z::InterpCommand
 
 // Console_Z::PushCommand: ConsoleInterp exec, printf-style (cdecl).
@@ -50265,16 +50264,14 @@ inline StrUpperFn str_upper = nullptr; // VA strupr
 
 // HandleManager_Z::GetPtr: handle->object resolver (thiscall ecx=level(),
 // arg=&handle)
-typedef uint32_t ResolveHandleImpl(void *mgr,
-                                   const uint32_t *handle) WMTK_THISCALL;
-using ResolveHandleFn = ResolveHandleImpl *;
+typedef uint32_t(WMTK_THISCALL *ResolveHandleFn)(void *mgr,
+                                                 const uint32_t *handle);
 inline ResolveHandleFn resolve_handle = nullptr; // HandleManager_Z::GetPtr
 
 // BaseInGameDatas_G::vfunc_19: destroy an agent's child dialogs (count at
 // +0x98>>14, ptrs at +0x9c). Overrides: 0x6384d0, 0x638d50 (ResGame HUD)
 // 0x706ac0 (menus)
-typedef void ClearAgentDialogsImpl(void *agent) WMTK_THISCALL;
-using ClearAgentDialogsFn = ClearAgentDialogsImpl *;
+typedef void(WMTK_THISCALL *ClearAgentDialogsFn)(void *agent);
 inline ClearAgentDialogsFn clear_agent_dialogs = nullptr; // VA 0x632430
 
 // Split plumbing (informational): GameManager_Z::GetGameIdByWorld→world index,
