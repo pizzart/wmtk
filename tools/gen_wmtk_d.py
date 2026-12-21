@@ -985,36 +985,117 @@ API_CLASSES = """---@alias WmtkNamedAddress string
 ---@field off? number
 ---@field base? string
 
----@class WmtkInjectSpec
----@field at? "head"|"return"|"addr"|"call"
+--- mixin.inject / mixin.inject_c spec. `at` selects the applicable fields:
+--- - head (default) / return: hook target entry/epilogue. `args` = stack
+---   args by idx (thiscall this is ctx.this), `ret` = return type, `addr` =
+---   offset from target (number or "+0x.." string), `len`/`expect` = stolen
+---   span (replayed), `conv`/`stack_bytes` = fake-return cleanup
+---   (auto-detected when nil), plus `locals`/`fields` cells.
+--- - addr: hook interior address. `addr`: number = offset from target fn,
+---   "+0x90" = local offset, "0xfb043009" = global VA. `len` (>=5,
+---   boundary-extended) / `expect` guard the stolen span. Default replays
+---   stolen insns after the callback; `redirect=true` consumes them (callback
+---   must replicate). `locals`/`fields` cells. ctx:exit(addr) jumps to addr
+---   at any mode (wmtk.addr("Name") + 0xOFF for interior labels); bare
+---   ctx:exit() at head/return cancels (fake return).
+--- - call: nth direct call to `target` (callee name or VA) inside host fn
+---   (first inject arg). `shift` = before (default: bridge, then relocated
+---   call) or after (call, then bridge). `nth` 1-based, -1 = last.
+---   `call_args` = callee stack args (arg0 at esp; exclusive with `args`).
+---   `ret` = callee return type (after defaults i32, ctx.ret seeded).
+---   `redirect` (before only) skips the call. `expect` = prefix guard.
+--- - inst: nth instruction matching `target` inside host fn. `target`:
+---   mnemonic ("mov", case-insensitive), text form "mov eax, 0x5a"
+---   (mnemonic + register/immediate/[mem] operands), byte-string prefix
+---   ("\\x99" style), or opcode byte number. `shift`/`nth` as call;
+---   default executes the insn (before: after callback; after: before
+---   callback), `redirect` (before only, insn len>=5) skips it.
+--- Unwind: `unwind=true` on addr/call/inst enables ctx:flow{} cancel to
+---   restore the host function's head snapshot (regs/flags/retaddr, stack
+---   cleanup) and return to caller like longjmp; a capture-only head hook
+---   is installed automatically (or reuses an existing head hook). On a
+---   head spec `unwind=true` marks that head hook as snapshot capture.
+---   Side effects already done are not undone; x87 state not restored.
+--- Context flow: ctx:flow{} or ctx:flow{ret=v} = cancel (head/return:
+---   fake-return / set ret; addr/call/inst: unwind with unwind=true, else
+---   error). ctx:flow{addr=a} jumps to a; ctx:flow{addr=a, ret=v} = old
+---   ctx:exit(a, v) (jump + ret cell write).
+--- Common: `expect` guard at site = raw byte string (contains non-printable
+---   bytes) OR assembly text matched against instruction(s) at site
+---   (e.g. "mov eax,ecx", "mov eax,[ecx+8]", "push esi; mov eax,ecx";
+---   same operand matcher as inst target); `locals` (reg/stack) and `fields`
+---   (this/arg-relative) cells, ctx fields/methods per WmtkMixinCtx.
+
+---@class WmtkFlowOpts
+---@field addr? number|WmtkNamedAddress
+---@field ret? number
+
+---@class WmtkInjectSpecHeadReturn
+---@field at? "head"|"return"
 ---@field conv? WmtkCallConv
 ---@field ret? WmtkCType
----@field addr? number
+---@field addr? number|string
 ---@field len? number
 ---@field expect? string
 ---@field stack_bytes? number
----@field target? WmtkNamedAddress
----@field shift? "before"|"after"
----@field redirect? boolean
----@field nth? number
+---@field unwind? boolean
 ---@field args? table<string, WmtkCType|WmtkInjectArg>
+---@field locals? table<string, WmtkReg|WmtkInjectLocal>
+---@field fields? table<string, WmtkInjectField>
+
+---@class WmtkInjectSpecAddr
+---@field at? "addr"
+---@field addr? number|string
+---@field len? number
+---@field expect? string
+---@field redirect? boolean
+---@field unwind? boolean
+---@field locals? table<string, WmtkReg|WmtkInjectLocal>
+---@field fields? table<string, WmtkInjectField>
+
+---@class WmtkInjectSpecCall
+---@field at? "call"
+---@field target? number|WmtkNamedAddress
+---@field shift? "before"|"after"
+---@field nth? number
+---@field redirect? boolean
+---@field unwind? boolean
+---@field ret? WmtkCType
+---@field conv? WmtkCallConv
+---@field stack_bytes? number
+---@field expect? string
 ---@field call_args? table<string, WmtkCType|WmtkInjectArg>
 ---@field locals? table<string, WmtkReg|WmtkInjectLocal>
 ---@field fields? table<string, WmtkInjectField>
----@field exit? number|WmtkNamedAddress
----@field exit_off? number
+
+---@class WmtkInjectSpecInst
+---@field at? "inst"
+---@field target? string|number
+---@field shift? "before"|"after"
+---@field nth? number
+---@field redirect? boolean
+---@field unwind? boolean
+---@field ret? WmtkCType
+---@field conv? WmtkCallConv
+---@field stack_bytes? number
+---@field expect? string
+---@field len? number
+---@field locals? table<string, WmtkReg|WmtkInjectLocal>
+---@field fields? table<string, WmtkInjectField>
+
+---@alias WmtkInjectSpec WmtkInjectSpecHeadReturn|WmtkInjectSpecAddr|WmtkInjectSpecCall|WmtkInjectSpecInst
 
 ---@class WmtkMixinCtx
 ---@field this number
 ---@field return_addr number
 ---@field ret number
 ---@field params table
----@field phase? "before"|"after"
 ---@field shift? "before"|"after"
 ---@field call_target? number
 ---@field call_nth? number
 ---@field cancel fun(self: WmtkMixinCtx, v?: number)
----@field exit fun(self: WmtkMixinCtx, v?: number)
+---@field exit fun(self: WmtkMixinCtx, addr?: number|WmtkNamedAddress, v?: number)
+---@field flow fun(self: WmtkMixinCtx, opts?: WmtkFlowOpts)
 ---@field jump fun(self: WmtkMixinCtx, target: number|WmtkNamedAddress, off?: number)
 ---@field set fun(self: WmtkMixinCtx, name: string, v: number)
 ---@field [string] number
@@ -1126,7 +1207,7 @@ ADDRESS_NAME_PARAMS = {
     "wmtk.ptr": ("name",),
     "mixin.inject": ("target",),
     "mixin.inject_c": ("target",),
-    "mixin.bytes": ("site_o",),
+    "mixin.bytes": ("addr",),
     "mixin.resolve": ("name",),
 }
 
@@ -1330,6 +1411,7 @@ def emit_api(path_funcs, consts, out):
 
     lines = []
     a = lines.append
+    a("---@meta")
     a("-- wmtk.d.lua — GENERATED by tools/gen_wmtk_d.py; do not edit.")
     a("-- EmmyLua annotations for the wmtk Lua API (wmtk.* bindings + wmtk.ui).")
     a("-- Regenerate: python3 tools/gen_wmtk_d.py")
@@ -1432,6 +1514,7 @@ def emit_api(path_funcs, consts, out):
 def emit_fns(fns_tables, named_alias_types, out):
     lines = []
     a = lines.append
+    a("---@meta")
     a("-- fns.d.lua — GENERATED by tools/gen_wmtk_d.py; do not edit.")
     a("-- EmmyLua annotations for wmtk.fns (named function constants).")
     a("-- Regenerate: python3 tools/gen_wmtk_d.py")
@@ -1461,6 +1544,7 @@ def emit_fns(fns_tables, named_alias_types, out):
 def emit_vars(vars_g, vars_l, out):
     lines = []
     a = lines.append
+    a("---@meta")
     a("-- vars.d.lua — GENERATED by tools/gen_wmtk_d.py; do not edit.")
     a("-- EmmyLua annotations for wmtk.vars (named global/local constants).")
     a("-- Regenerate: python3 tools/gen_wmtk_d.py")

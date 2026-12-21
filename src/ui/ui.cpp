@@ -19,6 +19,7 @@
 #include "core/addr.h"
 #include "mod/mod_hooks.h"
 #include "ui/console/console.h"
+#include "ui/profiler/profiler.h"
 #include "ui/ui.h"
 
 bool g_show_overlay = false;
@@ -200,6 +201,8 @@ void imgui_init() {
 }
 
 void frame(bool scripts_loaded) {
+  // Profiler per-frame averages + lazy sampler-thread start
+  profiler::tick_frame();
   update_imgui_cursor_policy();
 
   // Start the Dear ImGui frame
@@ -208,8 +211,10 @@ void frame(bool scripts_loaded) {
   poll_imgui_mouse();
   ImGui::NewFrame();
 
-  if (g_show_overlay)
+  if (g_show_overlay) {
     ui::console::draw();
+    ui::profiler::draw();
+  }
 
   // Lua UI hook: mods draw ImGui widgets here (wmtk.ui bindings). Runs
   // every rendered frame so mods can do always-on HUDs too

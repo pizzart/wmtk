@@ -70,6 +70,7 @@ add_library(wmtk SHARED
   src/api/common/game_api.cpp
   src/api/common/input_api.cpp
   src/api/common/log_api.cpp
+  src/api/common/lua_profiler.cpp
   src/api/common/mem_scan.cpp
   src/api/common/mixin.cpp
   src/api/common/names_api.cpp
@@ -82,6 +83,7 @@ add_library(wmtk SHARED
   src/api/native/mod_native.cpp
   src/ui/ui.cpp
   src/ui/console/console.cpp
+  src/ui/profiler/profiler.cpp
   src/core/core.cpp
   src/hooks/hooks.cpp
   src/hooks/d3d9.cpp

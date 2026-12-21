@@ -38,6 +38,7 @@
 #include "core/tsc_commands.h"
 #include "hooks/hooks.h"
 #include "ui/console/console.h"
+#include "ui/profiler/profiler.h"
 
 using std::string;
 
@@ -896,6 +897,7 @@ struct Console {
     if (ImGui::BeginCombo("##Options", "Options")) {
       ImGui::Checkbox("Auto-scroll", &AutoScroll);
       ImGui::Checkbox("Log TSC Commands", &g_log_tsc_commands);
+      ImGui::Checkbox("Profiler", &ui::profiler::g_visible);
       {
         bool consume = wmtk_hooks::consume_input();
         ImGui::SetNextItemShortcut(ImGuiMod_Ctrl | ImGuiKey_I,

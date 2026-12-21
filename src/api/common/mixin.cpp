@@ -18,6 +18,8 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <set>
@@ -67,12 +69,11 @@ enum MetaIdx {
   kMetaRetHi,
   kMetaHasRet,
   kMetaOrigEsp,
-  kMetaReplay,
-  kMetaPhase // 0=before/no phase, 1=call after
+  kMetaReplay
 };
 enum class Type { Void, U8, I8, U16, I16, U32, I32, Ptr, F32, F64, I64, U64 };
 enum class Conv { Cdecl, Thiscall, Stdcall, Fastcall };
-enum class Mode { Head, Return, Addr, Call };
+enum class Mode { Head, Return, Addr, Call, Inst };
 
 struct CellSpec {
   string name;
@@ -94,16 +95,26 @@ struct CellSpec {
 };
 
 struct Inject {
+  // Profiler counters first: 8-byte aligned for Interlocked*64 on i386
+  alignas(8) int64_t prof_calls = 0;
+  int64_t prof_passthrough = 0;
+  int64_t prof_total_ns = 0;
+  int64_t prof_max_ns = 0;
+  int64_t prof_last_ns = 0;
+  string label; // profiler display name (target name or 0xVA), set at install
   int id = 0;
   uintptr_t func = 0; // runtime
   uintptr_t site = 0; // runtime
   uintptr_t cont = 0; // runtime resume after stolen bytes
-  uintptr_t exit_label = 0;
   Mode mode = Mode::Head;
   bool callee_cleans = false; // fake EXIT emits ret stack_bytes
-  bool redirect = false;     // consume stolen insn(s)/call instead of replaying
-  bool call_after = false;   // at=call: shift after vs before
-  uintptr_t call_target = 0; // runtime callee VA (at=call)
+  bool redirect = false; // consume stolen insn(s)/call instead of replaying
+  bool unwind_capture = false;  // head hook: store entry snapshot per call
+  bool unwind = false;          // addr/call/inst: allow ctx:flow cancel unwind
+  uintptr_t unwind_pending = 0; // per-inject buffer for unwind restore data
+  bool call_after = false;      // at=call/inst: shift after vs before
+  uintptr_t call_target = 0;    // runtime callee VA (at=call)
+  int inst_len = 0;             // matched instruction length (at=inst)
   int call_nth = 1;
   int call_cleanup = 0; // callee cleanup bytes for call_args base (after)
   bool call_cleanup_known = false;
@@ -122,10 +133,77 @@ DWORD g_lua_thread =
     0; // install thread (game main); bridges elsewhere pass through
 std::atomic<uint64_t> g_bridge_activity_ms =
     0; // watchdog heartbeat (temp diag)
+std::atomic<bool> g_profile_enabled =
+    false; // profiler timing gate (off = one relaxed load per bridge call)
 std::unordered_map<string, WmtkHookHandler> g_handlers;
 std::map<string, std::unique_ptr<uint8_t[]>> g_blocks;
 vector<void *> g_allocs;
 int g_next_id = 1;
+
+// --- Profiler timing -------------------------------------------------------
+// RAII scope in mixin_bridge: QPC around the whole bridge body (lookup is
+// excluded, callback + ctx build + handler included). Nested bridges from
+// callbacks calling wmtk.call nest naturally on the stack
+
+int64_t prof_qpc_freq() {
+  static const int64_t hz = []() {
+    LARGE_INTEGER f{};
+    return (QueryPerformanceFrequency(&f) && f.QuadPart > 0) ? f.QuadPart
+                                                             : 10000000LL;
+  }();
+  return hz;
+}
+
+uint64_t prof_elapsed_ns(const LARGE_INTEGER &a, const LARGE_INTEGER &b) {
+  const int64_t d = b.QuadPart - a.QuadPart;
+  if (d <= 0)
+    return 0;
+  return static_cast<uint64_t>(static_cast<double>(d) * 1000000000.0 /
+                               static_cast<double>(prof_qpc_freq()));
+}
+
+void prof_record(Inject *inj, uint64_t ns, bool passthrough) {
+  if (passthrough) {
+    InterlockedIncrement64(reinterpret_cast<LONG64 *>(&inj->prof_passthrough));
+    return;
+  }
+  InterlockedIncrement64(reinterpret_cast<LONG64 *>(&inj->prof_calls));
+  InterlockedExchange64(reinterpret_cast<LONG64 *>(&inj->prof_last_ns),
+                        static_cast<LONG64>(ns));
+  InterlockedAdd64(reinterpret_cast<LONG64 *>(&inj->prof_total_ns),
+                   static_cast<LONG64>(ns));
+  LONG64 cur = inj->prof_max_ns;
+  while (static_cast<uint64_t>(cur) < ns) {
+    const LONG64 prev = InterlockedCompareExchange64(
+        reinterpret_cast<LONG64 *>(&inj->prof_max_ns), static_cast<LONG64>(ns),
+        cur);
+    if (prev == cur)
+      break;
+    cur = prev;
+  }
+}
+
+struct ProfScope {
+  Inject *inj = nullptr;
+  LARGE_INTEGER t0{};
+  bool on = false;
+  bool passthrough = false; // set by bridge on the non-main-thread skip path
+
+  explicit ProfScope(Inject *i) : inj(i) {
+    on = inj != nullptr && g_profile_enabled.load(std::memory_order_relaxed);
+    if (on)
+      QueryPerformanceCounter(&t0);
+  }
+  ~ProfScope() {
+    if (!on || inj == nullptr)
+      return;
+    LARGE_INTEGER t1{};
+    QueryPerformanceCounter(&t1);
+    prof_record(inj, prof_elapsed_ns(t0, t1), passthrough);
+  }
+  ProfScope(const ProfScope &) = delete;
+  ProfScope &operator=(const ProfScope &) = delete;
+};
 
 int snap_index_of(const string &reg) {
   if (reg == "ebp")
@@ -290,6 +368,15 @@ uintptr_t runtime_of_pref(uintptr_t pref) {
   return addr_of(we::at(pref));
 }
 
+// Runtime address inside the exe image -> preferred VA (0x400000-based)
+uintptr_t pref_of_runtime(uintptr_t rt) {
+  const uintptr_t base = we::g_exe_base;
+  const uintptr_t size = we::g_exe_size;
+  if (base != 0 && size != 0 && rt >= base && rt < base + size)
+    return 0x400000 + (rt - base);
+  return rt;
+}
+
 // Lua target arg: string name (unique registry lookup) or number (preferred VA)
 uintptr_t resolve_target(const sol::object &target, const char *what) {
   if (target.is<string>()) {
@@ -334,6 +421,54 @@ int64_t spec_num(const sol::table &spec, const char *key, int64_t def) {
 bool spec_has(const sol::table &spec, const char *key) {
   sol::object o = spec[key];
   return o.valid();
+}
+
+string trim_copy(const string &s) {
+  size_t b = s.find_first_not_of(" \t\r\n");
+  if (b == string::npos)
+    return string();
+  size_t e = s.find_last_not_of(" \t\r\n");
+  return s.substr(b, e - b + 1);
+}
+
+string lower_copy(const string &s) {
+  string out = s;
+  for (char &c : out)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return out;
+}
+
+bool parse_i64_full(const string &s, int64_t &out) {
+  if (s.empty())
+    return false;
+  char *end = nullptr;
+  long long v = std::strtoll(s.c_str(), &end, 0);
+  if (end != s.c_str() + s.size())
+    return false;
+  out = static_cast<int64_t>(v);
+  return true;
+}
+
+bool parse_u64_full(const string &s, uint64_t &out) {
+  if (s.empty() || s[0] == '-')
+    return false;
+  char *end = nullptr;
+  unsigned long long v = std::strtoull(s.c_str(), &end, 0);
+  if (end != s.c_str() + s.size())
+    return false;
+  out = static_cast<uint64_t>(v);
+  return true;
+}
+
+// Numeric VA as in resolve_target: preferred-image VA -> runtime, else as-is
+uintptr_t resolve_numeric_va(uint64_t v) {
+  const uintptr_t base = we::g_exe_base;
+  const uintptr_t size = we::g_exe_size;
+  if (size != 0 && v >= base && v < base + size)
+    return static_cast<uintptr_t>(v);
+  if (size != 0 && v >= 0x400000 && v - 0x400000 < size)
+    return runtime_of_pref(static_cast<uintptr_t>(v));
+  return static_cast<uintptr_t>(v);
 }
 
 string type_str_of(const sol::table &t) {
@@ -489,6 +624,86 @@ bool write_named(BridgeCtx &b, const string &key, const sol::object &v) {
   return addr != 0 && write_typed(addr, c->type, v);
 }
 
+// --- unwind snapshots (head capture, interior restore) -------------------
+
+struct UnwindSnap {
+  uint32_t func = 0;
+  uint32_t entry_esp = 0;
+  uint32_t ret_addr = 0;
+  uint32_t ebx = 0, esi = 0, edi = 0, ebp = 0, eflags = 0;
+  uint32_t cleanup = 0;
+};
+struct UnwindTls {
+  UnwindSnap snaps[64];
+  int depth = 0;
+};
+struct UnwindPending {
+  uint32_t ebx, esi, edi, ebp, eflags, new_esp, eip;
+};
+
+DWORD g_unwind_tls = TLS_OUT_OF_INDEXES;
+
+UnwindTls *unwind_tls() {
+  DWORD idx = g_unwind_tls;
+  if (idx == TLS_OUT_OF_INDEXES) {
+    DWORD n = TlsAlloc();
+    if (n == TLS_OUT_OF_INDEXES)
+      return nullptr;
+    if (InterlockedCompareExchange(reinterpret_cast<LONG *>(&g_unwind_tls),
+                                   static_cast<LONG>(n),
+                                   static_cast<LONG>(TLS_OUT_OF_INDEXES)) !=
+        static_cast<LONG>(TLS_OUT_OF_INDEXES))
+      TlsFree(n);
+    idx = g_unwind_tls;
+  }
+  if (idx == TLS_OUT_OF_INDEXES)
+    return nullptr;
+  auto *p = static_cast<UnwindTls *>(TlsGetValue(idx));
+  if (p == nullptr) {
+    p = static_cast<UnwindTls *>(std::calloc(1, sizeof(UnwindTls)));
+    if (p != nullptr)
+      TlsSetValue(idx, p);
+  }
+  return p;
+}
+
+void unwind_capture_snap(uint32_t func, uint32_t entry_esp, uint32_t ret_addr,
+                         uint32_t ebx, uint32_t esi, uint32_t edi, uint32_t ebp,
+                         uint32_t eflags, uint32_t cleanup) {
+  UnwindTls *t = unwind_tls();
+  if (t == nullptr)
+    return;
+  while (t->depth > 0 && t->snaps[t->depth - 1].entry_esp <= entry_esp)
+    --t->depth;
+  if (t->depth >= 64)
+    return;
+  UnwindSnap &s = t->snaps[t->depth++];
+  s.func = func;
+  s.entry_esp = entry_esp;
+  s.ret_addr = ret_addr;
+  s.ebx = ebx;
+  s.esi = esi;
+  s.edi = edi;
+  s.ebp = ebp;
+  s.eflags = eflags;
+  s.cleanup = cleanup;
+}
+
+const UnwindSnap *unwind_find_snap(uint32_t func, uint32_t cur_esp) {
+  UnwindTls *t = unwind_tls();
+  if (t == nullptr)
+    return nullptr;
+  for (int i = t->depth - 1; i >= 0; --i) {
+    const UnwindSnap &s = t->snaps[i];
+    if (s.func != func)
+      continue;
+    if (s.entry_esp < cur_esp || s.entry_esp - cur_esp > 0x200000)
+      continue;
+    return &s;
+  }
+  return nullptr;
+}
+
 struct MixinCtx {
   BridgeCtx b;
 };
@@ -499,15 +714,14 @@ sol::object ctx_index(MixinCtx &self, const string &key) {
   if (key == "this")
     return sol::make_object(lua, static_cast<double>(b.snap[kSnapEcx]));
   if (key == "return_addr") {
-    if (b.inj->mode == Mode::Call)
+    if (b.inj->mode == Mode::Call || b.inj->mode == Mode::Inst)
       return sol::make_object(lua, static_cast<double>(b.inj->cont));
     uint32_t ra = 0;
     mem_read<uint32_t>(orig_esp_of(b), ra);
     return sol::make_object(lua, static_cast<double>(ra));
   }
-  if (key == "phase" && b.inj->mode == Mode::Call)
-    return sol::make_object(lua, b.inj->call_after ? "after" : "before");
-  if (key == "shift" && b.inj->mode == Mode::Call)
+  if (key == "shift" &&
+      (b.inj->mode == Mode::Call || b.inj->mode == Mode::Inst))
     return sol::make_object(lua, b.inj->call_after ? "after" : "before");
   if (key == "call_target" && b.inj->mode == Mode::Call)
     return sol::make_object(lua, static_cast<double>(b.inj->call_target));
@@ -531,7 +745,18 @@ void ctx_new_index(MixinCtx &self, const string &key, const sol::object &v) {
 void ctx_cancel(MixinCtx &self, sol::optional<double> v) {
   BridgeCtx &b = self.b;
   if (b.inj->mode == Mode::Addr) {
-    SPDLOG_ERROR("wmtk.mixin: cancel only valid at head/return/call hooks");
+    SPDLOG_ERROR(
+        "wmtk.mixin: cancel only valid at head/return/call/inst hooks");
+    return;
+  }
+  if (b.inj->mode == Mode::Inst) {
+    if (b.inj->call_after) {
+      SPDLOG_ERROR("wmtk.mixin: cancel at inst only valid shift=before");
+      return;
+    }
+    if (v.has_value())
+      set_ret_value(b, sol::make_object(theLua(), v.value()));
+    b.meta[kMetaAction] = WMTK_ACT_SKIP_CALL;
     return;
   }
   if (b.inj->mode == Mode::Call) {
@@ -550,20 +775,101 @@ void ctx_cancel(MixinCtx &self, sol::optional<double> v) {
     b.meta[kMetaAction] = WMTK_ACT_EXIT;
 }
 
-void ctx_exit(MixinCtx &self, sol::optional<double> v) {
+void ctx_exit(MixinCtx &self, const sol::object &target,
+              sol::optional<double> v) {
   BridgeCtx &b = self.b;
-  if (b.inj->mode != Mode::Addr && b.inj->mode != Mode::Call) {
-    ctx_cancel(self, v);
+  if (!target.valid()) {
+    if (b.inj->mode == Mode::Head || b.inj->mode == Mode::Return) {
+      ctx_cancel(self, v);
+      return;
+    }
+    SPDLOG_ERROR("wmtk.mixin: ctx:exit at addr/call/inst needs target addr");
     return;
   }
-  if (b.inj->exit_label == 0) {
-    SPDLOG_ERROR("wmtk.mixin: ctx:exit at addr/call needs spec.exit label");
+  uintptr_t t = 0;
+  try {
+    t = resolve_target(target, "exit target");
+  } catch (const std::exception &e) {
+    SPDLOG_ERROR("wmtk.mixin: ctx:exit failed: {}", e.what());
     return;
   }
   if (v.has_value())
     set_ret_value(b, sol::make_object(theLua(), v.value()));
   b.meta[kMetaAction] = WMTK_ACT_JUMP;
-  b.meta[kMetaTarget] = static_cast<uint32_t>(b.inj->exit_label);
+  b.meta[kMetaTarget] = static_cast<uint32_t>(t);
+}
+
+void ctx_flow(MixinCtx &self, const sol::object &opts) {
+  BridgeCtx &b = self.b;
+  bool has_addr = false, has_ret = false;
+  sol::object addr_o, ret_o;
+  if (opts.valid()) {
+    if (!opts.is<sol::table>()) {
+      SPDLOG_ERROR("wmtk.mixin: ctx:flow expects options table");
+      return;
+    }
+    sol::table t = opts.as<sol::table>();
+    addr_o = t["addr"];
+    ret_o = t["ret"];
+    has_addr = addr_o.valid();
+    has_ret = ret_o.valid();
+  }
+  if (!has_addr) {
+    const Mode m = b.inj->mode;
+    if (m == Mode::Head || m == Mode::Return) {
+      if (!has_ret) {
+        ctx_cancel(self, sol::nullopt);
+        return;
+      }
+      double val = 0;
+      if (ret_o.is<double>())
+        val = ret_o.as<double>();
+      else if (ret_o.is<bool>())
+        val = ret_o.as<bool>() ? 1 : 0;
+      else {
+        SPDLOG_ERROR("wmtk.mixin: ctx:flow ret must be numeric");
+        return;
+      }
+      ctx_cancel(self, val);
+      return;
+    }
+    if (!b.inj->unwind || b.inj->unwind_pending == 0) {
+      SPDLOG_ERROR("wmtk.mixin: ctx:flow cancel at addr/call/inst needs "
+                   "unwind=true");
+      return;
+    }
+    uint32_t cur_esp = static_cast<uint32_t>(orig_esp_of(b));
+    const UnwindSnap *s =
+        unwind_find_snap(static_cast<uint32_t>(b.inj->func), cur_esp);
+    if (s == nullptr) {
+      SPDLOG_ERROR("wmtk.mixin: ctx:flow no active head snapshot for 0x{:X}",
+                   b.inj->func);
+      return;
+    }
+    if (has_ret)
+      set_ret_value(b, ret_o);
+    auto *p = ptr_at<UnwindPending>(b.inj->unwind_pending);
+    p->ebx = s->ebx;
+    p->esi = s->esi;
+    p->edi = s->edi;
+    p->ebp = s->ebp;
+    p->eflags = s->eflags;
+    p->new_esp = s->entry_esp + 4 + s->cleanup;
+    p->eip = s->ret_addr;
+    b.meta[kMetaAction] = WMTK_ACT_UNWIND;
+    return;
+  }
+  uintptr_t t = 0;
+  try {
+    t = resolve_target(addr_o, "flow addr");
+  } catch (const std::exception &e) {
+    SPDLOG_ERROR("wmtk.mixin: ctx:flow addr failed: {}", e.what());
+    return;
+  }
+  if (has_ret)
+    set_ret_value(b, ret_o);
+  b.meta[kMetaAction] = WMTK_ACT_JUMP;
+  b.meta[kMetaTarget] = static_cast<uint32_t>(t);
 }
 
 void ctx_jump(MixinCtx &self, const sol::object &target,
@@ -642,11 +948,61 @@ void emit_pop_snapshot(CaveBuilder &cb) {
   cb.bytes("\x83\xC4\x30", 3);     // add esp,48
 }
 
+void emit_add_esp(CaveBuilder &cb, int n) {
+  if (n <= 0)
+    return;
+  if (n < 128) {
+    cb.bytes("\x83\xC4", 2); // add esp, imm8
+    cb.byte(static_cast<uint8_t>(n));
+  } else {
+    cb.bytes("\x81\xC4", 2); // add esp, imm32
+    cb.code += patch_asm::pack_u32(static_cast<uint32_t>(n));
+  }
+}
+
+void emit_abs_mov_reg(CaveBuilder &cb, uint8_t modrm, uintptr_t addr) {
+  cb.byte(0x8B);
+  cb.byte(modrm); // 1D ebx, 35 esi, 3D edi, 2D ebp, 25 esp
+  cb.code += patch_asm::pack_u32(static_cast<uint32_t>(addr));
+}
+
+void emit_unwind_path(CaveBuilder &cb, const Inject &inj) {
+  using namespace patch_asm;
+  cb.label("unwind");
+  if (inj.ret_type == Type::F32)
+    cb.bytes("\xD9\x44\x24\x28", 4); // fld dword [esp+40]
+  else if (inj.ret_type == Type::F64)
+    cb.bytes("\xDB\x44\x24\x28", 4); // fld qword [esp+40]
+  else {
+    cb.code += encode_mov_rm(0, 4, 40); // mov eax,[esp+40] ret_lo
+    if (inj.ret_type == Type::I64 || inj.ret_type == Type::U64)
+      cb.code += encode_mov_rm(2, 4, 44); // mov edx,[esp+44]
+  }
+  uintptr_t p = inj.unwind_pending;
+  emit_abs_mov_reg(cb, 0x1D, p + 0);  // mov ebx,[p+0]
+  emit_abs_mov_reg(cb, 0x35, p + 4);  // mov esi,[p+4]
+  emit_abs_mov_reg(cb, 0x3D, p + 8);  // mov edi,[p+8]
+  emit_abs_mov_reg(cb, 0x2D, p + 12); // mov ebp,[p+12]
+  cb.byte(0xFF);
+  cb.byte(0x35); // push dword [p+16] eflags
+  cb.code += pack_u32(static_cast<uint32_t>(p + 16));
+  cb.byte(0x9D); // popfd
+  cb.byte(0x8B);
+  cb.byte(0x25); // mov esp,[p+20]
+  cb.code += pack_u32(static_cast<uint32_t>(p + 20));
+  cb.byte(0xFF);
+  cb.byte(0x25); // jmp dword [p+24]
+  cb.code += pack_u32(static_cast<uint32_t>(p + 24));
+}
+
 string build_cave(const Inject &inj, const string &stolen, uintptr_t cave_at,
                   uintptr_t bridge_addr) {
   using namespace patch_asm;
   CaveBuilder cb;
   cb.at = cave_at;
+  // at=inst shift=after: execute stolen span verbatim first, bridge after
+  if (inj.mode == Mode::Inst && inj.call_after)
+    cb.code += stolen;
   // prologue: meta block, snapshot pushes, x87/MXCSR/XMM save, call bridge
   cb.bytes("\x81\xEC\x30\x00\x00\x00", 6); // sub esp,48
   cb.byte(0x9C);                           // pushfd
@@ -668,6 +1024,14 @@ string build_cave(const Inject &inj, const string &stolen, uintptr_t cave_at,
   cb.bytes("\xDD\x24\x24", 3);             // frstor [esp]
   cb.bytes("\x81\xC4\xF0\x00\x00\x00", 6); // add esp,240
   // dispatch on meta action ([esp+32])
+  if (inj.mode == Mode::Inst && !inj.call_after) {
+    cb.bytes("\x83\x7C\x24\x20\x03", 5); // cmp dword [esp+32],3 (skip inst)
+    cb.jcc(0x84, "skipinst");
+  }
+  if (inj.unwind_pending != 0) {
+    cb.bytes("\x83\x7C\x24\x20\x04", 5); // cmp dword [esp+32],4 (unwind)
+    cb.jcc(0x84, "unwind");
+  }
   cb.bytes("\x83\x7C\x24\x20\x02", 5); // cmp dword [esp+32],2
   cb.jcc(0x82, "pass_or_exit");        // jb pass/exit below (unsigned)
   cb.jmp_label("jump");
@@ -685,7 +1049,8 @@ string build_cave(const Inject &inj, const string &stolen, uintptr_t cave_at,
     cb.code += encode_mov_rm(2, 4, 44); // mov edx,[esp+44] ret_hi
   cb.label("pass_no_ret");
   emit_pop_snapshot(cb);
-  if (inj.mode == Mode::Addr && inj.redirect) {
+  if ((inj.mode == Mode::Addr && inj.redirect) ||
+      (inj.mode == Mode::Inst && inj.redirect && !inj.call_after)) {
     // consume stolen bytes: replay only when the bridge skipped the callback
     // (non-main thread): cmp meta replay flag at [esp-24] (meta+24,
     // esp is back at orig_esp here, meta base is orig-48+24 = -24...
@@ -697,8 +1062,10 @@ string build_cave(const Inject &inj, const string &stolen, uintptr_t cave_at,
     cb.jcc(0x84, "cont"); // je cont (skip replay)
     cb.code += stolen;
     cb.label("cont");
+  } else if (inj.mode == Mode::Inst && inj.call_after) {
+    // stolen span already executed verbatim at cave entry
   } else {
-    // not consumed: replay stolen bytes (addr default, head/epilogue)
+    // not consumed: replay stolen bytes (addr/inst default, head/epilogue)
     cb.code += stolen;
   }
   cb.jmp_abs(inj.cont);
@@ -722,6 +1089,29 @@ string build_cave(const Inject &inj, const string &stolen, uintptr_t cave_at,
   emit_restore_regs(cb);
   emit_pop_snapshot(cb);
   cb.bytes("\xFF\x64\x24\xD4", 4); // jmp dword [esp-44]
+  if (inj.mode == Mode::Inst && !inj.call_after) {
+    // skipinst (ctx:cancel at shift=before): restore, apply ret regs,
+    // pop snapshot, clean call args when matched insn is a call, resume cont
+    cb.label("skipinst");
+    emit_restore_regs(cb);
+    cb.bytes("\x83\x7C\x24\x30\x00", 5); // cmp has_ret
+    cb.jcc(0x84, "skipinst_no_ret");
+    cb.code += encode_mov_rm(0, 4, 40);
+    if (inj.ret_type == Type::I64 || inj.ret_type == Type::U64 ||
+        inj.ret_type == Type::F64)
+      cb.code += encode_mov_rm(2, 4, 44);
+    if (inj.ret_type == Type::F32)
+      cb.bytes("\xD9\x44\x24\x28", 4);
+    if (inj.ret_type == Type::F64)
+      cb.bytes("\xDB\x44\x24\x28", 4);
+    cb.label("skipinst_no_ret");
+    emit_pop_snapshot(cb);
+    if (inj.call_cleanup_known)
+      emit_add_esp(cb, inj.call_cleanup);
+    cb.jmp_abs(inj.cont);
+  }
+  if (inj.unwind_pending != 0)
+    emit_unwind_path(cb, inj);
   cb.finish();
   return cb.code;
 }
@@ -735,15 +1125,8 @@ string build_call_cave(const Inject &inj, uintptr_t cave_at,
   CaveBuilder cb;
   cb.at = cave_at;
   auto emit_call_cleanup = [&]() {
-    if (inj.call_cleanup_known && inj.call_cleanup > 0) {
-      if (inj.call_cleanup < 128) {
-        cb.bytes("\x83\xC4", 2); // add esp, imm8
-        cb.byte(static_cast<uint8_t>(inj.call_cleanup));
-      } else {
-        cb.bytes("\x81\xC4", 2); // add esp, imm32
-        cb.code += pack_u32(static_cast<uint32_t>(inj.call_cleanup));
-      }
-    }
+    if (inj.call_cleanup_known)
+      emit_add_esp(cb, inj.call_cleanup);
   };
   if (inj.call_after)
     cb.code += encode_call(cave_at, inj.call_target);
@@ -766,6 +1149,10 @@ string build_call_cave(const Inject &inj, uintptr_t cave_at,
   cb.bytes("\x81\xC4\xF0\x00\x00\x00", 6); // add esp,240
   cb.bytes("\x83\x7C\x24\x20\x03", 5);     // cmp dword [esp+32],3 (skip call)
   cb.jcc(0x84, "skipcall");
+  if (inj.unwind_pending != 0) {
+    cb.bytes("\x83\x7C\x24\x20\x04", 5); // cmp dword [esp+32],4 (unwind)
+    cb.jcc(0x84, "unwind");
+  }
   cb.bytes("\x83\x7C\x24\x20\x02", 5); // cmp dword [esp+32],2
   cb.jcc(0x82, "pass_or_exit");
   cb.jmp_label("jump");
@@ -827,6 +1214,8 @@ string build_call_cave(const Inject &inj, uintptr_t cave_at,
   emit_pop_snapshot(cb);
   emit_call_cleanup();
   cb.jmp_abs(inj.cont);
+  if (inj.unwind_pending != 0)
+    emit_unwind_path(cb, inj);
   cb.finish();
   return cb.code;
 }
@@ -843,7 +1232,6 @@ extern "C" int mixin_bridge(int id, uint32_t *snap) {
   meta[kMetaRetHi] = 0;
   meta[kMetaHasRet] = 0;
   meta[kMetaReplay] = 0;
-  meta[kMetaPhase] = 0;
   meta[kMetaOrigEsp] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(snap) +
                                              32 + kMetaBytes);
   Inject *inj = nullptr;
@@ -855,8 +1243,17 @@ extern "C" int mixin_bridge(int id, uint32_t *snap) {
   }
   if (inj == nullptr)
     return 0;
-  if (inj->mode == Mode::Call) {
-    meta[kMetaPhase] = inj->call_after ? 1 : 0;
+  ProfScope prof(inj);
+  if (inj->mode == Mode::Head && inj->unwind_capture) {
+    uint32_t entry_esp = meta[kMetaOrigEsp];
+    uint32_t ret = 0;
+    mem_read(entry_esp, ret);
+    unwind_capture_snap(static_cast<uint32_t>(inj->func), entry_esp, ret,
+                        snap[kSnapEbx], snap[kSnapEsi], snap[kSnapEdi],
+                        snap[kSnapEbp], snap[kSnapFlags],
+                        static_cast<uint32_t>(inj->stack_bytes));
+  }
+  if (inj->mode == Mode::Call || inj->mode == Mode::Inst) {
     if (inj->call_after && inj->ret_type != Type::Void &&
         inj->ret_type != Type::F32 && inj->ret_type != Type::F64) {
       meta[kMetaRetLo] = snap[kSnapEax];
@@ -870,8 +1267,10 @@ extern "C" int mixin_bridge(int id, uint32_t *snap) {
       GetCurrentThreadId() != g_lua_thread) {
     // Site-mode stolen insns are normally replicated by the callback;
     // with no callback on this thread, replay them verbatim instead
-    if (inj->mode == Mode::Addr)
+    if (inj->mode == Mode::Addr ||
+        (inj->mode == Mode::Inst && !inj->call_after))
       meta[kMetaReplay] = 1;
+    prof.passthrough = true;
     return 0;
   }
 
@@ -889,14 +1288,14 @@ extern "C" int mixin_bridge(int id, uint32_t *snap) {
     hc.ebp = snap[kSnapEbp];
     hc.eflags = snap[kSnapFlags];
     hc.orig_esp = meta[kMetaOrigEsp];
-    if (inj->mode == Mode::Call && inj->call_after &&
-        inj->ret_type != Type::Void && inj->ret_type != Type::F32 &&
-        inj->ret_type != Type::F64) {
+    if ((inj->mode == Mode::Call || inj->mode == Mode::Inst) &&
+        inj->call_after && inj->ret_type != Type::Void &&
+        inj->ret_type != Type::F32 && inj->ret_type != Type::F64) {
       hc.ret_lo = snap[kSnapEax];
       hc.ret_hi = snap[kSnapEdx];
       hc.has_ret = 1;
     }
-    if (inj->mode == Mode::Call)
+    if (inj->mode == Mode::Call || inj->mode == Mode::Inst)
       hc.return_addr = static_cast<uint32_t>(inj->cont);
     else
       mem_read<uint32_t>(hc.orig_esp, hc.return_addr);
@@ -1220,11 +1619,18 @@ size_t x86_site_boundary(const uint8_t *p, size_t avail, size_t min_len) {
   return total;
 }
 
+struct InsnRec {
+  uintptr_t addr;
+  size_t len;
+  string bytes;
+};
+
 struct FuncScan {
   bool ok = false;       // reachable graph fully decoded
   bool tail_out = false; // path leaves function (tail jmp/indirect)
   std::set<int> rets;    // cleanup imm per reachable ret (C3=0)
   vector<std::pair<uintptr_t, uintptr_t>> calls; // (site, target)
+  vector<InsnRec> insns;                         // reachable instructions
 };
 
 // CFG-reachable sweep from func entry, bounded to [func_rt, bound)
@@ -1259,6 +1665,7 @@ FuncScan scan_function(uintptr_t func_rt, uintptr_t bound) {
     const bool is0f = op == 0x0F;
     const uint8_t op2 =
         (is0f && pf + 1 < len) ? p[pf + 1] : static_cast<uint8_t>(0);
+    sc.insns.push_back({pc, len, bytes_s.substr(0, len)});
     const uintptr_t next = pc + len;
     auto rel8_target = [&]() {
       return static_cast<uintptr_t>(
@@ -1355,6 +1762,698 @@ vector<uintptr_t> find_call_sites(uintptr_t func_rt, uintptr_t call_rt) {
   return out;
 }
 
+// --- at=inst matcher -------------------------------------------------------
+
+struct InstMatcher {
+  enum Kind { Mnemonic, Text, Bytes, Opcode } kind = Mnemonic;
+  string mnemonic;         // canonical lowercase (Mnemonic/Text)
+  vector<string> operands; // normalized tokens (Text)
+  string bytes;            // byte prefix (Bytes)
+  uint8_t opcode = 0;      // first opcode byte (Opcode)
+};
+
+string canon_mnemonic(const string &m) {
+  if (m == "je")
+    return "jz";
+  if (m == "jne")
+    return "jnz";
+  if (m == "jae" || m == "jc")
+    return "jb";
+  if (m == "jnc")
+    return "jnb";
+  if (m == "sal")
+    return "shl";
+  return m;
+}
+
+size_t insn_prefix_len(const uint8_t *p, size_t len) {
+  size_t pf = 0;
+  while (pf < len &&
+         (p[pf] == 0x66 || p[pf] == 0x67 || p[pf] == 0xF0 || p[pf] == 0xF2 ||
+          p[pf] == 0xF3 || p[pf] == 0x2E || p[pf] == 0x36 || p[pf] == 0x3E ||
+          p[pf] == 0x26 || p[pf] == 0x64 || p[pf] == 0x65))
+    ++pf;
+  return pf;
+}
+
+bool insn_has_modrm(uint8_t op, uint8_t op2) {
+  if (op == 0x0F) {
+    if (op2 >= 0x80 && op2 <= 0x8F)
+      return false; // jcc rel32
+    return !(op == 0x0F && (op2 == 0x05 || op2 == 0x0B));
+  }
+  if (op < 0x40)
+    return (op & 7) <= 3;
+  if (op == 0x62 || op == 0x63 || op == 0x69 || op == 0x6B)
+    return true;
+  if (op >= 0x80 && op <= 0x8F)
+    return true;
+  if (op == 0xC0 || op == 0xC1 || op == 0xC4 || op == 0xC5 || op == 0xC6 ||
+      op == 0xC7)
+    return true;
+  if (op >= 0xD0 && op <= 0xD3)
+    return true;
+  if (op >= 0xD8 && op <= 0xDF)
+    return true;
+  if (op == 0xF6 || op == 0xF7 || op == 0xFE || op == 0xFF)
+    return true;
+  return false;
+}
+
+struct DecodedInsn {
+  size_t pf = 0;
+  uint8_t op = 0;
+  uint8_t op2 = 0;
+  bool has_modrm = false;
+  uint8_t modrm = 0;
+  int mod = 0;
+  int reg = 0;
+  int rm = 0;
+  bool has_sib = false;
+  uint8_t sib = 0;
+  int64_t disp = 0;
+  size_t disp_size = 0;
+  size_t imm_off = 0;
+  size_t imm_size = 0;
+};
+
+bool decode_insn_fields(const uint8_t *p, size_t len, DecodedInsn &d) {
+  d.pf = insn_prefix_len(p, len);
+  if (d.pf >= len)
+    return false;
+  d.op = p[d.pf];
+  d.op2 = (d.op == 0x0F && d.pf + 1 < len) ? p[d.pf + 1] : 0;
+  size_t pos = d.pf + 1 + (d.op == 0x0F ? 1 : 0);
+  if (pos > len)
+    return false;
+  d.has_modrm = insn_has_modrm(d.op, d.op2);
+  if (d.has_modrm) {
+    if (pos >= len)
+      return false;
+    d.modrm = p[pos];
+    d.mod = (d.modrm >> 6) & 3;
+    d.reg = (d.modrm >> 3) & 7;
+    d.rm = d.modrm & 7;
+    ++pos;
+    if (d.mod != 3 && d.rm == 4) {
+      if (pos >= len)
+        return false;
+      d.has_sib = true;
+      d.sib = p[pos++];
+    }
+    if (d.mod == 1)
+      d.disp_size = 1;
+    else if (d.mod == 2)
+      d.disp_size = 4;
+    else if (d.mod == 0 && d.rm == 5 && !d.has_sib)
+      d.disp_size = 4;
+    else if (d.mod == 0 && d.has_sib && (d.sib & 7) == 5)
+      d.disp_size = 4;
+    if (pos + d.disp_size > len)
+      return false;
+    if (d.disp_size == 1)
+      d.disp = static_cast<int8_t>(p[pos]);
+    else if (d.disp_size == 4) {
+      int32_t v = 0;
+      std::memcpy(&v, p + pos, 4);
+      d.disp = v;
+    }
+    pos += d.disp_size;
+  }
+  d.imm_off = pos;
+  d.imm_size = pos <= len ? len - pos : 0;
+  return true;
+}
+
+string jcc_name(int cc) {
+  static const char *names[] = {"jo",  "jno", "jb",  "jnb", "jz", "jnz",
+                                "jbe", "ja",  "js",  "jns", "jp", "jnp",
+                                "jl",  "jge", "jle", "jg"};
+  return (cc >= 0 && cc < 16) ? names[cc] : string();
+}
+
+string mnemonic_of(const DecodedInsn &d) {
+  static const char *grp1[] = {"add", "or",  "adc", "sbb",
+                               "and", "sub", "xor", "cmp"};
+  static const char *shift[] = {"rol", "ror", "rcl", "rcr",
+                                "shl", "shr", "sal", "sar"};
+  uint8_t op = d.op;
+  if (op == 0x0F) {
+    if (d.op2 >= 0x80 && d.op2 <= 0x8F)
+      return jcc_name(d.op2 - 0x80);
+    if (d.op2 == 0x1F)
+      return "nop";
+    if (d.op2 == 0xB6 || d.op2 == 0xB7)
+      return "movzx";
+    if (d.op2 == 0xBE || d.op2 == 0xBF)
+      return "movsx";
+    if (d.op2 == 0xAF)
+      return "imul";
+    if (d.op2 == 0xC0 || d.op2 == 0xC1)
+      return "xchg";
+    if (d.op2 == 0xA3)
+      return "bt";
+    if (d.op2 == 0xAB)
+      return "bts";
+    if (d.op2 == 0xB0 || d.op2 == 0xB1)
+      return "cmpxchg";
+    if (d.op2 >= 0x40 && d.op2 <= 0x4F)
+      return string("cmov") + jcc_name(d.op2 - 0x40).substr(1);
+    return string();
+  }
+  if (op >= 0x70 && op <= 0x7F)
+    return jcc_name(op - 0x70);
+  if (op >= 0x40 && op <= 0x47)
+    return "inc";
+  if (op >= 0x48 && op <= 0x4F)
+    return "dec";
+  if (op >= 0x50 && op <= 0x57)
+    return "push";
+  if (op >= 0x58 && op <= 0x5F)
+    return "pop";
+  if (op >= 0xB0 && op <= 0xBF)
+    return "mov";
+  if (op == 0x90)
+    return "nop";
+  if (op >= 0x91 && op <= 0x97)
+    return "xchg";
+  if (op == 0xE8)
+    return "call";
+  if (op == 0xE9 || op == 0xEB)
+    return "jmp";
+  if (op == 0x80 || op == 0x81 || op == 0x82 || op == 0x83)
+    return grp1[d.reg];
+  if (op < 0x40) {
+    int sub = op & 7;
+    if (sub <= 3)
+      return grp1[(op >> 3) & 7];
+    if (sub == 4 || sub == 5)
+      return grp1[(op >> 3) & 7];
+    return string();
+  }
+  switch (op) {
+  case 0x88:
+  case 0x89:
+  case 0x8A:
+  case 0x8B:
+  case 0x8C:
+  case 0x8E:
+  case 0xC6:
+  case 0xC7:
+  case 0xA0:
+  case 0xA1:
+  case 0xA2:
+  case 0xA3:
+    return "mov";
+  case 0x8D:
+    return "lea";
+  case 0x84:
+  case 0x85:
+  case 0xA8:
+  case 0xA9:
+    return "test";
+  case 0x86:
+  case 0x87:
+    return "xchg";
+  case 0x8F:
+    return d.reg == 0 ? "pop" : string();
+  case 0x68:
+  case 0x6A:
+    return "push";
+  case 0x60:
+    return "pusha";
+  case 0x61:
+    return "popa";
+  case 0x69:
+  case 0x6B:
+    return "imul";
+  case 0xC9:
+    return "leave";
+  case 0xC2:
+  case 0xC3:
+    return "ret";
+  case 0xCC:
+    return "int3";
+  case 0xF8:
+    return "clc";
+  case 0xF9:
+    return "stc";
+  case 0xFA:
+    return "cli";
+  case 0xFB:
+    return "sti";
+  case 0xFC:
+    return "cld";
+  case 0xFD:
+    return "std";
+  case 0xFE:
+    if (d.reg == 0)
+      return "inc";
+    if (d.reg == 1)
+      return "dec";
+    return string();
+  case 0xFF:
+    if (d.reg == 0)
+      return "inc";
+    if (d.reg == 1)
+      return "dec";
+    if (d.reg == 2 || d.reg == 3)
+      return "call";
+    if (d.reg == 4 || d.reg == 5)
+      return "jmp";
+    if (d.reg == 6)
+      return "push";
+    return string();
+  case 0xF6:
+  case 0xF7:
+    switch (d.reg) {
+    case 0:
+      return "test";
+    case 2:
+      return "not";
+    case 3:
+      return "neg";
+    case 4:
+      return "mul";
+    case 5:
+      return "imul";
+    case 6:
+      return "div";
+    case 7:
+      return "idiv";
+    default:
+      return string();
+    }
+  default:
+    break;
+  }
+  if (op >= 0xD0 && op <= 0xD3)
+    return shift[d.reg & 7];
+  if (op == 0xD9) {
+    if (d.mod == 3 && d.reg == 5 && d.rm == 0)
+      return "fld1";
+    if (d.reg == 0)
+      return "fld";
+    if (d.reg == 3)
+      return "fstp";
+  }
+  return string();
+}
+
+int reg_name_index(const string &name) {
+  static const std::pair<const char *, int> regs[] = {
+      {"eax", 0}, {"ecx", 1}, {"edx", 2}, {"ebx", 3}, {"esp", 4}, {"ebp", 5},
+      {"esi", 6}, {"edi", 7}, {"ax", 0},  {"cx", 1},  {"dx", 2},  {"bx", 3},
+      {"sp", 4},  {"bp", 5},  {"si", 6},  {"di", 7},  {"al", 0},  {"cl", 1},
+      {"dl", 2},  {"bl", 3},  {"ah", 4},  {"ch", 5},  {"dh", 6},  {"bh", 7},
+      {"spl", 4}, {"bpl", 5}, {"sil", 6}, {"dil", 7}};
+  for (auto &r : regs)
+    if (name == r.first)
+      return r.second;
+  return -1;
+}
+
+struct MemParts {
+  int base = -1;
+  int index = -1;
+  int scale = 1;
+  int64_t disp = 0;
+  bool absolute = false;
+};
+
+bool mem_parts_of(const DecodedInsn &d, MemParts &out) {
+  if (!d.has_modrm || d.mod == 3)
+    return false;
+  if (d.has_sib) {
+    out.scale = 1 << ((d.sib >> 6) & 3);
+    out.index = (d.sib >> 3) & 7;
+    out.base = d.sib & 7;
+    if (out.index == 4) {
+      out.index = -1;
+      out.scale = 1;
+    }
+    if (d.mod == 0 && out.base == 5)
+      out.base = -1;
+    if (out.base == -1 && out.index == -1)
+      out.absolute = true;
+  } else if (d.mod == 0 && d.rm == 5) {
+    out.absolute = true;
+  } else {
+    out.base = d.rm;
+  }
+  out.disp = out.absolute ? static_cast<int64_t>(static_cast<uint32_t>(d.disp))
+                          : d.disp;
+  return true;
+}
+
+string normalize_operand_token(const string &tok) {
+  string t = lower_copy(trim_copy(tok));
+  string out;
+  for (char c : t)
+    if (c != ' ' && c != '\t')
+      out += c;
+  static const char *ptrs[] = {"dwordptr", "byteptr",  "wordptr",
+                               "qwordptr", "tbyteptr", "fwordptr"};
+  for (const char *pre : ptrs) {
+    size_t n = std::char_traits<char>::length(pre);
+    if (out.compare(0, n, pre) == 0) {
+      out.erase(0, n);
+      break;
+    }
+  }
+  return out;
+}
+
+bool mem_token_match(const string &tok, const DecodedInsn &d) {
+  MemParts mp;
+  if (!mem_parts_of(d, mp))
+    return false;
+  if (tok.size() < 2 || tok.front() != '[' || tok.back() != ']')
+    return false;
+  string inner = tok.substr(1, tok.size() - 2);
+  struct Ref {
+    int reg;
+    int scale;
+  };
+  vector<Ref> refs;
+  int64_t disp = 0;
+  size_t i = 0;
+  int sign = 1;
+  while (i < inner.size()) {
+    if (inner[i] == '+') {
+      sign = 1;
+      ++i;
+      continue;
+    }
+    if (inner[i] == '-') {
+      sign = -1;
+      ++i;
+      continue;
+    }
+    size_t j = i;
+    while (j < inner.size() && inner[j] != '+' && inner[j] != '-')
+      ++j;
+    string term = inner.substr(i, j - i);
+    i = j;
+    if (term.empty())
+      continue;
+    size_t star = term.find('*');
+    if (star != string::npos) {
+      if (sign < 0)
+        return false;
+      int ri = reg_name_index(term.substr(0, star));
+      int64_t sc = 0;
+      if (ri < 0 || !parse_i64_full(term.substr(star + 1), sc))
+        return false;
+      refs.push_back({ri, static_cast<int>(sc)});
+    } else if (reg_name_index(term) >= 0) {
+      if (sign < 0)
+        return false;
+      refs.push_back({reg_name_index(term), 1});
+    } else {
+      int64_t v = 0;
+      if (!parse_i64_full(term, v))
+        return false;
+      disp += sign * v;
+    }
+    sign = 1;
+  }
+  if (refs.empty())
+    return mp.absolute && mp.disp == disp;
+  if (refs.size() == 1)
+    return mp.base == refs[0].reg && mp.index == -1 && mp.disp == disp;
+  if (refs.size() == 2)
+    return mp.disp == disp &&
+           ((mp.base == refs[0].reg && mp.index == refs[1].reg &&
+             mp.scale == refs[1].scale) ||
+            (mp.base == refs[1].reg && mp.index == refs[0].reg &&
+             mp.scale == refs[0].scale));
+  return false;
+}
+
+std::set<int> insn_reg_indexes(const uint8_t *p, size_t len,
+                               const DecodedInsn &d) {
+  (void)p;
+  (void)len;
+  std::set<int> regs;
+  uint8_t op = d.op;
+  if ((op >= 0xB8 && op <= 0xBF) || (op >= 0x50 && op <= 0x57) ||
+      (op >= 0x58 && op <= 0x5F) || (op >= 0x40 && op <= 0x4F) ||
+      (op >= 0x90 && op <= 0x97))
+    regs.insert(op & 7);
+  if (op >= 0xA0 && op <= 0xA3)
+    regs.insert(0); // moffs uses implicit eax/ax/al
+  if (op < 0x40 && (op & 7) >= 4 && (op & 7) <= 5)
+    regs.insert(0); // arith/test al/eax, imm8/imm32 forms
+  if (d.has_modrm) {
+    regs.insert(d.reg);
+    if (d.mod == 3)
+      regs.insert(d.rm);
+    if (d.has_sib) {
+      int idx = (d.sib >> 3) & 7;
+      int base = d.sib & 7;
+      if (idx != 4)
+        regs.insert(idx);
+      if (!(d.mod == 0 && base == 5))
+        regs.insert(base);
+    }
+  }
+  return regs;
+}
+
+bool operand_token_match(const string &tok, const uint8_t *p, size_t len,
+                         const DecodedInsn &d, uintptr_t insn_addr) {
+  if (!tok.empty() && tok[0] == '[') {
+    if (mem_token_match(tok, d))
+      return true;
+    if (!d.has_modrm && d.imm_size == 4 && d.imm_off + 4 <= len) {
+      string inner = tok.substr(1, tok.size() - 2);
+      int64_t v = 0;
+      if (!parse_i64_full(inner, v))
+        return false;
+      uint32_t u = 0;
+      std::memcpy(&u, p + d.imm_off, 4);
+      return static_cast<uint32_t>(v) == u;
+    }
+    return false;
+  }
+  int ri = reg_name_index(tok);
+  if (ri >= 0)
+    return insn_reg_indexes(p, len, d).count(ri) != 0;
+  int64_t v = 0;
+  if (!parse_i64_full(tok, v))
+    return false;
+  bool rel = d.op == 0xE8 || d.op == 0xE9 || d.op == 0xEB ||
+             (d.op >= 0x70 && d.op <= 0x7F) ||
+             (d.op == 0x0F && d.op2 >= 0x80 && d.op2 <= 0x8F);
+  if (rel && d.imm_off + d.imm_size <= len) {
+    int64_t relv = 0;
+    if (d.imm_size == 1)
+      relv = static_cast<int8_t>(p[d.imm_off]);
+    else if (d.imm_size == 4) {
+      int32_t r = 0;
+      std::memcpy(&r, p + d.imm_off, 4);
+      relv = r;
+    }
+    uint32_t tgt =
+        static_cast<uint32_t>(insn_addr + len + static_cast<uint32_t>(relv));
+    if (static_cast<uint32_t>(v) == tgt)
+      return true;
+  }
+  vector<int64_t> cand;
+  if (d.has_modrm && d.disp_size > 0) {
+    cand.push_back(d.disp);
+    cand.push_back(static_cast<int64_t>(static_cast<uint32_t>(d.disp)));
+  }
+  if (d.imm_size == 1 && d.imm_off < len) {
+    cand.push_back(static_cast<int8_t>(p[d.imm_off]));
+    cand.push_back(static_cast<uint8_t>(p[d.imm_off]));
+  } else if (d.imm_size == 2 && d.imm_off + 2 <= len) {
+    int16_t s = 0;
+    uint16_t u = 0;
+    std::memcpy(&s, p + d.imm_off, 2);
+    std::memcpy(&u, p + d.imm_off, 2);
+    cand.push_back(s);
+    cand.push_back(u);
+  } else if (d.imm_size == 4 && d.imm_off + 4 <= len) {
+    int32_t s = 0;
+    uint32_t u = 0;
+    std::memcpy(&s, p + d.imm_off, 4);
+    std::memcpy(&u, p + d.imm_off, 4);
+    cand.push_back(s);
+    cand.push_back(static_cast<int64_t>(u));
+  }
+  for (int64_t c : cand)
+    if (c == v)
+      return true;
+  return false;
+}
+
+InstMatcher parse_inst_text(const string &raw) {
+  InstMatcher m;
+  string s = raw;
+  if (s.empty())
+    throw sol::error("mixin: inst pattern empty");
+  bool nontext = false;
+  for (unsigned char c : s)
+    if (c < 0x20 || c > 0x7e)
+      nontext = true;
+  if (nontext) {
+    m.kind = InstMatcher::Bytes;
+    m.bytes = s;
+    return m;
+  }
+  string low = lower_copy(trim_copy(s));
+  if (low.empty())
+    throw sol::error("mixin: inst pattern empty");
+  bool allalpha = !low.empty();
+  for (unsigned char c : low)
+    if (!std::isalnum(c))
+      allalpha = false;
+  if (allalpha) {
+    m.kind = InstMatcher::Mnemonic;
+    m.mnemonic = canon_mnemonic(low);
+    return m;
+  }
+  if (!std::isalpha(static_cast<unsigned char>(low[0])))
+    throw sol::error("mixin: bad inst pattern '" + s + "'");
+  size_t sp = low.find_first_of(" \t");
+  if (sp == string::npos)
+    throw sol::error("mixin: bad inst pattern '" + s + "'");
+  m.mnemonic = canon_mnemonic(low.substr(0, sp));
+  string rest = low.substr(sp);
+  vector<string> toks;
+  int depth = 0;
+  size_t start = 0;
+  for (size_t i = 0; i <= rest.size(); ++i) {
+    if (i < rest.size() && rest[i] == '[')
+      ++depth;
+    if (i < rest.size() && rest[i] == ']')
+      --depth;
+    if (i == rest.size() || (rest[i] == ',' && depth == 0)) {
+      string tok = normalize_operand_token(rest.substr(start, i - start));
+      if (!tok.empty())
+        toks.push_back(tok);
+      start = i + 1;
+    }
+  }
+  if (toks.empty()) {
+    m.kind = InstMatcher::Mnemonic;
+  } else {
+    m.kind = InstMatcher::Text;
+    m.operands = std::move(toks);
+  }
+  return m;
+}
+
+InstMatcher parse_inst_target(const sol::object &o) {
+  if (o.is<double>() || o.is<int64_t>()) {
+    int64_t v =
+        o.is<double>() ? static_cast<int64_t>(o.as<double>()) : o.as<int64_t>();
+    if (v < 0 || v > 255)
+      throw sol::error("mixin: inst target opcode byte out of range");
+    InstMatcher m;
+    m.kind = InstMatcher::Opcode;
+    m.opcode = static_cast<uint8_t>(v);
+    return m;
+  }
+  if (!o.is<string>())
+    throw sol::error("mixin: inst target needs string or opcode byte");
+  return parse_inst_text(o.as<string>());
+}
+
+bool inst_matches(const InstMatcher &m, const InsnRec &rec) {
+  const uint8_t *p = reinterpret_cast<const uint8_t *>(rec.bytes.data());
+  size_t len = rec.len;
+  if (m.kind == InstMatcher::Bytes)
+    return len >= m.bytes.size() &&
+           std::memcmp(p, m.bytes.data(), m.bytes.size()) == 0;
+  size_t pf = insn_prefix_len(p, len);
+  if (pf >= len)
+    return false;
+  if (m.kind == InstMatcher::Opcode)
+    return p[pf] == m.opcode;
+  DecodedInsn d;
+  if (!decode_insn_fields(p, len, d))
+    return false;
+  string mn = mnemonic_of(d);
+  if (mn.empty() || canon_mnemonic(mn) != m.mnemonic)
+    return false;
+  if (m.kind == InstMatcher::Mnemonic)
+    return true;
+  for (auto &tok : m.operands)
+    if (!operand_token_match(tok, p, len, d, rec.addr))
+      return false;
+  return true;
+}
+
+vector<uintptr_t> find_inst_sites(uintptr_t func_rt, const InstMatcher &m) {
+  FuncScan sc = scan_function(func_rt, func_bound(func_rt));
+  vector<uintptr_t> out;
+  for (auto &rec : sc.insns)
+    if (inst_matches(m, rec))
+      out.push_back(rec.addr);
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+// Ensure func has a head hook capturing unwind snapshots. Reuses an existing
+// head Inject when present; otherwise installs a capture-only head hook
+void ensure_unwind_head_capture(uintptr_t func_rt, int cleanup_bytes) {
+  {
+    std::unique_lock lock(g_injects_mutex);
+    for (auto &e : g_injects) {
+      if (e->mode == Mode::Head && e->site == func_rt) {
+        e->unwind_capture = true;
+        return;
+      }
+    }
+  }
+  string look = read_bytes_at(func_rt, 20);
+  if (look.size() < 5)
+    throw sol::error("mixin: unwind head capture unreadable at 0x" +
+                     std::to_string(func_rt));
+  const uint8_t *lp = reinterpret_cast<const uint8_t *>(look.data());
+  if (lp[0] == 0xE9)
+    throw sol::error("mixin: unwind head capture: entry already patched at "
+                     "0x" +
+                     std::to_string(func_rt));
+  size_t full = x86_site_boundary(lp, look.size(), 5);
+  if (full == 0 || full > look.size())
+    throw sol::error("mixin: unwind head capture decode failed at 0x" +
+                     std::to_string(func_rt));
+  string stolen = read_bytes_at(func_rt, full);
+  Inject h;
+  h.id = g_next_id + 1; // distinct from the interior Inject being installed
+  h.label = fmt::format("unwind-capture 0x{:X}", pref_of_runtime(func_rt));
+  h.func = func_rt;
+  h.site = func_rt;
+  h.cont = func_rt + full;
+  h.mode = Mode::Head;
+  h.unwind_capture = true;
+  h.ret_type = Type::Void;
+  h.stack_bytes = cleanup_bytes;
+  h.callee_cleans = cleanup_bytes > 0;
+  string code = build_cave(h, stolen, 0, addr_of(&mixin_bridge));
+  uintptr_t cave = patch_asm::find_code_cave(code.size() + 16);
+  if (cave == 0)
+    throw sol::error("mixin: no code cave for unwind head capture");
+  code = build_cave(h, stolen, cave, addr_of(&mixin_bridge));
+  if (!patch_asm::protect_write(cave, code.data(), code.size()))
+    throw sol::error("mixin: cave write failed (unwind head capture)");
+  {
+    std::unique_lock lock(g_injects_mutex);
+    g_injects.push_back(std::make_unique<Inject>(std::move(h)));
+  }
+  string patch =
+      patch_asm::encode_jmp(func_rt, cave) + string(full - 5, '\x90');
+  if (!patch_asm::protect_write(func_rt, patch.data(), patch.size()))
+    throw sol::error("mixin: site write failed (unwind head capture)");
+  ++g_next_id;
+  SPDLOG_DEBUG("wmtk.mixin: unwind head capture site=0x{:X} cave=0x{:X}",
+               func_rt, cave);
+}
+
 int install_inject_inner(const sol::object &target, const sol::table &spec,
                          const sol::function &fn, const string &handler,
                          const sol::table &params) {
@@ -1383,28 +2482,65 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
     inj.mode = Mode::Addr;
   else if (at == "call")
     inj.mode = Mode::Call;
+  else if (at == "inst")
+    inj.mode = Mode::Inst;
   else
-    throw sol::error("mixin: unknown at '" + at + "' (head|return|addr|call)");
+    throw sol::error("mixin: unknown at '" + at +
+                     "' (head|return|addr|call|inst)");
   inj.func = resolve_target(target, "target");
   string target_name = target.is<string>() ? target.as<string>() : string();
+  inj.label = !target_name.empty()
+                  ? target_name
+                  : fmt::format("0x{:X}", pref_of_runtime(inj.func));
   string conv_s = spec_str(spec, "conv", "");
   bool conv_explicit = !conv_s.empty();
   Conv conv_val = conv_explicit ? parse_conv(conv_s) : Conv::Cdecl;
   bool stack_bytes_explicit =
       spec["stack_bytes"].is<double>() || spec["stack_bytes"].is<int64_t>();
-  inj.ret_type = parse_type(spec_str(
-      spec, "ret",
-      (inj.mode == Mode::Addr || inj.mode == Mode::Call) ? "void" : "i32"));
+  inj.ret_type =
+      parse_type(spec_str(spec, "ret",
+                          (inj.mode == Mode::Addr || inj.mode == Mode::Call ||
+                           inj.mode == Mode::Inst)
+                              ? "void"
+                              : "i32"));
 
   int64_t addr_off = spec_num(spec, "addr", 0);
   int nth = static_cast<int>(spec_num(spec, "nth", 1));
   uintptr_t site = inj.func + static_cast<uintptr_t>(addr_off);
+  {
+    sol::object addr_o = spec["addr"];
+    if (addr_o.is<string>()) {
+      string av = trim_copy(addr_o.as<string>());
+      if (!av.empty() && (av[0] == '+' || av[0] == '-')) {
+        int64_t v = 0;
+        if (!parse_i64_full(av.substr(1), v))
+          throw sol::error("mixin: bad addr string '" + av + "'");
+        site = inj.func + static_cast<uintptr_t>(av[0] == '-' ? -v : v);
+      } else {
+        uint64_t v = 0;
+        if (!parse_u64_full(av, v))
+          throw sol::error("mixin: bad addr string '" + av + "'");
+        site = resolve_numeric_va(v);
+      }
+    }
+  }
   sol::object call_target_o = spec["target"];
   string shift_s = spec_str(spec, "shift", "");
   sol::object redirect_o = spec["redirect"];
   inj.redirect = redirect_o.is<bool>() && redirect_o.as<bool>();
-  if (inj.redirect && inj.mode != Mode::Addr && inj.mode != Mode::Call)
-    throw sol::error("mixin: spec.redirect only valid at=addr|call");
+  sol::object unwind_o = spec["unwind"];
+  bool unwind_req = unwind_o.is<bool>() && unwind_o.as<bool>();
+  if (unwind_req) {
+    if (inj.mode == Mode::Return)
+      throw sol::error("mixin: spec.unwind only valid at head|addr|call|inst");
+    if (inj.mode == Mode::Head)
+      inj.unwind_capture = true;
+    else
+      inj.unwind = true;
+  }
+  if (inj.redirect && inj.mode != Mode::Addr && inj.mode != Mode::Call &&
+      inj.mode != Mode::Inst)
+    throw sol::error("mixin: spec.redirect only valid at=addr|call|inst");
   if (inj.mode == Mode::Call) {
     if (!call_target_o.valid())
       throw sol::error("mixin: at=call needs spec.target");
@@ -1427,9 +2563,50 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
           "mixin: call target not found (nth=" + std::to_string(nth) +
           ", found=" + std::to_string(sites.size()) + ")");
     site = sites[static_cast<size_t>(idx)];
+  } else if (inj.mode == Mode::Inst) {
+    if (!call_target_o.valid())
+      throw sol::error("mixin: at=inst needs spec.target");
+    if (!shift_s.empty() && shift_s != "before" && shift_s != "after")
+      throw sol::error("mixin: shift must be before|after");
+    if (spec_has(spec, "args"))
+      throw sol::error("mixin: args invalid at=inst, use locals");
+    if (spec_has(spec, "call_args"))
+      throw sol::error("mixin: spec.call_args only valid at=call");
+    inj.call_after = shift_s == "after";
+    if (inj.redirect && inj.call_after)
+      throw sol::error("mixin: spec.redirect at=inst only valid shift=before");
+    if (inj.call_after && !spec_has(spec, "ret"))
+      inj.ret_type = parse_type("i32");
+    inj.call_nth = nth;
+    InstMatcher matcher = parse_inst_target(call_target_o);
+    vector<uintptr_t> sites = find_inst_sites(inj.func, matcher);
+    int idx = nth == -1 ? static_cast<int>(sites.size()) - 1 : nth - 1;
+    if (nth == 0 || nth < -1 || idx < 0 ||
+        idx >= static_cast<int>(sites.size()))
+      throw sol::error(
+          "mixin: inst target not found (nth=" + std::to_string(nth) +
+          ", found=" + std::to_string(sites.size()) + ")");
+    site = sites[static_cast<size_t>(idx)];
+    string ib = read_bytes_at(site, 15);
+    size_t il = 0;
+    if (ib.size() < 15 ||
+        !x86_len_one(reinterpret_cast<const uint8_t *>(ib.data()), ib.size(),
+                     il) ||
+        il == 0)
+      throw sol::error("mixin: cannot decode matched instruction at 0x" +
+                       std::to_string(site));
+    inj.inst_len = static_cast<int>(il);
+    if (inj.redirect && il < 5)
+      throw sol::error(
+          "mixin: redirect at=inst requires insn len>=5 (span would "
+          "consume following insns)");
+    if (inj.call_after && il < 5)
+      SPDLOG_WARN("wmtk.mixin: inst after at 0x{:X} insn len {} <5; callback "
+                  "sees state after following insns in stolen span",
+                  site, il);
   } else {
     if (call_target_o.valid())
-      throw sol::error("mixin: spec.target only valid at=call");
+      throw sol::error("mixin: spec.target only valid at=call|inst");
     if (!shift_s.empty())
       throw sol::error("mixin: spec.shift only valid at=call");
     if (spec_has(spec, "call_args"))
@@ -1441,13 +2618,59 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
   sol::object exp_o = spec["expect"];
   if (exp_o.is<string>())
     expect = exp_o.as<string>();
+  bool expect_asm = false;
+  vector<InstMatcher> asm_pats;
+  size_t asm_bytes = 0;
+  if (!expect.empty()) {
+    bool printable = true;
+    for (unsigned char c : expect)
+      if (c < 0x20 || c > 0x7e)
+        printable = false;
+    if (printable) {
+      expect_asm = true;
+      size_t st = 0;
+      for (size_t i = 0; i <= expect.size(); ++i) {
+        if (i == expect.size() || expect[i] == ';') {
+          string seg = trim_copy(expect.substr(st, i - st));
+          if (!seg.empty())
+            asm_pats.push_back(parse_inst_text(seg));
+          st = i + 1;
+        }
+      }
+      if (asm_pats.empty())
+        throw sol::error("mixin: expect asm pattern empty");
+      string look = read_bytes_at(site, 64);
+      size_t pos = 0;
+      for (const InstMatcher &m : asm_pats) {
+        size_t il = 0;
+        if (pos >= look.size() ||
+            !x86_len_one(reinterpret_cast<const uint8_t *>(look.data()) + pos,
+                         look.size() - pos, il) ||
+            il == 0)
+          throw sol::error(fmt::format(
+              "mixin: expect asm decode failed at site 0x{:X}", site + pos));
+        InsnRec rec{site + pos, il, look.substr(pos, il)};
+        if (!inst_matches(m, rec))
+          throw sol::error(fmt::format(
+              "mixin: expect asm mismatch at site 0x{:X}", site + pos));
+        pos += il;
+      }
+      asm_bytes = pos;
+    }
+  }
   int64_t len64 = spec_num(spec, "len", 0);
-  size_t site_len = len64 > 0 ? static_cast<size_t>(len64)
-                              : (!expect.empty() ? expect.size() : 5);
-  site_len = std::max(site_len, expect.size());
+  size_t site_len = len64 > 0
+                        ? static_cast<size_t>(len64)
+                        : (!expect.empty() && !expect_asm ? expect.size() : 5);
+  if (!expect_asm)
+    site_len = std::max(site_len, expect.size());
+  else if (inj.mode != Mode::Call)
+    site_len = std::max(site_len, asm_bytes);
   if (inj.mode == Mode::Call) {
     if (len64 > 0 && len64 != 5)
       throw sol::error("mixin: at=call len fixed at 5 (E8 rel32)");
+    if (expect_asm && asm_bytes > 5)
+      throw sol::error("mixin: at=call expect asm must fit 5 bytes");
     site_len = 5;
   } else {
     if (site_len < 5)
@@ -1474,14 +2697,14 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
   string stolen = read_bytes_at(site, site_len);
   if (stolen.size() != site_len)
     throw sol::error("mixin: cannot read site bytes");
-  if (!expect.empty()) {
+  if (!expect.empty() && !expect_asm) {
     size_t cmp_len = inj.mode == Mode::Call ? std::min(expect.size(), size_t{5})
                                             : expect.size();
     if (stolen.compare(0, cmp_len, expect, 0, cmp_len) != 0)
       throw sol::error("mixin: expect bytes mismatch at site 0x" +
                        std::to_string(site));
   }
-  if (inj.mode == Mode::Addr && !inj.redirect) {
+  if ((inj.mode == Mode::Addr && !inj.redirect) || inj.mode == Mode::Inst) {
     const uint8_t *sp = reinterpret_cast<const uint8_t *>(stolen.data());
     for (size_t off = 0; off < stolen.size();) {
       size_t one = 0;
@@ -1500,13 +2723,28 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
           (op >= 0x70 && op <= 0x7F) || (op >= 0xE0 && op <= 0xE3) ||
           op == 0xC2 || op == 0xC3 || op == 0xCA || op == 0xCB ||
           (op == 0x0F && op2 >= 0x80 && op2 <= 0x8F)) {
-        SPDLOG_WARN("wmtk.mixin: addr replay at 0x{:X} contains "
-                    "position-dependent insn at +{}; use redirect=true "
-                    "if callback replicates it",
+        SPDLOG_WARN("wmtk.mixin: verbatim cave replay/execute at 0x{:X} "
+                    "contains position-dependent insn at +{}; use "
+                    "redirect=true if callback replicates it",
                     site, pf);
         break;
       }
       off += one;
+    }
+  }
+  if (inj.mode == Mode::Inst) {
+    const uint8_t *sp = reinterpret_cast<const uint8_t *>(stolen.data());
+    size_t pf = insn_prefix_len(sp, stolen.size());
+    if (pf < stolen.size() && sp[pf] == 0xE8 && pf + 5 <= stolen.size()) {
+      int32_t rel = 0;
+      std::memcpy(&rel, sp + pf + 1, 4);
+      uintptr_t tgt = static_cast<uintptr_t>(
+          static_cast<int64_t>(site + pf + 5) + static_cast<int64_t>(rel));
+      std::optional<int> cdet = detect_ret_cleanup(tgt);
+      if (cdet) {
+        inj.call_cleanup = *cdet;
+        inj.call_cleanup_known = true;
+      }
     }
   }
 
@@ -1551,7 +2789,7 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
     int64_t sb_spec = spec_num(spec, "stack_bytes", 0);
     std::optional<int> detected;
     if (inj.mode == Mode::Head || inj.mode == Mode::Return ||
-        inj.mode == Mode::Call)
+        inj.mode == Mode::Call || inj.mode == Mode::Inst)
       detected = detect_ret_cleanup(inj.func);
     if (conv_explicit) {
       inj.callee_cleans = conv_val == Conv::Thiscall ||
@@ -1685,14 +2923,27 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
     }
   }
 
-  sol::object exit_o = spec["exit"];
-  if (exit_o.get_type() != sol::type::nil) {
-    inj.exit_label = resolve_target(exit_o, "exit") +
-                     static_cast<uintptr_t>(spec_num(spec, "exit_off", 0));
-  }
+  if (spec_has(spec, "exit") || spec_has(spec, "exit_off"))
+    throw sol::error("mixin: spec.exit/exit_off removed, pass addr to "
+                     "ctx:exit(addr[, value])");
 
   if (!handler.empty() && g_handlers.count(handler) == 0)
     throw sol::error("mixin: unknown C handler '" + handler + "'");
+
+  if (inj.unwind) {
+    void *buf = alloc_mem(32);
+    inj.unwind_pending = buf != nullptr ? addr_of(buf) : 0;
+    if (inj.unwind_pending == 0)
+      throw sol::error("mixin: unwind buffer alloc failed");
+    int cleanup = 0;
+    if (std::optional<int> cdet = detect_ret_cleanup(inj.func))
+      cleanup = *cdet;
+    else
+      SPDLOG_WARN("wmtk.mixin: unwind host cleanup undetected at 0x{:X}; "
+                  "assuming cdecl",
+                  inj.func);
+    ensure_unwind_head_capture(inj.func, cleanup);
+  }
 
   inj.cont = site + site_len;
   if (inj.mode == Mode::Head || inj.mode == Mode::Return) {
@@ -2086,12 +3337,26 @@ void *alloc_mem(size_t size) {
 }
 
 void register_all(sol::state &lua) {
-  lua.new_usertype<MixinCtx>("wmtk.mixin.ctx", sol::meta_function::index,
-                             &ctx_index, sol::meta_function::new_index,
-                             &ctx_new_index, "cancel", &ctx_cancel, "exit",
-                             &ctx_exit, "jump", &ctx_jump, "set", &ctx_set);
+  lua.new_usertype<MixinCtx>(
+      "wmtk.mixin.ctx", sol::meta_function::index, &ctx_index,
+      sol::meta_function::new_index, &ctx_new_index, "cancel", &ctx_cancel,
+      "exit", &ctx_exit, "jump", &ctx_jump, "set", &ctx_set, "flow", &ctx_flow);
 
   sol::table mx = lua.create_table();
+  // Install a hook. spec.at: head(default)|return|addr|call|inst
+  // head/return: args (stack idx from 0), ret, addr=offset from target,
+  //   len/expect stolen prologue/epilogue replayed; ctx:cancel fake-returns
+  // addr: addr offset ("+0x90" local, "0x..." global VA, number=offset),
+  //   len/expect, locals/fields; stolen replayed unless redirect=true
+  // call: target=callee, shift=before|after, nth (1-based, -1 last),
+  //   call_args (arg0 at esp), ret=callee ret; redirect (before) skips call
+  // inst: target="mov"|"mov eax, 0x5a"|byte-string|opcode byte, shift, nth,
+  //   locals/fields; redirect (before) skips insn (needs insn len>=5)
+  // common: conv/stack_bytes optional (auto-detected when nil), nth where
+  //   applicable, redirect; expect is raw bytes or asm text ("mov eax,ecx",
+  //   ';'-separated sequence matched at site); ctx:exit(addr[, value]) jumps to
+  //   addr at any mode (wmtk.addr(...) + off for interior labels); bare
+  //   ctx:exit() at head/return cancels (ctx:cancel for fake return with value)
   mx.set_function("inject",
                   [](sol::this_state ts, const sol::object &target,
                      const sol::table &spec, const sol::function &fn) {
@@ -2106,15 +3371,73 @@ void register_all(sol::state &lua) {
     return install_inject(target, spec, sol::nil, handler,
                           params.value_or(empty));
   });
-  mx.set_function("bytes", [](const sol::object &site_o, const string &expect,
+  // Permanent byte patch. addr: number (preferred VA/runtime) or name; string
+  // "0x..." = global preferred VA. expect: raw bytes or asm text (same rules
+  // as mixin.inject expect). repl: raw bytes to write.
+  mx.set_function("bytes", [](const sol::object &addr, const string &expect,
                               const string &repl) {
-    uintptr_t site = resolve_target(site_o, "bytes site");
-    string cur = read_bytes_at(site, expect.size());
-    if (cur != expect) {
-      SPDLOG_WARN("wmtk.mixin.bytes: expect mismatch at 0x{:X}", site);
+    try {
+      uintptr_t site = 0;
+      if (addr.is<string>()) {
+        string s = trim_copy(addr.as<string>());
+        if (!s.empty() && (s[0] == '+' || s[0] == '-'))
+          throw sol::error("mixin.bytes: local addr not supported, use "
+                           "absolute/global address");
+        uint64_t v = 0;
+        if (parse_u64_full(s, v))
+          site = resolve_numeric_va(v);
+        else
+          site = resolve_target(addr, "bytes addr");
+      } else {
+        site = resolve_target(addr, "bytes addr");
+      }
+      bool expect_asm = !expect.empty();
+      for (unsigned char c : expect)
+        if (c < 0x20 || c > 0x7e)
+          expect_asm = false;
+      if (expect_asm) {
+        vector<InstMatcher> pats;
+        size_t st = 0;
+        for (size_t i = 0; i <= expect.size(); ++i) {
+          if (i == expect.size() || expect[i] == ';') {
+            string seg = trim_copy(expect.substr(st, i - st));
+            if (!seg.empty())
+              pats.push_back(parse_inst_text(seg));
+            st = i + 1;
+          }
+        }
+        string look = read_bytes_at(site, 64);
+        size_t pos = 0;
+        for (const InstMatcher &m : pats) {
+          size_t il = 0;
+          if (pos >= look.size() ||
+              !x86_len_one(reinterpret_cast<const uint8_t *>(look.data()) + pos,
+                           look.size() - pos, il) ||
+              il == 0) {
+            SPDLOG_WARN("wmtk.mixin.bytes: expect asm decode failed at 0x{:X}",
+                        site + pos);
+            return false;
+          }
+          InsnRec rec{site + pos, il, look.substr(pos, il)};
+          if (!inst_matches(m, rec)) {
+            SPDLOG_WARN("wmtk.mixin.bytes: expect asm mismatch at 0x{:X}",
+                        site + pos);
+            return false;
+          }
+          pos += il;
+        }
+      } else if (!expect.empty()) {
+        string cur = read_bytes_at(site, expect.size());
+        if (cur != expect) {
+          SPDLOG_WARN("wmtk.mixin.bytes: expect mismatch at 0x{:X}", site);
+          return false;
+        }
+      }
+      return patch_asm::protect_write(site, repl.data(), repl.size());
+    } catch (const std::exception &e) {
+      SPDLOG_WARN("wmtk.mixin.bytes failed: {}", e.what());
       return false;
     }
-    return patch_asm::protect_write(site, repl.data(), repl.size());
   });
   mx.set_function("alloc", [](size_t size) {
     void *p = alloc_mem(size);
@@ -2129,6 +3452,38 @@ void register_all(sol::state &lua) {
       if (inj->id == id)
         inj->params = params;
     return true;
+  });
+  // Perf profiling: per-inject bridge callback time (QPC). Off by default;
+  // enable here or via the Mixin Profiler ImGui window (console Options)
+  mx.set_function("profile_set_enabled", [](bool on) {
+    set_profile_enabled(on);
+    return on;
+  });
+  mx.set_function("profile_enabled", []() { return profile_enabled(); });
+  mx.set_function("profile_reset", []() {
+    profile_reset();
+    return true;
+  });
+  mx.set_function("profile_stats", [](sol::this_state ts) {
+    sol::state_view lua = ts;
+    sol::table out = lua.create_table();
+    int i = 1;
+    for (const auto &p : profile_snapshot()) {
+      sol::table row = lua.create_table();
+      row["id"] = p.id;
+      row["label"] = p.label;
+      row["handler"] = p.handler;
+      row["mode"] = profile_mode_name(p.mode);
+      row["func"] = static_cast<double>(p.func);
+      row["site"] = static_cast<double>(p.site);
+      row["calls"] = static_cast<double>(p.calls);
+      row["passthrough"] = static_cast<double>(p.passthrough);
+      row["total_ns"] = static_cast<double>(p.total_ns);
+      row["max_ns"] = static_cast<double>(p.max_ns);
+      row["last_ns"] = static_cast<double>(p.last_ns);
+      out[i++] = row;
+    }
+    return out;
   });
   lua["mixin"] = mx;
 
@@ -2282,6 +3637,77 @@ void api_log_msg(int level, const char *msg) {
 }
 
 } // namespace
+
+const char *profile_mode_name(int mode) {
+  switch (mode) {
+  case static_cast<int>(Mode::Head):
+    return "head";
+  case static_cast<int>(Mode::Return):
+    return "return";
+  case static_cast<int>(Mode::Addr):
+    return "addr";
+  case static_cast<int>(Mode::Call):
+    return "call";
+  case static_cast<int>(Mode::Inst):
+    return "inst";
+  default:
+    return "?";
+  }
+}
+
+namespace {
+
+int64_t prof_read(const int64_t *p) {
+  return InterlockedCompareExchange64(
+      reinterpret_cast<LONG64 *>(const_cast<int64_t *>(p)), 0, 0);
+}
+
+void prof_store(int64_t *p, int64_t v) {
+  InterlockedExchange64(reinterpret_cast<LONG64 *>(p), v);
+}
+
+} // namespace
+
+std::vector<InjectProfile> profile_snapshot() {
+  std::vector<InjectProfile> out;
+  std::shared_lock lock(g_injects_mutex);
+  out.reserve(g_injects.size());
+  for (const auto &inj : g_injects) {
+    InjectProfile p;
+    p.id = inj->id;
+    p.mode = static_cast<int>(inj->mode);
+    p.label = inj->label;
+    p.handler = inj->handler;
+    p.func = inj->func;
+    p.site = inj->site;
+    p.calls = static_cast<uint64_t>(prof_read(&inj->prof_calls));
+    p.passthrough = static_cast<uint64_t>(prof_read(&inj->prof_passthrough));
+    p.total_ns = static_cast<uint64_t>(prof_read(&inj->prof_total_ns));
+    p.max_ns = static_cast<uint64_t>(prof_read(&inj->prof_max_ns));
+    p.last_ns = static_cast<uint64_t>(prof_read(&inj->prof_last_ns));
+    out.push_back(std::move(p));
+  }
+  return out;
+}
+
+void profile_reset() {
+  std::shared_lock lock(g_injects_mutex);
+  for (const auto &inj : g_injects) {
+    prof_store(&inj->prof_calls, 0);
+    prof_store(&inj->prof_passthrough, 0);
+    prof_store(&inj->prof_total_ns, 0);
+    prof_store(&inj->prof_max_ns, 0);
+    prof_store(&inj->prof_last_ns, 0);
+  }
+}
+
+bool profile_enabled() {
+  return g_profile_enabled.load(std::memory_order_relaxed);
+}
+
+void set_profile_enabled(bool on) {
+  g_profile_enabled.store(on, std::memory_order_relaxed);
+}
 
 void fill_mod_api(WmtkApi *api) {
   if (api == nullptr)

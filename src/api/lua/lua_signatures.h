@@ -118,7 +118,15 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.overlay_open",
-        "wmtk.overlay_open() -> any",
+        "wmtk.overlay_open(on: boolean?) -> boolean",
+    },
+    {
+        "wmtk.profiler_open",
+        "wmtk.profiler_open(on: boolean?) -> boolean",
+    },
+    {
+        "wmtk.lua_profile_stats",
+        "wmtk.lua_profile_stats() -> table",
     },
     {
         "wmtk.test_log",
@@ -481,7 +489,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "mixin.bytes",
-        "mixin.bytes(site_o: number|WmtkNamedAddress, expect: string, repl: "
+        "mixin.bytes(addr: number|WmtkNamedAddress, expect: string, repl: "
         "string) -> boolean",
     },
     {
@@ -495,6 +503,22 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     {
         "mixin.set_params",
         "mixin.set_params(id: number, params: table) -> boolean",
+    },
+    {
+        "mixin.profile_set_enabled",
+        "mixin.profile_set_enabled(on: boolean) -> any",
+    },
+    {
+        "mixin.profile_enabled",
+        "mixin.profile_enabled() -> any",
+    },
+    {
+        "mixin.profile_reset",
+        "mixin.profile_reset() -> boolean",
+    },
+    {
+        "mixin.profile_stats",
+        "mixin.profile_stats() -> table",
     },
     {
         "wmtk.call",

@@ -20,6 +20,8 @@ typedef enum WmtkHookAction {
   WMTK_ACT_JUMP = 2, // resume at jump_target (runtime VA)
   WMTK_ACT_SKIP_CALL = 3, // at=call shift=before: skip call, resume cont
                           // (ret regs from ret_lo/hi, cave cleans call args)
+  WMTK_ACT_UNWIND = 4,    // restore head snapshot, return to caller
+                          // (unwind=true; pending data in per-inject buffer)
 } WmtkHookAction;
 
 // Snapshot handed to C handlers. Registers are the values at the hook site;

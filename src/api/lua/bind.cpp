@@ -21,6 +21,7 @@
 #include "api/common/exec_api.h"
 #include "api/common/game_api.h"
 #include "api/common/input_api.h"
+#include "api/common/lua_profiler.h"
 #include "api/common/mixin.h"
 #include "api/common/names_api.h"
 #include "api/common/patch_asm.h"
@@ -32,6 +33,7 @@
 #include "core/mem.h"
 #include "hooks/hooks.h"
 #include "mod/mod_runtime.h"
+#include "ui/profiler/profiler.h"
 #include "ui/ui.h"
 
 using std::string;
@@ -202,7 +204,35 @@ void register_all(sol::state &lua) {
   });
   wmtk.set_function(
       "ll", [](sol::this_state ts) { return load_snip_impl(ts, "last"); });
-  wmtk.set_function("overlay_open", []() { return g_show_overlay; });
+  // Overlay visibility: no arg reads, arg sets (returns new state)
+  wmtk.set_function("overlay_open", [](sol::optional<bool> on) -> bool {
+    if (on.has_value())
+      g_show_overlay = on.value();
+    return g_show_overlay;
+  });
+  // Profiler window visibility: no arg reads, arg sets (and returns
+  // the new state). Opening enables profiling (see profiler.cpp)
+  wmtk.set_function("profiler_open", [](sol::optional<bool> on) -> bool {
+    if (on.has_value())
+      ui::profiler::g_visible = on.value();
+    return ui::profiler::g_visible;
+  });
+  // Latest published Lua profiler snapshot rows (sampling runs while the
+  // Profiler window is open; table rows sorted by total samples desc)
+  wmtk.set_function("lua_profile_stats", [](sol::this_state ts) {
+    sol::state_view lua = ts;
+    sol::table out = lua.create_table();
+    int i = 1;
+    for (const auto &p : lua_profiler::snapshot().rows) {
+      sol::table row = lua.create_table();
+      row["name"] = p.name;
+      row["samples"] = static_cast<double>(p.samples);
+      row["samples_per_frame"] = p.samples_per_frame;
+      row["ms_per_frame"] = p.ms_per_frame;
+      out[i++] = row;
+    }
+    return out;
+  });
   wmtk.set_function("test_log", [](const char *msg) {
     SPDLOG_INFO("TESTLOG: {}", msg ? msg : "(null)");
     return true;

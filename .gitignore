@@ -55,6 +55,8 @@
 
 /deploy.sh
 /check.sh
+# ignore for now
+tsc_commands.md
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
