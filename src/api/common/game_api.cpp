@@ -45,7 +45,7 @@ void *resolve_game_object(uintptr_t gd_off) {
   if (!mem_read(addr_of(gd) + gd_off, handle) || handle == 0)
     return nullptr;
   uint32_t obj = we::resolve_handle(we::level(), &handle);
-  return reinterpret_cast<void *>(static_cast<uintptr_t>(obj));
+  return ptr_at<void>(obj);
 }
 
 bool is_menu_manager(void *obj) {
@@ -84,15 +84,13 @@ void collect_menu_managers(std::vector<void *> &out) {
         if (handle == 0 || we::level() == nullptr ||
             we::resolve_handle == nullptr)
           continue;
-        void *agent = reinterpret_cast<void *>(
-            static_cast<uintptr_t>(we::resolve_handle(we::level(), &handle)));
+        void *agent = ptr_at<void>(we::resolve_handle(we::level(), &handle));
         if (agent == nullptr || !region_ok(agent, 0x70))
           continue;
         uint32_t mgr_handle = 0;
         if (!mem_read(addr_of(agent) + 0x6c, mgr_handle) || mgr_handle == 0)
           continue;
-        void *mgr = reinterpret_cast<void *>(static_cast<uintptr_t>(
-            we::resolve_handle(we::level(), &mgr_handle)));
+        void *mgr = ptr_at<void>(we::resolve_handle(we::level(), &mgr_handle));
         add(mgr);
       }
     }
@@ -111,7 +109,7 @@ void *menu_dialog_at(void *mgr, uint32_t index, uint32_t count) {
   if (!mem_read(arr + index * 4, ptr) || ptr == 0 ||
       !region_ok(ptr_at<const void>(ptr), 0xa0))
     return nullptr;
-  return reinterpret_cast<void *>(static_cast<uintptr_t>(ptr));
+  return ptr_at<void>(ptr);
 }
 
 bool menu_manager_count(void *mgr, uint32_t &count) {

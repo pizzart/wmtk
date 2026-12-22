@@ -256,6 +256,7 @@ bool decode_one(const uint8_t *p, size_t avail, size_t &len) {
     return true;
   }
 
+  bool bad = false;
   if (op < 0x40) {
     const int sub = op & 7;
     if (sub <= 3)
@@ -264,105 +265,40 @@ bool decode_one(const uint8_t *p, size_t avail, size_t &len) {
       imm = 1;
     else if (sub == 5)
       imm = imm32sz;
-  } else if (op >= 0x40 && op <= 0x5F) {
-    // inc/dec/push/pop reg
-  } else if (op == 0x60 || op == 0x61) {
-    // pusha/popa
-  } else if (op == 0x62 || op == 0x63) {
-    modrm = true;
-  } else if (op == 0x68) {
+  } else if ((op >= 0x40 && op <= 0x61) || (op >= 0x6C && op <= 0x6F) ||
+             (op >= 0x90 && op <= 0x9F) || (op >= 0xA4 && op <= 0xA7) ||
+             (op >= 0xAA && op <= 0xAF) || op == 0xC9 || op == 0xCC ||
+             op == 0xCE || op == 0xF1 || op == 0xD6 || op == 0xD7 ||
+             (op >= 0xEC && op <= 0xEF) || op == 0xF4 || op == 0xF5) {
+    // no operands (inc/dec/push/pop, pusha/popa, ins/outs, nop/xchg,
+    // string ops, leave/int3/into/int1, salc/xlat, in/out dx, hlt/cmc)
+  } else if ((op >= 0x62 && op <= 0x63) || (op >= 0x84 && op <= 0x8F) ||
+             op == 0xC4 || op == 0xC5 || (op >= 0xD0 && op <= 0xD3) ||
+             (op >= 0xD8 && op <= 0xDF) || op == 0xF6 || op == 0xF7 ||
+             op == 0xFE || op == 0xFF) {
+    modrm = true; // mov/xchg/test/group/les/lds/shift/x87/f6/f7
+  } else if (op == 0x68 || op == 0xA9 || (op >= 0xB8 && op <= 0xBF)) {
     imm = imm32sz;
-  } else if (op == 0x69) {
-    modrm = true;
-    imm = imm32sz;
-  } else if (op == 0x6A) {
+  } else if (op == 0x6A || op == 0xA8 || (op >= 0xB0 && op <= 0xB7) ||
+             op == 0xCD || op == 0xD4 || op == 0xD5 ||
+             (op >= 0xE4 && op <= 0xE7)) {
     imm = 1;
-  } else if (op == 0x6B) {
-    modrm = true;
-    imm = 1;
-  } else if (op >= 0x6C && op <= 0x6F) {
-    // ins/outs
-  } else if (op >= 0x70 && op <= 0x7F) {
-    return false; // jcc8
-  } else if (op == 0x80 || op == 0x82) {
-    modrm = true;
-    imm = 1;
-  } else if (op == 0x81) {
+  } else if (op == 0x69 || op == 0x81 || op == 0xC7) {
     modrm = true;
     imm = imm32sz;
-  } else if (op == 0x83) {
+  } else if (op == 0x6B || op == 0x80 || op == 0x82 || op == 0x83 ||
+             op == 0xC0 || op == 0xC1 || op == 0xC6) {
     modrm = true;
     imm = 1;
-  } else if (op >= 0x84 && op <= 0x8F) {
-    modrm = true;
-  } else if (op >= 0x90 && op <= 0x9F) {
-    // nop/xchg/cbw/pushfd/...
-  } else if (op >= 0xA0 && op <= 0xA3) {
+  } else if (op == 0xA0 || op == 0xA1 || op == 0xA2 || op == 0xA3) {
     imm = op67 ? 2 : 4; // moffs
-  } else if (op >= 0xA4 && op <= 0xA7) {
-    // string ops
-  } else if (op == 0xA8) {
-    imm = 1;
-  } else if (op == 0xA9) {
-    imm = imm32sz;
-  } else if (op >= 0xAA && op <= 0xAF) {
-    // string ops
-  } else if (op >= 0xB0 && op <= 0xB7) {
-    imm = 1;
-  } else if (op >= 0xB8 && op <= 0xBF) {
-    imm = imm32sz;
-  } else if (op == 0xC0 || op == 0xC1) {
-    modrm = true;
-    imm = 1;
-  } else if (op == 0xC2 || op == 0xC3 || op == 0xCA || op == 0xCB) {
-    return false; // ret
-  } else if (op == 0xC4 || op == 0xC5) {
-    modrm = true;
-  } else if (op == 0xC6) {
-    modrm = true;
-    imm = 1;
-  } else if (op == 0xC7) {
-    modrm = true;
-    imm = imm32sz;
   } else if (op == 0xC8) {
     imm = 3; // enter imm16, imm8
-  } else if (op == 0xC9) {
-    // leave
-  } else if (op == 0xCC || op == 0xCE || op == 0xF1) {
-    // int3/into/int1
-  } else if (op == 0xCD) {
-    imm = 1;
-  } else if (op == 0xCF) {
-    return false; // iret
-  } else if (op >= 0xD0 && op <= 0xD3) {
-    modrm = true;
-  } else if (op == 0xD4 || op == 0xD5) {
-    imm = 1;
-  } else if (op == 0xD6 || op == 0xD7) {
-    // salc/xlat
-  } else if (op >= 0xD8 && op <= 0xDF) {
-    modrm = true; // x87
-  } else if (op >= 0xE0 && op <= 0xE3) {
-    return false; // loop/jcxz
-  } else if (op >= 0xE4 && op <= 0xE7) {
-    imm = 1;
-  } else if (op >= 0xE8 && op <= 0xEB) {
-    return false; // call/jmp rel, jmp8
-  } else if (op == 0xEA) {
-    return false; // jmp far
-  } else if (op >= 0xEC && op <= 0xEF) {
-    // in/out dx
-  } else if (op == 0xF4 || op == 0xF5) {
-    // hlt/cmc
-  } else if (op == 0xF6) {
-    modrm = true; // imm8 when reg field is 0/1, resolved below
-  } else if (op == 0xF7) {
-    modrm = true; // imm32 when reg field is 0/1, resolved below
-  } else if (op == 0xFE || op == 0xFF) {
-    modrm = true;
   } else {
-    return false;
+    bad = true; // jcc8/ret/iret/loop/call/jmp/unknown
   }
+  if (bad)
+    return false;
 
   if (modrm) {
     const int ml = modrm_len(i, regfield);
@@ -501,7 +437,7 @@ LONG CALLBACK trace_veh(EXCEPTION_POINTERS *ep) {
       auto *raw_esp = reinterpret_cast<DWORD *>(
           reinterpret_cast<char *>(ep->ContextRecord) + 0xC4);
       const uint32_t orig_esp = *raw_esp;
-      auto *sp = reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(orig_esp));
+      auto *sp = ptr_at<uint32_t>(orig_esp);
       sp[-2] = hk.cave;
       sp[-1] = id;
       *raw_esp = orig_esp - 8;

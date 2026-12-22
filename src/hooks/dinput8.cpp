@@ -9,14 +9,12 @@
 
 #include <dinput.h>
 
-#include <cstdint>
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
 
 #include <spdlog/spdlog.h>
 
-#include "core/addr.h"
 #include "hooks/hooks.h"
 #include "hooks/hooks_internal.h"
 #include "ui/ui.h"

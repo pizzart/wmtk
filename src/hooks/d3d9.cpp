@@ -8,12 +8,9 @@
 
 #include <d3d9.h>
 
-#include <cstdint>
-
 #include <spdlog/spdlog.h>
 
 #include "core/addr.h"
-#include "hooks/hooks.h"
 #include "hooks/hooks_internal.h"
 #include "core/mem.h"
 

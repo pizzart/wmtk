@@ -295,6 +295,8 @@ void draw_lua_tab() {
                           ? 0
                           : (a->ms_per_frame < b->ms_per_frame ? -1 : 1);
                 break;
+              default:
+                break;
               }
               return asc ? cmp < 0 : cmp > 0;
             });
@@ -473,14 +475,14 @@ void draw_mixin_tab() {
                           : (a->ns_per_frame < b->ns_per_frame ? -1 : 1);
                 break;
               case 9: {
-                double avga =
-                    a->prof.calls
-                        ? static_cast<double>(a->prof.total_ns) / a->prof.calls
-                        : 0.0;
-                double avgb =
-                    b->prof.calls
-                        ? static_cast<double>(b->prof.total_ns) / b->prof.calls
-                        : 0.0;
+                double avga = a->prof.calls
+                                  ? static_cast<double>(a->prof.total_ns) /
+                                        static_cast<double>(a->prof.calls)
+                                  : 0.0;
+                double avgb = b->prof.calls
+                                  ? static_cast<double>(b->prof.total_ns) /
+                                        static_cast<double>(b->prof.calls)
+                                  : 0.0;
                 cmp = avga == avgb ? 0 : (avga < avgb ? -1 : 1);
                 break;
               }
@@ -493,6 +495,8 @@ void draw_mixin_tab() {
                 cmp = a->prof.last_ns == b->prof.last_ns
                           ? 0
                           : (a->prof.last_ns < b->prof.last_ns ? -1 : 1);
+                break;
+              default:
                 break;
               }
               return asc ? cmp < 0 : cmp > 0;

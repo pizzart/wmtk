@@ -2,6 +2,7 @@
 // reset/shutdown, cursor policy and mouse polling
 
 #include <cstdint>
+#include <cstring>
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -83,7 +84,9 @@ static void update_hidpi() {
           static_cast<IDirect3DDevice9 *>(we::g_d3d_device)) {
     IDirect3DSwapChain9 *swap = nullptr;
     if (SUCCEEDED(dev->GetSwapChain(0, &swap)) && swap != nullptr) {
-      D3DPRESENT_PARAMETERS pp{};
+      D3DPRESENT_PARAMETERS pp;
+      std::memset(&pp, 0, sizeof pp);
+      pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
       if (SUCCEEDED(swap->GetPresentParameters(&pp)) &&
           pp.BackBufferWidth > 0 && pp.BackBufferHeight > 0 &&
           io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f) {

@@ -27,7 +27,7 @@ public:
   }
 
   void format(const spdlog::details::log_msg &msg, const std::tm &,
-              spdlog::memory_buf_t &dest) {
+              spdlog::memory_buf_t &dest) override {
     const double secs =
         std::chrono::duration<double>(msg.time - start_).count();
     char buf[32];
@@ -51,7 +51,7 @@ public:
   }
 
   void format(const spdlog::details::log_msg &msg, const std::tm &,
-              spdlog::memory_buf_t &dest) {
+              spdlog::memory_buf_t &dest) override {
     const char *file = msg.source.filename;
     if (file == nullptr || file[0] == '\0') {
       for (const char *p = "lua"; *p != '\0'; ++p)

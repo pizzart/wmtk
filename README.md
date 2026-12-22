@@ -16,7 +16,7 @@
 - Logging and crash logging
 - Tracing function calls
 - Modding API:
-  - Lua mod support (LuaJIT) with thin memory/command primitives and engine hooks
+  - Lua mod support (LuaJIT v2.1 with v3.0 backports) with thin memory/command primitives and engine hooks
   - DLL mods (C headers)
   - Engine hooks (init, frame, tsc command call, input)
   - Mixin library (`mixin.inject`, `mixin.inject_c`, `mixin.bytes`)

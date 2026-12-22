@@ -277,7 +277,7 @@ bool install() {
     return false;
   }
 
-  wmtk_input_hook_cont = reinterpret_cast<void *>(site + kStolenLen);
+  wmtk_input_hook_cont = ptr_at<void>(site + kStolenLen);
   string patch = patch_asm::encode_jmp(
       site, reinterpret_cast<uintptr_t>(&wmtk_input_hook_stub));
   patch.append(kStolenLen - patch.size(), '\x90');

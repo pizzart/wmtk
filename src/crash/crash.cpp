@@ -15,6 +15,7 @@
 #include <spdlog/spdlog.h>
 
 #include "backward.hpp"
+#include "core/addr.h"
 #include "crash/crash.h"
 
 namespace {
@@ -91,13 +92,12 @@ void crash_format_addr(uintptr_t addr, const CrashModule *mods, int nmods,
 
 bool crash_safe_u32(uintptr_t addr, uint32_t *out) {
   MEMORY_BASIC_INFORMATION mbi{};
-  if (VirtualQuery(reinterpret_cast<const void *>(addr), &mbi, sizeof(mbi)) ==
-      0)
+  if (VirtualQuery(ptr_at<const void>(addr), &mbi, sizeof(mbi)) == 0)
     return false;
   if (mbi.State != MEM_COMMIT ||
       (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0)
     return false;
-  std::memcpy(out, reinterpret_cast<const void *>(addr), sizeof(*out));
+  std::memcpy(out, ptr_at<const void>(addr), sizeof(*out));
   return true;
 }
 

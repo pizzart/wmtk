@@ -19,8 +19,6 @@
 
 #include <deque>
 #include <mutex>
-#include <unordered_map>
-#include <unordered_set>
 #include <string>
 #include <vector>
 
@@ -332,7 +330,7 @@ void install_tsc_command_hook() {
 
   // Compiled stub calls tsc_observe_cmd(edi) with a realigned stack, then
   // replays the relocated insns and jumps back
-  wmtk_tsc_hook_cont = reinterpret_cast<void *>(site + 5);
+  wmtk_tsc_hook_cont = ptr_at<void>(site + 5);
 
   // The site patch is a non-atomic 5-byte write - suspend the other threads
   // briefly so none can execute a half-written JMP

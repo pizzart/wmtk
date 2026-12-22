@@ -9,6 +9,8 @@
 #include <windows.h>
 
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <string>
 
@@ -76,18 +78,13 @@ std::string snip_path(const std::string &name) {
 }
 
 bool read_whole_file(const std::string &path, std::string &out) {
-  FILE *f = std::fopen(path.c_str(), "rb");
-  if (f == nullptr) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) {
     return false;
   }
-  char buf[8192];
-  std::size_t n = 0;
-  out.clear();
-  while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) {
-    out.append(buf, n);
-  }
-  std::fclose(f);
-  return true;
+  out.assign(std::istreambuf_iterator<char>(f),
+             std::istreambuf_iterator<char>());
+  return !f.bad();
 }
 
 } // namespace
@@ -100,7 +97,7 @@ std::optional<std::string> write(const std::string &name,
     SPDLOG_WARN("wmtk.write_snip: empty name");
     return std::nullopt;
   }
-  const std::string path = snip_path(name);
+  std::string path = snip_path(name);
   if (path.empty()) {
     return std::nullopt;
   }

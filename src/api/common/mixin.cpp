@@ -50,9 +50,13 @@ namespace {
 constexpr int kMetaBytes = 48;
 constexpr int kXSaveBytes = 240; // fsave (108) + mxcsr (4) + xmm0-7 (128)
 
+int64_t sext8(uint8_t b) {
+  return b < 0x80 ? static_cast<int64_t>(b) : static_cast<int64_t>(b) - 0x100;
+}
+
 // snapshot stack layout (esp=snap after pushes): ebp,edi,esi,ebx,edx,ecx,
 // eax,flags - dword indices
-enum SnapIdx {
+enum SnapIdx : uint8_t {
   kSnapEbp = 0,
   kSnapEdi,
   kSnapEsi,
@@ -62,7 +66,7 @@ enum SnapIdx {
   kSnapEax,
   kSnapFlags
 };
-enum MetaIdx {
+enum MetaIdx : uint8_t {
   kMetaAction = 0,
   kMetaTarget,
   kMetaRetLo,
@@ -71,13 +75,26 @@ enum MetaIdx {
   kMetaOrigEsp,
   kMetaReplay
 };
-enum class Type { Void, U8, I8, U16, I16, U32, I32, Ptr, F32, F64, I64, U64 };
-enum class Conv { Cdecl, Thiscall, Stdcall, Fastcall };
-enum class Mode { Head, Return, Addr, Call, Inst };
+enum class Type : uint8_t {
+  Void,
+  U8,
+  I8,
+  U16,
+  I16,
+  U32,
+  I32,
+  Ptr,
+  F32,
+  F64,
+  I64,
+  U64
+};
+enum class Conv : uint8_t { Cdecl, Thiscall, Stdcall, Fastcall };
+enum class Mode : uint8_t { Head, Return, Addr, Call, Inst };
 
 struct CellSpec {
   string name;
-  enum Kind {
+  enum Kind : uint8_t {
     Arg,
     CallArg,
     Reg,
@@ -1668,6 +1685,7 @@ bool x86_len_one(const uint8_t *p, size_t avail, size_t &len) {
     return true;
   }
 
+  bool bad = false;
   if (op < 0x40) {
     const int sub = op & 7;
     if (sub <= 3)
@@ -1676,109 +1694,48 @@ bool x86_len_one(const uint8_t *p, size_t avail, size_t &len) {
       imm = 1;
     else if (sub == 5)
       imm = imm32sz;
-  } else if (op >= 0x40 && op <= 0x5F) {
-    // inc/dec/push/pop reg
-  } else if (op == 0x60 || op == 0x61) {
-    // pusha/popa
-  } else if (op == 0x62 || op == 0x63) {
-    modrm = true;
-  } else if (op == 0x68) {
+  } else if ((op >= 0x40 && op <= 0x61) || (op >= 0x6C && op <= 0x6F) ||
+             (op >= 0x90 && op <= 0x9F && op != 0x9A) ||
+             (op >= 0xA4 && op <= 0xA7) || (op >= 0xAA && op <= 0xAF) ||
+             op == 0xC3 || op == 0xC9 || op == 0xCB || op == 0xCC ||
+             op == 0xCE || op == 0xCF || op == 0xD6 || op == 0xD7 ||
+             (op >= 0xEC && op <= 0xEF) || op == 0xF1 || op == 0xF4 ||
+             op == 0xF5) {
+    // no operands (inc/dec/push/pop, pusha/popa, ins/outs, nop/xchg,
+    // string ops, ret/leave/iret/int3/into/int1, salc/xlat, in/out dx,
+    // hlt/cmc)
+  } else if ((op >= 0x62 && op <= 0x63) || (op >= 0x84 && op <= 0x8F) ||
+             op == 0xC4 || op == 0xC5 || (op >= 0xD0 && op <= 0xD3) ||
+             (op >= 0xD8 && op <= 0xDF) || op == 0xF6 || op == 0xF7 ||
+             op == 0xFE || op == 0xFF) {
+    modrm = true; // mov/xchg/test/group/les/lds/shift/x87/f6/f7
+  } else if (op == 0x68 || op == 0xA9 || (op >= 0xB8 && op <= 0xBF) ||
+             op == 0xE8 || op == 0xE9) {
     imm = imm32sz;
-  } else if (op == 0x69) {
+  } else if (op == 0x6A || (op >= 0x70 && op <= 0x7F) || op == 0xA8 ||
+             (op >= 0xB0 && op <= 0xB7) || op == 0xCD || op == 0xD4 ||
+             op == 0xD5 || (op >= 0xE0 && op <= 0xE7) || op == 0xEB) {
+    imm = 1;
+  } else if (op == 0x69 || op == 0x81 || op == 0xC7) {
     modrm = true;
     imm = imm32sz;
-  } else if (op == 0x6A) {
-    imm = 1;
-  } else if (op == 0x6B) {
+  } else if (op == 0x6B || op == 0x80 || op == 0x82 || op == 0x83 ||
+             op == 0xC0 || op == 0xC1 || op == 0xC6) {
     modrm = true;
     imm = 1;
-  } else if (op >= 0x6C && op <= 0x6F) {
-    // ins/outs
-  } else if (op >= 0x70 && op <= 0x7F) {
-    imm = 1; // jcc rel8
-  } else if (op == 0x80 || op == 0x82) {
-    modrm = true;
-    imm = 1;
-  } else if (op == 0x81) {
-    modrm = true;
-    imm = imm32sz;
-  } else if (op == 0x83) {
-    modrm = true;
-    imm = 1;
-  } else if (op >= 0x84 && op <= 0x8F) {
-    modrm = true;
-  } else if (op == 0x9A) {
-    imm = op66 ? 4 : 6; // far call ptr16:32
-  } else if (op >= 0x90 && op <= 0x9F) {
-    // nop/xchg/cbw/pushfd/...
-  } else if (op >= 0xA0 && op <= 0xA3) {
+  } else if (op == 0xA0 || op == 0xA1 || op == 0xA2 || op == 0xA3) {
     imm = op67 ? 2 : 4; // moffs
-  } else if (op >= 0xA4 && op <= 0xA7) {
-    // string ops
-  } else if (op == 0xA8) {
-    imm = 1;
-  } else if (op == 0xA9) {
-    imm = imm32sz;
-  } else if (op >= 0xAA && op <= 0xAF) {
-    // string ops
-  } else if (op >= 0xB0 && op <= 0xB7) {
-    imm = 1;
-  } else if (op >= 0xB8 && op <= 0xBF) {
-    imm = imm32sz;
-  } else if (op == 0xC0 || op == 0xC1) {
-    modrm = true;
-    imm = 1;
+  } else if (op == 0x9A || op == 0xEA) {
+    imm = op66 ? 4 : 6; // far call/jmp ptr16:32
   } else if (op == 0xC2 || op == 0xCA) {
     imm = 2; // ret/retf imm16
-  } else if (op == 0xC3 || op == 0xCB || op == 0xCF) {
-    // ret/retf/iret
-  } else if (op == 0xC4 || op == 0xC5) {
-    modrm = true;
-  } else if (op == 0xC6) {
-    modrm = true;
-    imm = 1;
-  } else if (op == 0xC7) {
-    modrm = true;
-    imm = imm32sz;
   } else if (op == 0xC8) {
     imm = 3; // enter imm16, imm8
-  } else if (op == 0xC9) {
-    // leave
-  } else if (op == 0xCC || op == 0xCE || op == 0xF1) {
-    // int3/into/int1
-  } else if (op == 0xCD) {
-    imm = 1;
-  } else if (op >= 0xD0 && op <= 0xD3) {
-    modrm = true;
-  } else if (op == 0xD4 || op == 0xD5) {
-    imm = 1;
-  } else if (op == 0xD6 || op == 0xD7) {
-    // salc/xlat
-  } else if (op >= 0xD8 && op <= 0xDF) {
-    modrm = true; // x87
-  } else if (op >= 0xE0 && op <= 0xE3) {
-    imm = 1; // loop/jcxz rel8
-  } else if (op >= 0xE4 && op <= 0xE7) {
-    imm = 1;
-  } else if (op == 0xE8 || op == 0xE9) {
-    imm = imm32sz; // call/jmp rel16/32
-  } else if (op == 0xEA) {
-    imm = op66 ? 4 : 6; // far jmp ptr16:32
-  } else if (op == 0xEB) {
-    imm = 1; // jmp rel8
-  } else if (op >= 0xEC && op <= 0xEF) {
-    // in/out dx
-  } else if (op == 0xF4 || op == 0xF5) {
-    // hlt/cmc
-  } else if (op == 0xF6) {
-    modrm = true; // imm8 when reg field is 0/1, resolved below
-  } else if (op == 0xF7) {
-    modrm = true; // imm32 when reg field is 0/1, resolved below
-  } else if (op == 0xFE || op == 0xFF) {
-    modrm = true;
   } else {
-    return false;
+    bad = true;
   }
+  if (bad)
+    return false;
 
   if (modrm) {
     const int ml = modrm_len(i, regfield);
@@ -1858,9 +1815,8 @@ FuncScan scan_function(uintptr_t func_rt, uintptr_t bound) {
     sc.insns.push_back({pc, len, bytes_s.substr(0, len)});
     const uintptr_t next = pc + len;
     auto rel8_target = [&]() {
-      return static_cast<uintptr_t>(
-          static_cast<int64_t>(pc + len) +
-          static_cast<int64_t>(static_cast<int8_t>(p[pf + 1])));
+      return static_cast<uintptr_t>(static_cast<int64_t>(pc + len) +
+                                    sext8(p[pf + 1]));
     };
     auto rel32_target = [&](size_t off) {
       int32_t r = 0;
@@ -1955,7 +1911,7 @@ vector<uintptr_t> find_call_sites(uintptr_t func_rt, uintptr_t call_rt) {
 // --- at=inst matcher -------------------------------------------------------
 
 struct InstMatcher {
-  enum Kind { Mnemonic, Text, Bytes, Opcode } kind = Mnemonic;
+  enum Kind : uint8_t { Mnemonic, Text, Bytes, Opcode } kind = Mnemonic;
   string mnemonic;         // canonical lowercase (Mnemonic/Text)
   vector<string> operands; // normalized tokens (Text)
   string bytes;            // byte prefix (Bytes)
@@ -2053,16 +2009,13 @@ bool decode_insn_fields(const uint8_t *p, size_t len, DecodedInsn &d) {
     }
     if (d.mod == 1)
       d.disp_size = 1;
-    else if (d.mod == 2)
-      d.disp_size = 4;
-    else if (d.mod == 0 && d.rm == 5 && !d.has_sib)
-      d.disp_size = 4;
-    else if (d.mod == 0 && d.has_sib && (d.sib & 7) == 5)
+    else if (d.mod == 2 || (d.mod == 0 && d.rm == 5 && !d.has_sib) ||
+             (d.mod == 0 && d.has_sib && (d.sib & 7) == 5))
       d.disp_size = 4;
     if (pos + d.disp_size > len)
       return false;
     if (d.disp_size == 1)
-      d.disp = static_cast<int8_t>(p[pos]);
+      d.disp = sext8(p[pos]);
     else if (d.disp_size == 4) {
       int32_t v = 0;
       std::memcpy(&v, p + pos, 4);
@@ -2439,7 +2392,7 @@ bool operand_token_match(const string &tok, const uint8_t *p, size_t len,
   if (rel && d.imm_off + d.imm_size <= len) {
     int64_t relv = 0;
     if (d.imm_size == 1)
-      relv = static_cast<int8_t>(p[d.imm_off]);
+      relv = sext8(p[d.imm_off]);
     else if (d.imm_size == 4) {
       int32_t r = 0;
       std::memcpy(&r, p + d.imm_off, 4);
@@ -2456,7 +2409,7 @@ bool operand_token_match(const string &tok, const uint8_t *p, size_t len,
     cand.push_back(static_cast<int64_t>(static_cast<uint32_t>(d.disp)));
   }
   if (d.imm_size == 1 && d.imm_off < len) {
-    cand.push_back(static_cast<int8_t>(p[d.imm_off]));
+    cand.push_back(sext8(p[d.imm_off]));
     cand.push_back(static_cast<uint8_t>(p[d.imm_off]));
   } else if (d.imm_size == 2 && d.imm_off + 2 <= len) {
     int16_t s = 0;
@@ -2966,7 +2919,7 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
       } else {
         continue;
       }
-      c.off = static_cast<int64_t>(idx * 4);
+      c.off = static_cast<int64_t>(idx) * 4;
       // widen offset for 8-byte args before this index is caller-declared;
       // spec authors use idx with 4-byte slots in practice (x86 pushes)
       arg_off[c.name] = static_cast<int>(c.off);
@@ -3039,7 +2992,7 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
         } else {
           continue;
         }
-        c.off = static_cast<int64_t>(idx * 4);
+        c.off = static_cast<int64_t>(idx) * 4;
         inj.cells.push_back(c);
         ++ca_seq;
       }
@@ -3212,92 +3165,96 @@ int install_inject(const sol::object &target, const sol::table &spec,
 
 // --- wmtk.call dispatch ---------------------------------------------------
 
+template <typename Ptr> Ptr ptr_cast(uintptr_t a) {
+  // NOLINTNEXTLINE(performance-no-int-to-ptr)
+  return reinterpret_cast<Ptr>(a);
+}
 template <typename R> R ct0(uintptr_t a, void *t) {
   typedef R(WMTK_THISCALL * Fn)(void *);
-  return (reinterpret_cast<Fn>(a))(t);
+  return (ptr_cast<Fn>(a))(t);
 }
 template <typename R> R ct1(uintptr_t a, void *t, uintptr_t x) {
   typedef R(WMTK_THISCALL * Fn)(void *, uintptr_t);
-  return (reinterpret_cast<Fn>(a))(t, x);
+  return (ptr_cast<Fn>(a))(t, x);
 }
 template <typename R> R ct2(uintptr_t a, void *t, uintptr_t x, uintptr_t y) {
   typedef R(WMTK_THISCALL * Fn)(void *, uintptr_t, uintptr_t);
-  return (reinterpret_cast<Fn>(a))(t, x, y);
+  return (ptr_cast<Fn>(a))(t, x, y);
 }
 template <typename R>
 R ct3(uintptr_t a, void *t, uintptr_t x, uintptr_t y, uintptr_t z) {
   typedef R(WMTK_THISCALL * Fn)(void *, uintptr_t, uintptr_t, uintptr_t);
-  return (reinterpret_cast<Fn>(a))(t, x, y, z);
+  return (ptr_cast<Fn>(a))(t, x, y, z);
 }
 template <typename R>
 R ct4(uintptr_t a, void *t, uintptr_t x, uintptr_t y, uintptr_t z,
       uintptr_t w) {
   typedef R(WMTK_THISCALL * Fn)(void *, uintptr_t, uintptr_t, uintptr_t,
                                 uintptr_t);
-  return (reinterpret_cast<Fn>(a))(t, x, y, z, w);
+  return (ptr_cast<Fn>(a))(t, x, y, z, w);
 }
 template <typename R> R cc0(uintptr_t a) {
   typedef R(__cdecl * Fn)();
-  return (reinterpret_cast<Fn>(a))();
+  return (ptr_cast<Fn>(a))();
 }
 template <typename R> R cc1(uintptr_t a, uintptr_t x) {
   typedef R(__cdecl * Fn)(uintptr_t);
-  return (reinterpret_cast<Fn>(a))(x);
+  return (ptr_cast<Fn>(a))(x);
 }
 template <typename R> R cc2(uintptr_t a, uintptr_t x, uintptr_t y) {
   typedef R(__cdecl * Fn)(uintptr_t, uintptr_t);
-  return (reinterpret_cast<Fn>(a))(x, y);
+  return (ptr_cast<Fn>(a))(x, y);
 }
 template <typename R>
 R cc3(uintptr_t a, uintptr_t x, uintptr_t y, uintptr_t z) {
   typedef R(__cdecl * Fn)(uintptr_t, uintptr_t, uintptr_t);
-  return (reinterpret_cast<Fn>(a))(x, y, z);
+  return (ptr_cast<Fn>(a))(x, y, z);
 }
 template <typename R>
 R cc4(uintptr_t a, uintptr_t x, uintptr_t y, uintptr_t z, uintptr_t w) {
   typedef R(__cdecl * Fn)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
-  return (reinterpret_cast<Fn>(a))(x, y, z, w);
+  return (ptr_cast<Fn>(a))(x, y, z, w);
 }
 template <typename R> R cs1(uintptr_t a, uintptr_t x) {
   typedef R Fn(uintptr_t) __attribute__((stdcall));
-  return ((Fn *)a)(x);
+  return (ptr_cast<Fn *>(a))(x);
 }
 template <typename R> R cs2(uintptr_t a, uintptr_t x, uintptr_t y) {
   typedef R Fn(uintptr_t, uintptr_t) __attribute__((stdcall));
-  return ((Fn *)a)(x, y);
+  return (ptr_cast<Fn *>(a))(x, y);
 }
 template <typename R>
 R cs3(uintptr_t a, uintptr_t x, uintptr_t y, uintptr_t z) {
   typedef R Fn(uintptr_t, uintptr_t, uintptr_t) __attribute__((stdcall));
-  return ((Fn *)a)(x, y, z);
+  return (ptr_cast<Fn *>(a))(x, y, z);
 }
 template <typename R>
 R cs4(uintptr_t a, uintptr_t x, uintptr_t y, uintptr_t z, uintptr_t w) {
   typedef R Fn(uintptr_t, uintptr_t, uintptr_t, uintptr_t)
       __attribute__((stdcall));
-  return ((Fn *)a)(x, y, z, w);
+  return (ptr_cast<Fn *>(a))(x, y, z, w);
 }
 template <typename R> R cf1(uintptr_t a, uintptr_t x, uintptr_t y) {
   typedef R Fn(uintptr_t, uintptr_t) __attribute__((fastcall));
-  return ((Fn *)a)(x, y);
+  return (ptr_cast<Fn *>(a))(x, y);
 }
 template <typename R>
 R cf2(uintptr_t a, uintptr_t x, uintptr_t y, uintptr_t z) {
   typedef R Fn(uintptr_t, uintptr_t, uintptr_t) __attribute__((fastcall));
-  return ((Fn *)a)(x, y, z);
+  return (ptr_cast<Fn *>(a))(x, y, z);
 }
 template <typename R>
 R cf3(uintptr_t a, uintptr_t x, uintptr_t y, uintptr_t z, uintptr_t w) {
   typedef R Fn(uintptr_t, uintptr_t, uintptr_t, uintptr_t)
       __attribute__((fastcall));
-  return ((Fn *)a)(x, y, z, w);
+  return (ptr_cast<Fn *>(a))(x, y, z, w);
 }
 template <typename R>
 R cf4(uintptr_t a, uintptr_t x, uintptr_t y, uintptr_t z, uintptr_t w,
       uintptr_t v) {
   typedef R Fn(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
       __attribute__((fastcall));
-  return ((Fn *)a)(x, y, z, w, v);
+  return (ptr_cast<Fn *>(a))(x, y, z, w, v);
 }
 
 template <typename R>
@@ -3317,6 +3274,8 @@ R call_as(Conv conv, uintptr_t addr, uintptr_t th, const vector<uintptr_t> &a) {
       return ct3<R>(addr, tp, A(0), A(1), A(2));
     case 4:
       return ct4<R>(addr, tp, A(0), A(1), A(2), A(3));
+    default:
+      break;
     }
     break;
   case Conv::Stdcall:
@@ -3329,6 +3288,8 @@ R call_as(Conv conv, uintptr_t addr, uintptr_t th, const vector<uintptr_t> &a) {
       return cs3<R>(addr, A(0), A(1), A(2));
     case 4:
       return cs4<R>(addr, A(0), A(1), A(2), A(3));
+    default:
+      break;
     }
     break;
   case Conv::Fastcall:
@@ -3343,6 +3304,8 @@ R call_as(Conv conv, uintptr_t addr, uintptr_t th, const vector<uintptr_t> &a) {
       return cf3<R>(addr, th, A(0), A(1), A(2));
     case 4:
       return cf4<R>(addr, th, A(0), A(1), A(2), A(3));
+    default:
+      break;
     }
     break;
   default:
@@ -3357,6 +3320,8 @@ R call_as(Conv conv, uintptr_t addr, uintptr_t th, const vector<uintptr_t> &a) {
       return cc3<R>(addr, A(0), A(1), A(2));
     case 4:
       return cc4<R>(addr, A(0), A(1), A(2), A(3));
+    default:
+      break;
     }
     break;
   }
@@ -3444,7 +3409,7 @@ sol::object call_impl_inner(sol::this_state ts, sol::variadic_args args,
 
   vector<uintptr_t> av;
   for (; i < args.size(); ++i)
-    av.push_back(lua_arg_value(args[i]));
+    av.push_back(lua_arg_value(args[static_cast<int>(i)]));
 
   uintptr_t th = 0;
   if (conv == Conv::Thiscall || conv == Conv::Fastcall) {

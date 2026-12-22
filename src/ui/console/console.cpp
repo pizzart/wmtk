@@ -1,7 +1,6 @@
 // console.cpp - ImGui console overlay window: log view, TSC/Lua inputs
 // with completion, signatures and tooltips. Drawn by ui::frame()
 
-#include <cstdint>
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -34,7 +33,6 @@
 #include "api/common/snippets.h"
 #include "api/lua/lua_signatures.h"
 #include "api/lua/lua_state.h"
-#include "core/addr.h"
 #include "core/tsc_commands.h"
 #include "hooks/hooks.h"
 #include "ui/console/console.h"
