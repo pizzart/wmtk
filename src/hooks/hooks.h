@@ -37,6 +37,10 @@ void install_tsc_command_hook();
 // console log ("tsc> ...", when enabled) and wmtk.hooks.on_command(cmd)
 bool pop_tsc_command(std::string &out);
 
+// Producer gate for the TSC queue (log toggle or on_command hook);
+// refreshed per frame by the drain site, cheap atomic store
+void set_tsc_consumer(bool on);
+
 // Game-input consumption ("Consume Input" option, default off): while on
 // AND the overlay is shown, DirectInput device state/data reads return
 // empty, XInputGetState reports no device, GetCursorPos returns the last

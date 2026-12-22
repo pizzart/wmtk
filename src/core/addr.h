@@ -10,6 +10,8 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string_view>
+#include <unordered_map>
 
 // Integer engine address to typed pointer (the one sanctioned int-to-ptr
 // cast; engine objects are addressed by uintptr_t throughout). Global
@@ -50151,26 +50153,84 @@ inline bool named_has(const NamedAddress &e, const char *name) {
   return false;
 }
 
+namespace detail {
+
+// Name/alias -> first two matching entry indices + total match count
+// (table order; an entry matching by both name and alias counts once).
+// Built once on first lookup; name resolution is per wmtk.call otherwise
+struct NameHit {
+  int32_t first = -1;
+  int32_t second = -1;
+  int32_t count = 0;
+  int32_t last = -1; // build-time dedupe only
+};
+
+inline const std::unordered_map<std::string_view, NameHit> &name_index() {
+  static const std::unordered_map<std::string_view, NameHit> index = []() {
+    std::unordered_map<std::string_view, NameHit> m;
+    m.reserve(16384);
+    for (int32_t i = 0; i < static_cast<int32_t>(sizeof(kNamedAddresses) /
+                                                 sizeof(kNamedAddresses[0]));
+         ++i) {
+      const NamedAddress &e = kNamedAddresses[i];
+      auto add_key = [&](const char *key) {
+        if (key == nullptr)
+          return;
+        NameHit &h = m[key];
+        if (h.last == i)
+          return;
+        h.last = i;
+        if (h.first < 0)
+          h.first = i;
+        else if (h.second < 0)
+          h.second = i;
+        ++h.count;
+      };
+      add_key(e.name);
+      for (uint16_t a = 0; a < e.alias_count; ++a)
+        add_key(e.aliases[a]);
+    }
+    return m;
+  }();
+  return index;
+}
+
+} // namespace detail
+
 inline const NamedAddress *find_named(const char *name) {
-  for (const auto &e : kNamedAddresses)
-    if (named_has(e, name))
-      return &e;
-  return nullptr;
+  const auto &index = detail::name_index();
+  const auto it = index.find(name);
+  if (it == index.end() || it->second.first < 0)
+    return nullptr;
+  return &kNamedAddresses[it->second.first];
 }
 
 // All entries named `name` (names can repeat across overloads/vfunc slots).
 // Returns total match count; first `max_out` matches written to out_results
 inline int find_named_all(const char *name, const NamedAddress **out_results,
                           int max_out) {
-  int n = 0;
-  for (const auto &e : kNamedAddresses) {
-    if (named_has(e, name)) {
-      if (out_results != nullptr && n < max_out)
-        out_results[n] = &e;
-      ++n;
+  const auto &index = detail::name_index();
+  const auto it = index.find(name);
+  if (it == index.end())
+    return 0;
+  const detail::NameHit &h = it->second;
+  if (h.count > 2 && max_out > 2) {
+    // rare: caller wants >2 hits -- fall back to table scan for full list
+    int n = 0;
+    for (const auto &e : kNamedAddresses) {
+      if (named_has(e, name)) {
+        if (out_results != nullptr && n < max_out)
+          out_results[n] = &e;
+        ++n;
+      }
     }
+    return n;
   }
-  return n;
+  if (out_results != nullptr && max_out > 0)
+    out_results[0] = &kNamedAddresses[h.first];
+  if (out_results != nullptr && max_out > 1 && h.second >= 0)
+    out_results[1] = &kNamedAddresses[h.second];
+  return h.count;
 }
 
 // The single entry named `name`, or nullptr when absent or ambiguous

@@ -8,6 +8,7 @@
 #include <d3d9.h>
 #include <dinput.h>
 
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -280,13 +281,22 @@ std::deque<string> &tsc_cmd_queue() {
 }
 std::mutex g_tsc_cmd_mutex;
 bool g_tsc_cmd_hook_installed = false;
+// Consumer gate (log toggle or on_command hook, refreshed per frame by
+// core drain; starts true so early commands queue until first frame)
+// + atomic count so empty-queue drains skip the mutex
+std::atomic<bool> g_tsc_consumer{true};
+std::atomic<uint32_t> g_tsc_count{0};
 
 void tsc_observe_cmd(const char *cmd) {
-  if (cmd == nullptr || *cmd == '\0')
+  if (cmd == nullptr || *cmd == '\0' ||
+      !g_tsc_consumer.load(std::memory_order_relaxed))
     return;
   std::lock_guard<std::mutex> lock(g_tsc_cmd_mutex);
-  if (tsc_cmd_queue().size() >= 4096)
+  if (tsc_cmd_queue().size() >= 4096) {
     tsc_cmd_queue().pop_front();
+  } else {
+    g_tsc_count.fetch_add(1, std::memory_order_relaxed);
+  }
   tsc_cmd_queue().emplace_back(cmd);
 }
 
@@ -370,12 +380,19 @@ void install_tsc_command_hook() {
 // Pop the next command observed by the cave stub (main thread only)
 // Returns false when nothing new arrived since the last call
 bool pop_tsc_command(string &out) {
+  if (g_tsc_count.load(std::memory_order_relaxed) == 0)
+    return false;
   std::lock_guard<std::mutex> lock(g_tsc_cmd_mutex);
   if (tsc_cmd_queue().empty())
     return false;
   out = std::move(tsc_cmd_queue().front());
   tsc_cmd_queue().pop_front();
+  g_tsc_count.fetch_sub(1, std::memory_order_relaxed);
   return true;
+}
+
+void set_tsc_consumer(bool on) {
+  g_tsc_consumer.store(on, std::memory_order_relaxed);
 }
 
 } // namespace wmtk_hooks

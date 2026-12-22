@@ -264,27 +264,29 @@ struct SelectableText {
     if (x >= rect_max.x)
       return n;
     const float dx = x - rect_min.x;
-    int lo = 0, hi = n;
-    while (lo < hi) {
-      const int mid = (lo + hi + 1) / 2;
-      const float w = ImGui::CalcTextSize(text.data(), text.data() + mid).x;
-      if (w <= dx)
-        lo = mid;
-      else
-        hi = mid - 1;
+    int best = 0;
+    float best_dist = 1.0e9f;
+    int pos = 0;
+    while (pos <= n) {
+      const float w = ImGui::CalcTextSize(text.data(), text.data() + pos).x;
+      const float dist = w >= dx ? w - dx : dx - w;
+      if (dist < best_dist) {
+        best_dist = dist;
+        best = pos;
+      }
+      if (pos >= n)
+        break;
+      const unsigned char c =
+          static_cast<unsigned char>(text[static_cast<size_t>(pos)]);
+      int step = 1;
+      if ((c & 0xE0) == 0xC0)
+        step = 2;
+      else if ((c & 0xF0) == 0xE0)
+        step = 3;
+      else if ((c & 0xF8) == 0xF0)
+        step = 4;
+      pos = (std::min)(n, pos + step);
     }
-    int best = lo;
-    if (lo < n) {
-      const float w_lo = ImGui::CalcTextSize(text.data(), text.data() + lo).x;
-      const float w_next =
-          ImGui::CalcTextSize(text.data(), text.data() + lo + 1).x;
-      if (w_next - dx < dx - w_lo)
-        best = lo + 1;
-    }
-    while (best > 0 &&
-           (static_cast<unsigned char>(text[static_cast<size_t>(best)]) &
-            0xC0) == 0x80)
-      --best;
     return best;
   }
 };
@@ -308,20 +310,30 @@ struct TextSelection {
   }
   int LoLine() const { return (std::min)(anchor_line, focus_line); }
   int HiLine() const { return (std::max)(anchor_line, focus_line); }
+  void Normalized(int &line_a, int &char_a, int &line_b, int &char_b) const {
+    line_a = anchor_line;
+    char_a = anchor_char;
+    line_b = focus_line;
+    char_b = focus_char;
+    if (line_b < line_a || (line_b == line_a && char_b < char_a)) {
+      std::swap(line_a, line_b);
+      std::swap(char_a, char_b);
+    }
+  }
   // First selected char index on a line (-1 when the line is unselected)
   int StartChar(int line) const {
-    if (!Active() || line < LoLine() || line > HiLine())
+    int line_a, char_a, line_b, char_b;
+    Normalized(line_a, char_a, line_b, char_b);
+    if (!Active() || line < line_a || line > line_b)
       return -1;
-    if (line == LoLine())
-      return LoLine() == anchor_line ? anchor_char : focus_char;
-    return 0;
+    return line == line_a ? char_a : 0;
   }
   int EndChar(int line, int text_len) const {
-    if (!Active() || line < LoLine() || line > HiLine())
+    int line_a, char_a, line_b, char_b;
+    Normalized(line_a, char_a, line_b, char_b);
+    if (!Active() || line < line_a || line > line_b)
       return -1;
-    if (line == HiLine())
-      return HiLine() == anchor_line ? anchor_char : focus_char;
-    return text_len;
+    return line == line_b ? char_b : text_len;
   }
 };
 
@@ -797,15 +809,18 @@ struct ConsoleInput {
       ImGui::SetKeyboardFocusHere(-1); // Auto focus previous widget
 
     // Argument tooltip, anchored below the input line (not at the cursor);
-    // suppressed while the completion popup covers that spot
-    const string tip = TooltipText();
-    if (!tip.empty() && !CompletionPopupOpen &&
+    // suppressed while the completion popup covers that spot. Text is
+    // computed only when it can actually show (was per-frame discarded)
+    if (!CompletionPopupOpen &&
         (ImGui::IsItemHovered() || ImGui::IsItemActive())) {
-      ImGui::SetNextWindowPos(
-          ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + 2));
-      ImGui::BeginTooltip();
-      ImGui::TextUnformatted(tip.c_str());
-      ImGui::EndTooltip();
+      const string tip = TooltipText();
+      if (!tip.empty()) {
+        ImGui::SetNextWindowPos(
+            ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + 2));
+        ImGui::BeginTooltip();
+        ImGui::TextUnformatted(tip.c_str());
+        ImGui::EndTooltip();
+      }
     }
   }
 };
@@ -878,10 +893,13 @@ struct Console {
     ImGui::SameLine();
     bool copy_to_clipboard = ImGui::Button("Copy");
 
+    ImGui::SameLine();
+    Filter.Draw("Filter", 180);
+
     // Options combo, right-aligned in the window (preview "Options" plus
     // the combo arrow); popup below it with right edges aligned. Combo
     // popup content is arbitrary widgets, not just selectables
-    const float options_w = ImGui::CalcTextSize("Options").x +
+    const float options_w = ImGui::CalcTextSize("Options").x * 1.25f +
                             ImGui::GetStyle().FramePadding.x * 2.0f +
                             ImGui::GetFrameHeight();
     ImGui::SameLine();
@@ -934,10 +952,8 @@ struct Console {
       ImGui::EndCombo();
     }
 
-    ImGui::Separator();
+    // ImGui::Separator();
 
-    ImGui::SameLine();
-    Filter.Draw("Filter", 180);
     ImGui::Separator();
 
     // Reserve enough left-over height for 1 separator + 1 input text
@@ -1028,6 +1044,8 @@ struct Console {
               break;
             }
           }
+          if (hover_idx >= 0)
+            ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
           const auto word_char = [](char c) {
             return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
                    (c >= '0' && c <= '9') || c == '_';

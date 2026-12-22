@@ -324,13 +324,7 @@ void register_all(sol::state &lua) {
                      if (max > 4096)
                        max = 4096;
                      string s;
-                     s.reserve(64);
-                     for (int i = 0; i < max; ++i) {
-                       char c = 0;
-                       if (!mem_read<char>(addr + i, c) || c == '\0')
-                         break;
-                       s.push_back(c);
-                     }
+                     read_cstr(addr, static_cast<size_t>(max), s);
                      return s;
                    });
   mem.set_function("read_bytes", [](const sol::object &a, int n) {

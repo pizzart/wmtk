@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "api/common/action_api.h"
 #include "api/lua/lua_state.h"
 #include "api/native/mod_native.h"
 #include "core/addr.h"
@@ -1380,6 +1381,7 @@ bool parse_entry_return(lua_State *L, ModRuntime *rt, int result_idx,
               sol::function fn = obj.as<sol::function>();
               if (fn.valid()) {
                 *hook_for(hooks_out, k) = fn;
+                hooks_out.has[hook_index(k)] = true;
                 has_hooks = true;
               }
             }
@@ -1448,8 +1450,10 @@ bool run_entry(ModRuntime *rt, bool &has_hooks) {
   ModHookFns hooks;
   bool parsed_hooks = false;
   parse_entry_return(L, rt, lua_gettop(L), hooks, parsed_hooks);
-  if (parsed_hooks)
+  if (parsed_hooks) {
     g_mod_hooks.push_back(std::move(hooks));
+    action_api::refresh_lua_listener();
+  }
   lua_settop(L, base);
   has_hooks = parsed_hooks;
   return true;

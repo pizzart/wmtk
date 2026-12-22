@@ -36,23 +36,66 @@ template <typename T> uintptr_t addr_of(T p) {
   return reinterpret_cast<uintptr_t>(p);
 }
 
-template <typename T> bool mem_read(uintptr_t addr, T &out) {
+namespace detail {
+
+// Small thread-local VirtualQuery region cache: consecutive accesses to
+// the same engine object/heap region skip the syscall. Entries hold the
+// region [base,end) + protect from the last query; a hit still requires
+// the full access to fit for reads reported via region_ok/avail sizing
+// (scalar accesses may straddle like before -- same TOCTOU as the query
+// path). Stale entries after free/realloc only risk the same fault the
+// uncached memcpy would take on a reused-but-unmapped range.
+struct RegionEntry {
+  uintptr_t base = 0;
+  uintptr_t end = 0;
+  DWORD protect = 0;
+};
+
+inline thread_local RegionEntry g_region_cache[8]{};
+inline thread_local size_t g_region_next = 0;
+
+inline bool protect_readable(DWORD protect) {
+  return (protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
+}
+
+inline bool protect_writable(DWORD protect) {
+  return (protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE |
+                     PAGE_EXECUTE_WRITECOPY)) != 0;
+}
+
+// Bytes remaining in the committed region containing `addr`, 0 when the
+// range is unmapped/inaccessible (or not writable when want_write)
+inline size_t region_avail(uintptr_t addr, bool want_write) {
   if (addr == 0)
-    return false;
+    return 0;
+  for (const RegionEntry &e : g_region_cache) {
+    if (addr >= e.base && addr < e.end && protect_readable(e.protect) &&
+        (!want_write || protect_writable(e.protect)))
+      return static_cast<size_t>(e.end - addr);
+  }
   MEMORY_BASIC_INFORMATION mbi{};
   if (VirtualQuery(ptr_at<const void>(addr), &mbi, sizeof(mbi)) == 0 ||
-      mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+      mbi.State != MEM_COMMIT || !protect_readable(mbi.Protect) ||
+      (want_write && !protect_writable(mbi.Protect)))
+    return 0;
+  RegionEntry &slot = g_region_cache[g_region_next++ & 7];
+  slot.base = addr_of(mbi.BaseAddress);
+  slot.end = slot.base + mbi.RegionSize;
+  slot.protect = mbi.Protect;
+  return addr < slot.end ? static_cast<size_t>(slot.end - addr) : 0;
+}
+
+} // namespace detail
+
+template <typename T> bool mem_read(uintptr_t addr, T &out) {
+  if (detail::region_avail(addr, false) == 0)
     return false;
   memcpy(&out, ptr_at<const void>(addr), sizeof(T));
   return true;
 }
 
 template <typename T> bool mem_write(uintptr_t addr, T value) {
-  if (addr == 0)
-    return false;
-  MEMORY_BASIC_INFORMATION mbi{};
-  if (VirtualQuery(ptr_at<const void>(addr), &mbi, sizeof(mbi)) == 0 ||
-      mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+  if (detail::region_avail(addr, true) == 0)
     return false;
   memcpy(ptr_at<void>(addr), &value, sizeof(T));
   return true;
@@ -125,27 +168,32 @@ template <typename T> const T *byte_at(const void *base, uintptr_t off) {
 
 // True when [p, p+n) lies inside a single committed, readable region
 inline bool region_ok(const void *p, size_t n) {
-  MEMORY_BASIC_INFORMATION mbi{};
-  if (VirtualQuery(p, &mbi, sizeof(mbi)) == 0)
-    return false;
-  if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-    return false;
-  const uintptr_t start = addr_of(p);
-  const uintptr_t end = addr_of(mbi.BaseAddress) + mbi.RegionSize;
-  return start + n <= end;
+  return detail::region_avail(addr_of(p), false) >= n;
 }
 
 // Read a NUL-terminated string at `addr` (at most `maxlen` bytes). Returns
-// false when nothing could be read
+// false when nothing could be read. Copies region-sized chunks (one
+// VirtualQuery per chunk, usually one total) instead of per character
 inline bool read_cstr(uintptr_t addr, size_t maxlen, std::string &out) {
   if (addr == 0 || maxlen == 0)
     return false;
   out.clear();
-  for (size_t i = 0; i < maxlen; ++i) {
-    char c = 0;
-    if (!mem_read<char>(addr + i, c) || c == '\0')
+  uintptr_t cur = addr;
+  while (out.size() < maxlen) {
+    const size_t avail = detail::region_avail(cur, false);
+    if (avail == 0)
       return !out.empty();
-    out.push_back(c);
+    size_t chunk = maxlen - out.size();
+    if (chunk > avail)
+      chunk = avail;
+    const char *p = ptr_at<const char>(cur);
+    size_t i = 0;
+    while (i < chunk && p[i] != '\0')
+      ++i;
+    out.append(p, i);
+    if (i < chunk)
+      return !out.empty();
+    cur += chunk;
   }
   return !out.empty();
 }

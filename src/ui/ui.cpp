@@ -25,6 +25,9 @@
 bool g_show_overlay = false;
 static bool g_imgui_ready = false;
 static bool g_imgui_context = false;
+static float g_dpi_scale = 1.0f;
+static float g_framebuffer_scale_x = 1.0f;
+static float g_framebuffer_scale_y = 1.0f;
 
 namespace {
 
@@ -43,6 +46,58 @@ struct WMTKDX9StateTracker {
 };
 
 WMTKDX9StateTracker g_dx9_state{};
+
+static void update_hidpi() {
+  if (!g_imgui_context)
+    return;
+
+  ImGuiIO &io = ImGui::GetIO();
+  ImGuiStyle &style = ImGui::GetStyle();
+
+  float scale = 1.0f;
+  if (we::g_hwnd != nullptr)
+    scale = ImGui_ImplWin32_GetDpiScaleForHwnd(we::g_hwnd);
+  if (scale < 0.5f)
+    scale = 0.5f;
+  if (scale > 4.0f)
+    scale = 4.0f;
+
+  if (scale != g_dpi_scale) {
+    style.ScaleAllSizes(scale / g_dpi_scale);
+    g_dpi_scale = scale;
+  }
+  style.FontScaleDpi = g_dpi_scale;
+  style.FontScaleMain = 1.0f;
+
+  RECT rect{};
+  if (we::g_hwnd != nullptr && GetClientRect(we::g_hwnd, &rect)) {
+    const float width = static_cast<float>(rect.right - rect.left);
+    const float height = static_cast<float>(rect.bottom - rect.top);
+    if (width > 0.0f && height > 0.0f)
+      io.DisplaySize = ImVec2(width, height);
+  }
+
+  g_framebuffer_scale_x = g_dpi_scale;
+  g_framebuffer_scale_y = g_dpi_scale;
+  if (IDirect3DDevice9 *dev =
+          static_cast<IDirect3DDevice9 *>(we::g_d3d_device)) {
+    IDirect3DSwapChain9 *swap = nullptr;
+    if (SUCCEEDED(dev->GetSwapChain(0, &swap)) && swap != nullptr) {
+      D3DPRESENT_PARAMETERS pp{};
+      if (SUCCEEDED(swap->GetPresentParameters(&pp)) &&
+          pp.BackBufferWidth > 0 && pp.BackBufferHeight > 0 &&
+          io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f) {
+        g_framebuffer_scale_x =
+            static_cast<float>(pp.BackBufferWidth) / io.DisplaySize.x;
+        g_framebuffer_scale_y =
+            static_cast<float>(pp.BackBufferHeight) / io.DisplaySize.y;
+      }
+      swap->Release();
+    }
+  }
+  io.DisplayFramebufferScale =
+      ImVec2(g_framebuffer_scale_x, g_framebuffer_scale_y);
+}
 
 static void update_imgui_cursor_policy() {
   if (ImGui::GetCurrentContext() == nullptr)
@@ -99,7 +154,19 @@ static void update_dx9_imgui_device_state() {
     return;
   }
 
-  HRESULT test_result = dev->TestCooperativeLevel();
+  // TestCooperativeLevel is a driver call: poll every 30th frame while
+  // Ready (reset hook + g_device_lost flag already track losses), every
+  // frame otherwise (lost flag set / not-yet-ready recovery)
+  static uint32_t test_calls = 0;
+  static HRESULT last_test_result = D3D_OK;
+  const bool do_test = we::g_device_lost ||
+                       g_dx9_state.last_state != WMTKDX9DeviceState::Ready ||
+                       (++test_calls % 30) == 0;
+  HRESULT test_result = last_test_result;
+  if (do_test) {
+    test_result = dev->TestCooperativeLevel();
+    last_test_result = test_result;
+  }
   if (we::g_device_lost && test_result == D3D_OK) {
     SPDLOG_WARN(
         "DX9: device_lost was set while device is ready; clearing stale flag");
@@ -166,6 +233,7 @@ void init() {
   if (g_imgui_context)
     return;
   IMGUI_CHECKVERSION();
+  ImGui_ImplWin32_EnableDpiAwareness();
   ImGui::CreateContext();
   ImGuiIO &io = ImGui::GetIO();
   // ini lives in .wmtk/conf with the other wmtk state (logs/snips/traces)
@@ -180,8 +248,12 @@ void init() {
 
   ImGuiStyle &style = ImGui::GetStyle();
   ImGui::StyleColorsDark();
-  // style.FontSizeBase = 14.0f;
+  // style.FontSizeBase = 16.0f;
+  style.FontScaleDpi = 1.0f;
+  style.FontScaleMain = 1.0f;
   g_imgui_context = true;
+  g_dpi_scale = 1.0f;
+  update_hidpi();
   SPDLOG_DEBUG("wmtk: ImGui context initialized");
 }
 
@@ -191,6 +263,7 @@ void imgui_init() {
     init();
   ImGui_ImplWin32_Init(we::g_hwnd);
   ImGui_ImplDX9_Init(static_cast<IDirect3DDevice9 *>(we::g_d3d_device));
+  update_hidpi();
   update_imgui_cursor_policy();
   g_dx9_state.last_state = WMTKDX9DeviceState::Unknown;
   g_dx9_state.imgui_device_objects_valid = true;
@@ -203,7 +276,14 @@ void imgui_init() {
 void frame(bool scripts_loaded) {
   // Profiler per-frame averages + lazy sampler-thread start
   profiler::tick_frame();
+  update_hidpi();
   update_imgui_cursor_policy();
+
+  // Nothing draws without the overlay or an on_imgui HUD hook: skip the
+  // whole ImGui frame (backend NewFrames, mouse poll, Render) -- the
+  // ~ toggle runs in WndProc, so the first shown frame still builds
+  if (!imgui_active())
+    return;
 
   // Start the Dear ImGui frame
   ImGui_ImplDX9_NewFrame();
@@ -237,6 +317,7 @@ void reset_post() {
   if (g_imgui_ready && g_dx9_state.last_state == WMTKDX9DeviceState::Ready)
     g_dx9_state.imgui_device_objects_valid =
         ImGui_ImplDX9_CreateDeviceObjects();
+  update_hidpi();
 }
 
 // Best-effort shutdown on DLL_PROCESS_DETACH
@@ -257,6 +338,8 @@ void shutdown() {
 
 bool is_ready() { return g_imgui_ready; }
 
+bool imgui_active() { return g_show_overlay || has_lua_hook("on_imgui"); }
+
 bool device_ready() {
   return g_dx9_state.last_state == WMTKDX9DeviceState::Ready &&
          g_dx9_state.imgui_device_objects_valid;
@@ -265,5 +348,6 @@ bool device_ready() {
 void update_device_state() { update_dx9_imgui_device_state(); }
 
 void update_cursor_policy() { update_imgui_cursor_policy(); }
+void update_dpi() { update_hidpi(); }
 
 } // namespace ui

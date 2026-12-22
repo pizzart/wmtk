@@ -50,17 +50,25 @@ std::atomic<bool> g_reset{false};
 
 // --- LuaJIT sampler callback (VM thread, one small copy per sample)
 
+bool push_raw(const char *name, size_t len, uint32_t samples, int vmstate) {
+  const uint32_t head = g_head.load(std::memory_order_relaxed);
+  const uint32_t tail = g_tail.load(std::memory_order_acquire);
+  if (head - tail >= kRingCap)
+    return false;
+  RawSample &slot = g_ring[head & (kRingCap - 1)];
+  size_t n = len < kNameMax - 1 ? len : kNameMax - 1;
+  std::memcpy(slot.name, name, n);
+  slot.name[n] = '\0';
+  slot.samples = samples;
+  slot.vmstate = static_cast<uint8_t>(vmstate);
+  g_head.store(head + 1, std::memory_order_release);
+  return true;
+}
+
 void profile_cb(void *, lua_State *L, int samples, int vmstate) {
   if (!g_enabled.load(std::memory_order_relaxed))
     return;
-  const uint32_t head = g_head.load(std::memory_order_relaxed);
-  const uint32_t tail = g_tail.load(std::memory_order_acquire);
-  if (head - tail >= kRingCap) {
-    g_dropped.fetch_add(static_cast<uint64_t>(samples > 0 ? samples : 1),
-                        std::memory_order_relaxed);
-    return;
-  }
-  RawSample &slot = g_ring[head & (kRingCap - 1)];
+  char name[kNameMax];
   size_t len = 0;
   const char *s = luaJIT_profile_dumpstack(L, "F", 1, &len);
   size_t n = 0;
@@ -68,18 +76,43 @@ void profile_cb(void *, lua_State *L, int samples, int vmstate) {
     while (len > 0 && static_cast<unsigned char>(s[len - 1]) <= ' ')
       --len;
     n = len < kNameMax - 1 ? len : kNameMax - 1;
-    std::memcpy(slot.name, s, n);
+    std::memcpy(name, s, n);
   }
+  const char v =
+      (vmstate >= 0x20 && vmstate <= 0x7e) ? static_cast<char>(vmstate) : '?';
   if (n == 0) {
-    const char v =
-        (vmstate >= 0x20 && vmstate <= 0x7e) ? static_cast<char>(vmstate) : '?';
-    std::snprintf(slot.name, kNameMax, "[vm:%c]", v);
-    n = std::strlen(slot.name);
+    std::snprintf(name, kNameMax, "[vm:%c]", v);
+    n = std::strlen(name);
   }
-  slot.name[n] = '\0';
-  slot.samples = static_cast<uint32_t>(samples > 0 ? samples : 1);
-  slot.vmstate = static_cast<uint8_t>(vmstate);
-  g_head.store(head + 1, std::memory_order_release);
+  name[n] = '\0';
+  // vmstate is state at first trigger, not at this drain. Only I/N
+  // (interpreter / compiled trace) triggers accrue in top Lua frame.
+  // C/G/J triggers fired while VM was in C call, GC or JIT compile --
+  // or idle in engine C++ between Lua pcalls (vmstate stays C after
+  // Lua returns to host). Those samples belong to bucket, not to next
+  // Lua frame drained into (e.g. per-frame on_frame entry). I/N with
+  // samples > 1: credit 1, extras bucketed.
+  const uint32_t total = static_cast<uint32_t>(samples > 0 ? samples : 1);
+  uint32_t bucket_n = total;
+  if (v == 'I' || v == 'N') {
+    if (!push_raw(name, n, 1, vmstate)) {
+      g_dropped.fetch_add(static_cast<uint64_t>(total),
+                          std::memory_order_relaxed);
+      return;
+    }
+    bucket_n = total - 1;
+  }
+  if (bucket_n > 0) {
+    char extra[32];
+    if (v == 'C')
+      std::snprintf(extra, sizeof(extra), "[C/idle]");
+    else
+      std::snprintf(extra, sizeof(extra), "[accum:%c]", v);
+    if (!push_raw(extra, std::strlen(extra), bucket_n, vmstate)) {
+      g_dropped.fetch_add(static_cast<uint64_t>(bucket_n),
+                          std::memory_order_relaxed);
+    }
+  }
 }
 
 bool pop_raw(RawSample &out) {

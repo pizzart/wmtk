@@ -6,6 +6,7 @@
 
 #include <tlhelp32.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -62,6 +63,20 @@ std::vector<CallbackEntry> g_callbacks;
 int g_next_id = 1;
 bool g_installed = false;
 
+// Cached listener flags for the per-record fast path: check is one
+// relaxed load instead of mutex + mod hook scan per record. Native
+// count mirrors g_callbacks.size() under g_cb_mutex; Lua flag set by
+// refresh_lua_listener() at mod load
+std::atomic<int> g_native_count{0};
+std::atomic<bool> g_lua_listener{false};
+std::atomic<bool> g_any_listener{false};
+
+void update_any_listener() {
+  g_any_listener.store(g_lua_listener.load(std::memory_order_relaxed) ||
+                           g_native_count.load(std::memory_order_relaxed) > 0,
+                       std::memory_order_relaxed);
+}
+
 void suspend_other_threads(std::vector<HANDLE> &held) {
   HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
   if (snap == INVALID_HANDLE_VALUE)
@@ -91,12 +106,9 @@ void resume_threads(std::vector<HANDLE> &held) {
   }
 }
 
-bool has_native_callbacks() {
-  std::lock_guard<std::mutex> lock(g_cb_mutex);
-  return !g_callbacks.empty();
-}
-
 void dispatch_callbacks(int slot, int action, int held, float value) {
+  if (g_native_count.load(std::memory_order_relaxed) == 0)
+    return;
   std::vector<void (*)(int, int, int, float)> fns;
   {
     std::lock_guard<std::mutex> lock(g_cb_mutex);
@@ -113,9 +125,6 @@ void dispatch_callbacks(int slot, int action, int held, float value) {
 void action_event_cb(uint32_t record) {
   if (record < 0x10000)
     return;
-  const bool lua_hook = has_lua_hook("on_action");
-  if (!lua_hook && !has_native_callbacks())
-    return;
   uint8_t pressed = 0;
   uint8_t released = 0;
   if (!mem_read<uint8_t>(record + 0x31, pressed) ||
@@ -123,6 +132,9 @@ void action_event_cb(uint32_t record) {
     return;
   if (pressed == 0 && released == 0)
     return;
+  if (!g_any_listener.load(std::memory_order_relaxed))
+    return;
+  const bool lua_hook = g_lua_listener.load(std::memory_order_relaxed);
   uint32_t slot = 0;
   uint32_t action = 0;
   uint8_t held = 0;
@@ -187,21 +199,41 @@ bool install() {
 int add_callback(void (*fn)(int slot, int action, int held, float value)) {
   if (fn == nullptr)
     return 0;
-  std::lock_guard<std::mutex> lock(g_cb_mutex);
-  const int id = g_next_id++;
-  g_callbacks.push_back({id, fn});
+  int id = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_cb_mutex);
+    id = g_next_id++;
+    g_callbacks.push_back({id, fn});
+    g_native_count.store(static_cast<int>(g_callbacks.size()),
+                         std::memory_order_relaxed);
+  }
+  update_any_listener();
   return id;
 }
 
 bool remove_callback(int id) {
-  std::lock_guard<std::mutex> lock(g_cb_mutex);
-  for (auto it = g_callbacks.begin(); it != g_callbacks.end(); ++it) {
-    if (it->id == id) {
-      g_callbacks.erase(it);
-      return true;
+  bool removed = false;
+  {
+    std::lock_guard<std::mutex> lock(g_cb_mutex);
+    for (auto it = g_callbacks.begin(); it != g_callbacks.end(); ++it) {
+      if (it->id == id) {
+        g_callbacks.erase(it);
+        removed = true;
+        break;
+      }
     }
+    if (removed)
+      g_native_count.store(static_cast<int>(g_callbacks.size()),
+                           std::memory_order_relaxed);
   }
-  return false;
+  if (removed)
+    update_any_listener();
+  return removed;
+}
+
+void refresh_lua_listener() {
+  g_lua_listener.store(has_lua_hook("on_action"), std::memory_order_relaxed);
+  update_any_listener();
 }
 
 } // namespace action_api

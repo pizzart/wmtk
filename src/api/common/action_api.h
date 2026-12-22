@@ -14,4 +14,8 @@ bool install();
 int add_callback(void (*fn)(int slot, int action, int held, float value));
 bool remove_callback(int id);
 
+// Recompute cached Lua on_action listener flag (called after mod load
+// registers hooks); native listener state tracked in add/remove
+void refresh_lua_listener();
+
 } // namespace action_api

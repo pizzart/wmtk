@@ -94,6 +94,14 @@ struct CellSpec {
   Type type = Type::I32;
 };
 
+struct Inject;
+
+struct BridgeCtx {
+  Inject *inj;
+  uint32_t *snap;
+  uint32_t *meta;
+};
+
 struct Inject {
   // Profiler counters first: 8-byte aligned for Interlocked*64 on i386
   alignas(8) int64_t prof_calls = 0;
@@ -122,7 +130,22 @@ struct Inject {
   int stack_bytes = 0; // callee-cleanup amount for EXIT at head
   vector<CellSpec> cells;
   sol::function fn;
+  bool fn_valid =
+      false;       // cached fn.valid() at install (per-call probe otherwise)
+  int fn_ref = -1; // registry ref for raw lua_pcall fast path (-1 = sol call)
+  // Lua ctx userdata pool: one slot per nesting depth, reused across
+  // calls (make_object alloc + GC per bridge call otherwise). Lua
+  // callbacks run on the main thread only, so depth below is race-free
+  struct CtxSlot {
+    BridgeCtx bc;
+    sol::object obj;
+  };
+  vector<std::unique_ptr<CtxSlot>> ctx_pool;
+  int ctx_depth = 0;
   string handler;
+  // Resolved at install (bridge would otherwise hash-lookup per call);
+  // plain field: install validates handler exists before publishing
+  WmtkHookHandler handler_fn = nullptr;
   sol::table params;
 };
 
@@ -139,6 +162,37 @@ std::unordered_map<string, WmtkHookHandler> g_handlers;
 std::map<string, std::unique_ptr<uint8_t[]>> g_blocks;
 vector<void *> g_allocs;
 int g_next_id = 1;
+
+// Id-indexed Inject* array for lock-free bridge lookup (ids sequential
+// from 1). Grown under g_injects_mutex (unique) at install; old arrays
+// leaked on growth so in-flight readers keep a valid snapshot. Slots
+// are never cleared (injects are never removed)
+std::atomic<std::atomic<Inject *> *> g_inject_by_id{nullptr};
+std::atomic<size_t> g_inject_by_id_cap{0};
+
+// Caller holds g_injects_mutex unique
+void publish_inject_locked(Inject *inj) {
+  if (inj == nullptr || inj->id <= 0)
+    return;
+  const size_t need = static_cast<size_t>(inj->id);
+  size_t cap = g_inject_by_id_cap.load(std::memory_order_relaxed);
+  if (need > cap) {
+    size_t ncap = cap != 0 ? cap : 256;
+    while (ncap < need)
+      ncap *= 2;
+    auto *narr = new std::atomic<Inject *>[ncap]();
+    if (auto *oarr = g_inject_by_id.load(std::memory_order_relaxed))
+      for (size_t i = 0; i < cap; ++i)
+        narr[i].store(oarr[i].load(std::memory_order_relaxed),
+                      std::memory_order_relaxed);
+    g_inject_by_id_cap.store(ncap, std::memory_order_relaxed);
+    g_inject_by_id.store(narr, std::memory_order_release);
+    cap = ncap;
+  }
+  auto *arr = g_inject_by_id.load(std::memory_order_relaxed);
+  if (arr != nullptr && need <= cap)
+    arr[need - 1].store(inj, std::memory_order_release);
+}
 
 // --- Profiler timing -------------------------------------------------------
 // RAII scope in mixin_bridge: QPC around the whole bridge body (lookup is
@@ -493,12 +547,6 @@ bool parse_stack_ref(const string &s, bool &is_ebp, int64_t &off) {
   return false;
 }
 
-struct BridgeCtx {
-  Inject *inj;
-  uint32_t *snap;
-  uint32_t *meta;
-};
-
 uintptr_t orig_esp_of(const BridgeCtx &b) { return b.meta[kMetaOrigEsp]; }
 
 uintptr_t cell_addr(const BridgeCtx &b, const CellSpec &c) {
@@ -705,11 +753,11 @@ const UnwindSnap *unwind_find_snap(uint32_t func, uint32_t cur_esp) {
 }
 
 struct MixinCtx {
-  BridgeCtx b;
+  BridgeCtx *b; // into Inject::CtxSlot (stable, pool-owned)
 };
 
 sol::object ctx_index(MixinCtx &self, const string &key) {
-  BridgeCtx &b = self.b;
+  BridgeCtx &b = *self.b;
   sol::state_view lua = theLua();
   if (key == "this")
     return sol::make_object(lua, static_cast<double>(b.snap[kSnapEcx]));
@@ -739,11 +787,11 @@ sol::object ctx_index(MixinCtx &self, const string &key) {
 }
 
 void ctx_new_index(MixinCtx &self, const string &key, const sol::object &v) {
-  (void)write_named(self.b, key, v);
+  (void)write_named(*self.b, key, v);
 }
 
 void ctx_cancel(MixinCtx &self, sol::optional<double> v) {
-  BridgeCtx &b = self.b;
+  BridgeCtx &b = *self.b;
   if (b.inj->mode == Mode::Addr) {
     SPDLOG_ERROR(
         "wmtk.mixin: cancel only valid at head/return/call/inst hooks");
@@ -777,7 +825,7 @@ void ctx_cancel(MixinCtx &self, sol::optional<double> v) {
 
 void ctx_exit(MixinCtx &self, const sol::object &target,
               sol::optional<double> v) {
-  BridgeCtx &b = self.b;
+  BridgeCtx &b = *self.b;
   if (!target.valid()) {
     if (b.inj->mode == Mode::Head || b.inj->mode == Mode::Return) {
       ctx_cancel(self, v);
@@ -800,7 +848,7 @@ void ctx_exit(MixinCtx &self, const sol::object &target,
 }
 
 void ctx_flow(MixinCtx &self, const sol::object &opts) {
-  BridgeCtx &b = self.b;
+  BridgeCtx &b = *self.b;
   bool has_addr = false, has_ret = false;
   sol::object addr_o, ret_o;
   if (opts.valid()) {
@@ -883,12 +931,105 @@ void ctx_jump(MixinCtx &self, const sol::object &target,
   }
   if (off.has_value())
     t += static_cast<uintptr_t>(static_cast<int64_t>(off.value()));
-  self.b.meta[kMetaAction] = WMTK_ACT_JUMP;
-  self.b.meta[kMetaTarget] = static_cast<uint32_t>(t);
+  self.b->meta[kMetaAction] = WMTK_ACT_JUMP;
+  self.b->meta[kMetaTarget] = static_cast<uint32_t>(t);
 }
 
 void ctx_set(MixinCtx &self, const string &name, const sol::object &v) {
-  (void)write_named(self.b, name, v);
+  (void)write_named(*self.b, name, v);
+}
+
+// --- Raw ctx __index/__new_index -------------------------------------------
+// Bypass sol usertype dispatch (per-access object/string conversions) on
+// the hot field path. Method names and unknown keys delegate to the
+// original sol __index (saved at register_all) so bound methods and
+// shadowing semantics stay identical
+int g_ctx_orig_index_ref = 0;
+
+// lua_pcall msgh for raw callback path: error object -> traceback string
+int ctx_traceback_msgh(lua_State *L) {
+  const char *msg = lua_tostring(L, 1);
+  luaL_traceback(L, L, msg != nullptr ? msg : "(error object)", 1);
+  return 1;
+}
+
+int ctx_index_delegate(lua_State *L) {
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_ctx_orig_index_ref);
+  lua_pushvalue(L, 1);
+  lua_pushvalue(L, 2);
+  if (lua_pcall(L, 2, 1, 0) != 0) {
+    lua_pop(L, 1);
+    lua_pushnil(L);
+  }
+  return 1;
+}
+
+int ctx_index_raw(lua_State *L) {
+  // sol stores usertype values after an alignment prefix inside the
+  // userdata: lua_touserdata points at the prefix, not the object --
+  // extract through sol (crash-verified with host soltest)
+  auto *self = sol::stack::get<MixinCtx *>(L, 1);
+  const char *key = lua_tostring(L, 2);
+  if (self == nullptr || self->b == nullptr || key == nullptr) {
+    lua_pushnil(L);
+    return 1;
+  }
+  BridgeCtx &b = *self->b;
+  // method names shadow cells (sol usertype order): delegate
+  if (std::strcmp(key, "cancel") == 0 || std::strcmp(key, "exit") == 0 ||
+      std::strcmp(key, "jump") == 0 || std::strcmp(key, "set") == 0 ||
+      std::strcmp(key, "flow") == 0)
+    return ctx_index_delegate(L);
+  if (std::strcmp(key, "this") == 0) {
+    lua_pushnumber(L, b.snap[kSnapEcx]);
+    return 1;
+  }
+  if (std::strcmp(key, "return_addr") == 0) {
+    if (b.inj->mode == Mode::Call || b.inj->mode == Mode::Inst) {
+      lua_pushnumber(L, static_cast<double>(b.inj->cont));
+    } else {
+      uint32_t ra = 0;
+      mem_read<uint32_t>(orig_esp_of(b), ra);
+      lua_pushnumber(L, ra);
+    }
+    return 1;
+  }
+  if (std::strcmp(key, "shift") == 0 &&
+      (b.inj->mode == Mode::Call || b.inj->mode == Mode::Inst)) {
+    lua_pushstring(L, b.inj->call_after ? "after" : "before");
+    return 1;
+  }
+  if (std::strcmp(key, "call_target") == 0 && b.inj->mode == Mode::Call) {
+    lua_pushnumber(L, static_cast<double>(b.inj->call_target));
+    return 1;
+  }
+  if (std::strcmp(key, "call_nth") == 0 && b.inj->mode == Mode::Call) {
+    lua_pushnumber(L, b.inj->call_nth);
+    return 1;
+  }
+  if (std::strcmp(key, "ret") == 0) {
+    lua_pushnumber(L, get_ret_value(b));
+    return 1;
+  }
+  if (std::strcmp(key, "params") == 0 && b.inj->params.valid()) {
+    b.inj->params.push();
+    return 1;
+  }
+  const CellSpec *c = find_cell(*b.inj, key);
+  if (c == nullptr)
+    return ctx_index_delegate(L);
+  lua_pushnumber(L, read_typed(cell_addr(b, *c), c->type));
+  return 1;
+}
+
+int ctx_new_index_raw(lua_State *L) {
+  auto *self = sol::stack::get<MixinCtx *>(L, 1);
+  const char *key = lua_tostring(L, 2);
+  if (self != nullptr && self->b != nullptr && key != nullptr) {
+    sol::object v(L, 3);
+    (void)write_named(*self->b, key, v);
+  }
+  return 0;
 }
 
 // --- trampoline builder -------------------------------------------------
@@ -1224,7 +1365,11 @@ extern "C" int mixin_bridge(int id, uint32_t *snap) {
   // Meta block lives on the caller's stack (snap+32): initialize it before
   // anything else, including the thread guard below - the cave reads the
   // action unconditionally after we return
-  g_bridge_activity_ms = GetTickCount64();
+  // Watchdog heartbeat sampled per-thread every 64th call (4s staleness
+  // window in watchdog dwarfs the sampling lag at normal bridge rates)
+  static thread_local uint32_t bridge_calls = 0;
+  if ((++bridge_calls & 63) == 0)
+    g_bridge_activity_ms.store(GetTickCount64(), std::memory_order_relaxed);
   uint32_t *meta = snap + 8;
   meta[kMetaAction] = WMTK_ACT_PASS;
   meta[kMetaTarget] = 0;
@@ -1235,7 +1380,15 @@ extern "C" int mixin_bridge(int id, uint32_t *snap) {
   meta[kMetaOrigEsp] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(snap) +
                                              32 + kMetaBytes);
   Inject *inj = nullptr;
-  {
+  if (id > 0) {
+    if (auto *arr = g_inject_by_id.load(std::memory_order_acquire)) {
+      if (static_cast<size_t>(id) <=
+          g_inject_by_id_cap.load(std::memory_order_relaxed))
+        inj = arr[id - 1].load(std::memory_order_acquire);
+    }
+  }
+  if (inj == nullptr) {
+    // fallback: id-index miss (growth race) -- locked scan
     std::shared_lock lock(g_injects_mutex);
     for (auto &cand : g_injects)
       if (cand->id == id)
@@ -1275,9 +1428,13 @@ extern "C" int mixin_bridge(int id, uint32_t *snap) {
   }
 
   if (!inj->handler.empty()) {
-    auto it = g_handlers.find(inj->handler);
-    if (it == g_handlers.end())
-      return 0;
+    WmtkHookHandler handler_fn = inj->handler_fn;
+    if (handler_fn == nullptr) {
+      const auto it = g_handlers.find(inj->handler);
+      if (it == g_handlers.end())
+        return 0;
+      handler_fn = it->second;
+    }
     WmtkHookCtx hc{};
     hc.eax = snap[kSnapEax];
     hc.ecx = snap[kSnapEcx];
@@ -1301,7 +1458,7 @@ extern "C" int mixin_bridge(int id, uint32_t *snap) {
       mem_read<uint32_t>(hc.orig_esp, hc.return_addr);
     hc.action = WMTK_ACT_PASS;
     hc.user = inj;
-    it->second(&hc);
+    handler_fn(&hc);
     snap[kSnapEax] = hc.eax;
     snap[kSnapEcx] = hc.ecx;
     snap[kSnapEdx] = hc.edx;
@@ -1318,15 +1475,48 @@ extern "C" int mixin_bridge(int id, uint32_t *snap) {
     return 0;
   }
 
-  if (!inj->fn.valid())
+  if (!inj->fn_valid)
     return 0;
-  BridgeCtx bc{inj, snap, meta};
   sol::state_view lua = theLua();
-  auto result = inj->fn(sol::make_object(lua, MixinCtx{bc}));
-  if (!result.valid()) {
-    sol::error err = result;
-    SPDLOG_ERROR("wmtk.mixin: callback failed: {}", err.what());
-    meta[kMetaAction] = WMTK_ACT_PASS;
+  // Reuse per-depth ctx userdata from the inject pool (main thread
+  // only reaches here); slot bc refreshed per call
+  const int depth = inj->ctx_depth;
+  if (depth >= static_cast<int>(inj->ctx_pool.size())) {
+    auto slot = std::make_unique<Inject::CtxSlot>();
+    Inject::CtxSlot *raw = slot.get();
+    raw->bc = BridgeCtx{inj, snap, meta};
+    raw->obj = sol::make_object(lua, MixinCtx{&raw->bc});
+    inj->ctx_pool.push_back(std::move(slot));
+  }
+  Inject::CtxSlot &slot = *inj->ctx_pool[static_cast<size_t>(depth)];
+  slot.bc = BridgeCtx{inj, snap, meta};
+  struct CtxDepthGuard {
+    Inject *inj;
+    explicit CtxDepthGuard(Inject *i) : inj(i) { inj->ctx_depth++; }
+    ~CtxDepthGuard() { inj->ctx_depth--; }
+  } depth_guard(inj);
+  if (inj->fn_ref >= 0) {
+    // Raw pcall path: bypasses sol protected-function call machinery
+    lua_State *L = lua.lua_state();
+    const int base = lua_gettop(L);
+    lua_pushcfunction(L, &ctx_traceback_msgh);
+    const int msgh = lua_gettop(L);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, inj->fn_ref);
+    slot.obj.push();
+    if (lua_pcall(L, 1, 0, msgh) != 0) {
+      const char *err = lua_tostring(L, -1);
+      SPDLOG_ERROR("wmtk.mixin: callback failed: {}",
+                   err != nullptr ? err : "?");
+      meta[kMetaAction] = WMTK_ACT_PASS;
+    }
+    lua_settop(L, base);
+  } else {
+    auto result = inj->fn(slot.obj);
+    if (!result.valid()) {
+      sol::error err = result;
+      SPDLOG_ERROR("wmtk.mixin: callback failed: {}", err.what());
+      meta[kMetaAction] = WMTK_ACT_PASS;
+    }
   }
   return 0;
 }
@@ -2444,6 +2634,7 @@ void ensure_unwind_head_capture(uintptr_t func_rt, int cleanup_bytes) {
   {
     std::unique_lock lock(g_injects_mutex);
     g_injects.push_back(std::make_unique<Inject>(std::move(h)));
+    publish_inject_locked(g_injects.back().get());
   }
   string patch =
       patch_asm::encode_jmp(func_rt, cave) + string(full - 5, '\x90');
@@ -2464,6 +2655,7 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
   Inject inj;
   inj.id = g_next_id;
   inj.fn = fn;
+  inj.fn_valid = fn.valid();
   inj.handler = handler;
   inj.params = params;
 
@@ -2927,8 +3119,12 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
     throw sol::error("mixin: spec.exit/exit_off removed, pass addr to "
                      "ctx:exit(addr[, value])");
 
-  if (!handler.empty() && g_handlers.count(handler) == 0)
-    throw sol::error("mixin: unknown C handler '" + handler + "'");
+  if (!handler.empty()) {
+    const auto hit = g_handlers.find(handler);
+    if (hit == g_handlers.end())
+      throw sol::error("mixin: unknown C handler '" + handler + "'");
+    inj.handler_fn = hit->second;
+  }
 
   if (inj.unwind) {
     void *buf = alloc_mem(32);
@@ -2972,11 +3168,18 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
   if (!patch_asm::protect_write(cave, code.data(), code.size()))
     throw sol::error("mixin: cave write failed");
 
+  if (inj.fn_valid) {
+    lua_State *L = theLua().lua_state();
+    inj.fn.push();
+    inj.fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  }
+
   Inject *stored_ptr = nullptr;
   {
     std::unique_lock lock(g_injects_mutex);
     g_injects.push_back(std::make_unique<Inject>(std::move(inj)));
     stored_ptr = g_injects.back().get();
+    publish_inject_locked(stored_ptr);
   }
   Inject &stored = *stored_ptr;
   string patch =
@@ -3304,13 +3507,21 @@ sol::object call_impl(sol::this_state ts, sol::variadic_args args,
 }
 
 void *state_block_impl(const char *name, size_t size) {
+  // Per-thread last-hit memo: blocks are process-lifetime, callers
+  // re-resolve the same block constantly (keyed std::map walk otherwise)
+  static thread_local string last_name;
+  static thread_local void *last_ptr = nullptr;
+  if (last_ptr != nullptr && last_name == name)
+    return last_ptr;
   auto it = g_blocks.find(name);
   if (it == g_blocks.end()) {
     auto blk = std::make_unique<uint8_t[]>(size);
     std::memset(blk.get(), 0, size);
     it = g_blocks.emplace(name, std::move(blk)).first;
   }
-  return it->second.get();
+  last_name = name;
+  last_ptr = it->second.get();
+  return last_ptr;
 }
 
 } // namespace
@@ -3341,6 +3552,25 @@ void register_all(sol::state &lua) {
       "wmtk.mixin.ctx", sol::meta_function::index, &ctx_index,
       sol::meta_function::new_index, &ctx_new_index, "cancel", &ctx_cancel,
       "exit", &ctx_exit, "jump", &ctx_jump, "set", &ctx_set, "flow", &ctx_flow);
+
+  // Swap in raw ctx index/new_index (hot field path); save original sol
+  // __index for method/unknown delegation
+  {
+    lua_State *L = lua.lua_state();
+    const int top = lua_gettop(L);
+    sol::make_object(lua, MixinCtx{nullptr}).push();
+    if (lua_getmetatable(L, -1) != 0) {
+      lua_pushstring(L, "__index");
+      lua_rawget(L, -2);
+      g_ctx_orig_index_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+      lua_pushcfunction(L, &ctx_index_raw);
+      lua_setfield(L, -2, "__index");
+      lua_pushcfunction(L, &ctx_new_index_raw);
+      lua_setfield(L, -2, "__new_index");
+      lua_pop(L, 1); // metatable
+    }
+    lua_settop(L, top);
+  }
 
   sol::table mx = lua.create_table();
   // Install a hook. spec.at: head(default)|return|addr|call|inst
@@ -3596,17 +3826,12 @@ bool api_copy_mem(uintptr_t addr, void *buf, size_t size, bool write) {
   size_t done = 0;
   while (done < size) {
     const uintptr_t cur = addr + done;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(ptr_at<const void>(cur), &mbi, sizeof(mbi)) == 0)
-      return false;
-    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-      return false;
-    const uintptr_t region_end = addr_of(mbi.BaseAddress) + mbi.RegionSize;
-    if (region_end <= cur)
+    const size_t avail = detail::region_avail(cur, write);
+    if (avail == 0)
       return false;
     size_t chunk = size - done;
-    if (chunk > region_end - cur)
-      chunk = static_cast<size_t>(region_end - cur);
+    if (chunk > avail)
+      chunk = avail;
     if (write)
       std::memcpy(ptr_at<void>(cur), bytes + done, chunk);
     else

@@ -70,7 +70,9 @@ static void lua_frame_tick(double dt) {
   call_lua("on_frame", dt);
   wmtk_bind::tick_deferred(theLua());
   game_api::tick_teleport();
-  {
+  // FPU snapshot diagnostic sampled every 16th frame (was per-frame)
+  static uint32_t fpu_sample_ctr = 0;
+  if ((++fpu_sample_ctr & 15) == 0) {
     static uint16_t last_cw = 0x027f;
     static uint16_t last_top = 0;
     static uint32_t last_mx = 0x1f80;
@@ -95,7 +97,9 @@ static void lua_frame_tick(double dt) {
   }
 
   // Drain observed TSC commands (capped per frame) into the log + on_command
-  // hook
+  // hook; refresh producer gate so the hook stops queuing when unused
+  wmtk_hooks::set_tsc_consumer(g_log_tsc_commands ||
+                               has_lua_hook("on_command"));
   string cmd;
   for (int i = 0; i < 256 && wmtk_hooks::pop_tsc_command(cmd); ++i) {
     if (g_log_tsc_commands)
@@ -144,8 +148,12 @@ bool wmtk_handle_wndproc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
   ui::update_cursor_policy();
 
+  if (msg == WM_DPICHANGED || msg == WM_SIZE)
+    ui::update_dpi();
+
   if (g_show_overlay && msg == WM_SETCURSOR) {
-    SetCursor(LoadCursor(nullptr, IDC_ARROW));
+    static HCURSOR arrow = LoadCursor(nullptr, IDC_ARROW);
+    SetCursor(arrow);
     return true;
   }
 
@@ -153,8 +161,12 @@ bool wmtk_handle_wndproc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
   // it ourselves below when capturing/consuming - returning true here
   // unconditionally starved the game of mouse messages (mouse look is
   // message/GetCursorPos-driven in this engine, keyboard is DI-polled)
-  const bool gui_handled =
-      ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam);
+  // Feed ImGui only when frames are being built (overlay/HUD hook):
+  // queued events are consumed per NewFrame, feeding while hidden
+  // would grow the event queue unbounded. ~ toggle below still works
+  bool gui_handled = false;
+  if (ui::imgui_active())
+    gui_handled = ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam);
 
   ImGuiIO &io = ImGui::GetIO();
   if (!io.WantTextInput) {

@@ -17,7 +17,12 @@ void reset_post();
 void shutdown();
 bool is_ready();
 bool device_ready();
+// True when an ImGui frame must be built this Present: overlay shown or
+// a mod registered on_imgui. Gates frame build + Win32 WndProc feed
+// (feeding without frames would grow the ImGui event queue unbounded)
+bool imgui_active();
 void update_device_state();
 void update_cursor_policy();
+void update_dpi();
 
 } // namespace ui

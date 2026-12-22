@@ -167,6 +167,16 @@ void tick_deferred(sol::state &lua) {
   if (g_deferred.empty())
     return;
   const double now = steady_now();
+  // Skip coroutine table lookups entirely when nothing is due
+  bool any_due = false;
+  for (const DeferredCo &dc : g_deferred) {
+    if (dc.resume_at <= now) {
+      any_due = true;
+      break;
+    }
+  }
+  if (!any_due)
+    return;
   sol::protected_function resume = lua["coroutine"]["resume"];
   sol::protected_function status = lua["coroutine"]["status"];
 

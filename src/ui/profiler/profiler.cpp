@@ -69,26 +69,36 @@ void sampler_loop() {
   auto next_due = std::chrono::steady_clock::now();
 
   for (;;) {
-    std::this_thread::sleep_for(25ms);
     const bool active = g_visible && g_show_overlay;
     if (!active) {
       prev.clear();
       have_prev_frames = false;
       lua_rebase = true;
+      std::this_thread::sleep_for(100ms);
       continue;
     }
     const auto now = std::chrono::steady_clock::now();
-    if (now < next_due)
+    if (now < next_due) {
+      auto wait = next_due - now;
+      if (wait > 100ms)
+        wait = 100ms;
+      std::this_thread::sleep_for(wait);
       continue;
+    }
     next_due = now + 200ms;
 
     const uint64_t frames = g_frame_no.load(std::memory_order_relaxed);
     const uint64_t d_frames =
         have_prev_frames && frames >= prev_frames ? frames - prev_frames : 0;
 
-    // Lua profiler: drain ring + aggregate + publish on this worker thread
-    lua_profiler::sample_tick(frames, lua_rebase);
-    lua_rebase = false;
+    // Lua profiler: drain ring + aggregate + publish on this worker
+    // thread; skipped (stale snapshot kept) while Lua profiling is off
+    if (lua_profiler::enabled()) {
+      lua_profiler::sample_tick(frames, lua_rebase);
+      lua_rebase = false;
+    } else {
+      lua_rebase = true;
+    }
 
     Published pub;
     pub.frame_no = frames;
@@ -217,7 +227,8 @@ void draw_lua_tab() {
 
   const ImGuiTableFlags flags =
       ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter |
-      ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable;
+      ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable |
+      ImGuiTableFlags_Sortable | ImGuiTableFlags_SortTristate;
   if (ImGui::BeginTable("##LuaProfiles", 6, flags)) {
     ImGui::TableSetupColumn("Function", ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableSetupColumn("Samples", ImGuiTableColumnFlags_WidthFixed, 72.0f);
@@ -232,8 +243,67 @@ void draw_lua_tab() {
                         "sampler interval (200ms), EMA-smoothed",
                         lua_profiler::kSampleIntervalMs);
 
-    int shown = 0;
+    std::vector<const lua_profiler::FuncProfile *> sorted;
+    sorted.reserve(snap.rows.size());
     for (const auto &r : snap.rows) {
+      if (g_lua_state.filter[0] != '\0' &&
+          r.name.find(g_lua_state.filter) == std::string::npos)
+        continue;
+      sorted.push_back(&r);
+    }
+    if (ImGuiTableSortSpecs *sorts = ImGui::TableGetSortSpecs()) {
+      if (sorts->SpecsCount > 0) {
+        const ImGuiTableColumnSortSpecs *s = &sorts->Specs[0];
+        const bool asc = s->SortDirection == ImGuiSortDirection_Ascending;
+        const uint64_t share_total = snap.total_samples;
+        std::sort(
+            sorted.begin(), sorted.end(),
+            [s, asc, share_total](const lua_profiler::FuncProfile *a,
+                                  const lua_profiler::FuncProfile *b) {
+              int cmp = 0;
+              switch (s->ColumnIndex) {
+              case 0:
+                cmp = a->name.compare(b->name);
+                break;
+              case 1:
+                cmp = a->samples == b->samples
+                          ? 0
+                          : (a->samples < b->samples ? -1 : 1);
+                break;
+              case 2:
+                if (share_total != 0) {
+                  const double sa = 100.0 * static_cast<double>(a->samples) /
+                                    static_cast<double>(share_total);
+                  const double sb = 100.0 * static_cast<double>(b->samples) /
+                                    static_cast<double>(share_total);
+                  cmp = sa == sb ? 0 : (sa < sb ? -1 : 1);
+                }
+                break;
+              case 3:
+                cmp = a->samples == b->samples
+                          ? 0
+                          : (a->samples < b->samples ? -1 : 1);
+                break;
+              case 4:
+                cmp = a->samples_per_frame == b->samples_per_frame
+                          ? 0
+                          : (a->samples_per_frame < b->samples_per_frame ? -1
+                                                                         : 1);
+                break;
+              case 5:
+                cmp = a->ms_per_frame == b->ms_per_frame
+                          ? 0
+                          : (a->ms_per_frame < b->ms_per_frame ? -1 : 1);
+                break;
+              }
+              return asc ? cmp < 0 : cmp > 0;
+            });
+      }
+    }
+
+    int shown = 0;
+    for (const auto rp : sorted) {
+      const auto &r = *rp;
       if (g_lua_state.filter[0] != '\0' &&
           r.name.find(g_lua_state.filter) == std::string::npos)
         continue;
@@ -318,7 +388,8 @@ void draw_mixin_tab() {
 
   const ImGuiTableFlags flags =
       ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter |
-      ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable;
+      ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable |
+      ImGuiTableFlags_Sortable | ImGuiTableFlags_SortTristate;
   if (ImGui::BeginTable("##MixinProfiles", 12, flags)) {
     ImGui::TableSetupColumn("Inject", ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableSetupColumn("Mode", ImGuiTableColumnFlags_WidthFixed, 52.0f);
@@ -338,8 +409,100 @@ void draw_mixin_tab() {
       ImGui::SetTooltip("Calls/f and Time/f: per-frame averages over the "
                         "sampler interval (200ms), EMA-smoothed");
 
-    int shown = 0;
+    std::vector<const SampleRow *> sorted;
+    sorted.reserve(pub.rows.size());
     for (const auto &row : pub.rows) {
+      const auto &r = row.prof;
+      if (g_mixin_state.hide_zero && r.calls == 0 && r.passthrough == 0)
+        continue;
+      if (g_mixin_state.filter[0] != '\0' &&
+          r.label.find(g_mixin_state.filter) == std::string::npos &&
+          r.handler.find(g_mixin_state.filter) == std::string::npos)
+        continue;
+      sorted.push_back(&row);
+    }
+    if (ImGuiTableSortSpecs *sorts = ImGui::TableGetSortSpecs()) {
+      if (sorts->SpecsCount > 0) {
+        const ImGuiTableColumnSortSpecs *s = &sorts->Specs[0];
+        const bool asc = s->SortDirection == ImGuiSortDirection_Ascending;
+        std::sort(
+            sorted.begin(), sorted.end(),
+            [s, asc](const SampleRow *a, const SampleRow *b) {
+              int cmp = 0;
+              switch (s->ColumnIndex) {
+              case 0:
+                cmp = a->prof.label.compare(b->prof.label);
+                break;
+              case 1:
+                cmp = a->prof.mode == b->prof.mode
+                          ? 0
+                          : (a->prof.mode < b->prof.mode ? -1 : 1);
+                break;
+              case 2:
+                cmp = a->prof.handler.compare(b->prof.handler);
+                break;
+              case 3:
+                cmp = a->prof.site == b->prof.site
+                          ? 0
+                          : (a->prof.site < b->prof.site ? -1 : 1);
+                break;
+              case 4:
+                cmp = a->prof.calls == b->prof.calls
+                          ? 0
+                          : (a->prof.calls < b->prof.calls ? -1 : 1);
+                break;
+              case 5:
+                cmp = a->calls_per_frame == b->calls_per_frame
+                          ? 0
+                          : (a->calls_per_frame < b->calls_per_frame ? -1 : 1);
+                break;
+              case 6:
+                cmp =
+                    a->prof.passthrough == b->prof.passthrough
+                        ? 0
+                        : (a->prof.passthrough < b->prof.passthrough ? -1 : 1);
+                break;
+              case 7:
+                cmp = a->prof.total_ns == b->prof.total_ns
+                          ? 0
+                          : (a->prof.total_ns < b->prof.total_ns ? -1 : 1);
+                break;
+              case 8:
+                cmp = a->ns_per_frame == b->ns_per_frame
+                          ? 0
+                          : (a->ns_per_frame < b->ns_per_frame ? -1 : 1);
+                break;
+              case 9: {
+                double avga =
+                    a->prof.calls
+                        ? static_cast<double>(a->prof.total_ns) / a->prof.calls
+                        : 0.0;
+                double avgb =
+                    b->prof.calls
+                        ? static_cast<double>(b->prof.total_ns) / b->prof.calls
+                        : 0.0;
+                cmp = avga == avgb ? 0 : (avga < avgb ? -1 : 1);
+                break;
+              }
+              case 10:
+                cmp = a->prof.max_ns == b->prof.max_ns
+                          ? 0
+                          : (a->prof.max_ns < b->prof.max_ns ? -1 : 1);
+                break;
+              case 11:
+                cmp = a->prof.last_ns == b->prof.last_ns
+                          ? 0
+                          : (a->prof.last_ns < b->prof.last_ns ? -1 : 1);
+                break;
+              }
+              return asc ? cmp < 0 : cmp > 0;
+            });
+      }
+    }
+
+    int shown = 0;
+    for (const auto rp : sorted) {
+      const auto &row = *rp;
       const auto &r = row.prof;
       if (g_mixin_state.hide_zero && r.calls == 0 && r.passthrough == 0)
         continue;
@@ -412,8 +575,12 @@ void draw_mixin_tab() {
 } // namespace
 
 void tick_frame() {
-  static std::once_flag started;
-  std::call_once(started, []() { std::thread(sampler_loop).detach(); });
+  // Called only from ui::frame on the Present (main) thread
+  static bool started = false;
+  if (!started) {
+    started = true;
+    std::thread(sampler_loop).detach();
+  }
   g_frame_no.fetch_add(1, std::memory_order_relaxed);
 
   // Enable profiling only while the window is visible and the overlay open;
