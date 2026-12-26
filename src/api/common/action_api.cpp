@@ -148,7 +148,8 @@ void action_event_cb(uint32_t record) {
   dispatch_callbacks(static_cast<int>(slot), static_cast<int>(action), held_i,
                      value);
   if (lua_hook)
-    call_lua("on_action", slot, action, held != 0, static_cast<double>(value));
+    call_lua(HookId::Action, slot, action, held != 0,
+             static_cast<double>(value));
 }
 
 } // namespace
@@ -232,7 +233,7 @@ bool remove_callback(int id) {
 }
 
 void refresh_lua_listener() {
-  g_lua_listener.store(has_lua_hook("on_action"), std::memory_order_relaxed);
+  g_lua_listener.store(has_lua_hook(HookId::Action), std::memory_order_relaxed);
   update_any_listener();
 }
 

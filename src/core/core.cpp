@@ -67,7 +67,7 @@ void init() {
 static void lua_frame_tick(double dt) {
   if (!mod_runtime::scripts_loaded())
     return;
-  call_lua("on_frame", dt);
+  call_lua(HookId::Frame, dt);
   wmtk_bind::tick_deferred(theLua());
   game_api::tick_teleport();
   // FPU snapshot diagnostic sampled every 16th frame (was per-frame)
@@ -99,12 +99,12 @@ static void lua_frame_tick(double dt) {
   // Drain observed TSC commands (capped per frame) into the log + on_command
   // hook; refresh producer gate so the hook stops queuing when unused
   wmtk_hooks::set_tsc_consumer(g_log_tsc_commands ||
-                               has_lua_hook("on_command"));
+                               has_lua_hook(HookId::Command));
   string cmd;
   for (int i = 0; i < 256 && wmtk_hooks::pop_tsc_command(cmd); ++i) {
     if (g_log_tsc_commands)
       SPDLOG_INFO("tsc> {}", cmd);
-    call_lua("on_command", cmd.c_str());
+    call_lua(HookId::Command, cmd.c_str());
   }
 }
 

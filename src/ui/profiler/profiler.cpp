@@ -28,6 +28,7 @@ namespace ui {
 namespace profiler {
 
 bool g_visible = false;
+int g_tab_request = -1; // pending tab select for draw_overlay_window
 
 namespace {
 
@@ -587,8 +588,8 @@ void tick_frame() {
   }
   g_frame_no.fetch_add(1, std::memory_order_relaxed);
 
-  // Enable profiling only while the window is visible and the overlay open;
-  // hide (window X / overlay toggle) turns both off to avoid main-thread cost
+  // Enable profiling only while the Profiler tab is selected and the
+  // overlay open; leaving the tab / closing the overlay turns both off
   const bool active = g_visible && g_show_overlay;
   static bool was_active = false;
   if (active != was_active) {
@@ -604,16 +605,18 @@ void tick_frame() {
   }
 }
 
-void draw() {
-  if (!g_visible)
-    return;
+void request_visible(bool on) {
+  g_visible = on;
+  g_tab_request = on ? 1 : 0;
+}
 
-  ImGui::SetNextWindowSize(ImVec2(940, 480), ImGuiCond_FirstUseEver);
-  if (!ImGui::Begin("Profiler", &g_visible)) {
-    ImGui::End();
-    return;
-  }
+int take_tab_request() {
+  const int req = g_tab_request;
+  g_tab_request = -1;
+  return req;
+}
 
+void draw_tab() {
   if (ImGui::BeginTabBar("##ProfilerTabs")) {
     if (ImGui::BeginTabItem("Lua")) {
       draw_lua_tab();
@@ -625,8 +628,6 @@ void draw() {
     }
     ImGui::EndTabBar();
   }
-
-  ImGui::End();
 }
 
 } // namespace profiler

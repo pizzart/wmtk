@@ -24,7 +24,7 @@
 ---@field init? string
 ---@field dlls? string[]
 
----@alias WmtkNamedAddress string
+---@alias WmtkNamedAddress string|WmtkVar|WmtkStructField
 
 ---@alias WmtkCType
 ---| "void"
@@ -57,6 +57,22 @@
 ---@field this? number|WmtkNamedAddress
 ---@field ret? WmtkCType
 
+--- Struct field descriptor (wmtk.structs.<Class>.<field>): byte offset +
+--- declared type within a struct, for wmtk.field_ptr / wmtk.field_get.
+---@class WmtkStructField
+---@field struct string
+---@field field string
+---@field offset integer
+---@field type string
+
+--- Variable descriptor (wmtk.vars.g.<name> / wmtk.vars.l.<name>): address
+--- is the preferred VA (for locals: the owning function VA), type is
+--- "global" or "local". Accepted anywhere an address/name is taken.
+---@class WmtkVar
+---@field name string
+---@field address integer
+---@field type string
+
 ---@alias WmtkReg
 ---| "eax"
 ---| "ebx"
@@ -68,13 +84,10 @@
 
 ---@class WmtkInjectArg
 ---@field type? WmtkCType
----@field t? WmtkCType
 ---@field idx? number
----@field i? number
 
 ---@class WmtkInjectLocal
 ---@field type? WmtkCType
----@field t? WmtkCType
 ---@field reg? WmtkReg
 ---@field stack? string
 ---@field global? WmtkNamedAddress
@@ -82,33 +95,35 @@
 
 ---@class WmtkInjectField
 ---@field type? WmtkCType
----@field t? WmtkCType
 ---@field off? number
 ---@field base? string
 
 --- mixin.inject / mixin.inject_c spec. `at` selects the applicable fields:
 --- - head (default) / return: hook target entry/epilogue. `args` = stack
 ---   args by idx (thiscall this is ctx.this), `ret` = return type, `addr` =
----   offset from target (number or "+0x.." string), `len`/`expect` = stolen
+---   offset from target (number or "+0x.." string), `expect_len`/`expect` = stolen
 ---   span (replayed), `conv`/`stack_bytes` = fake-return cleanup
 ---   (auto-detected when nil), plus `locals`/`fields` cells.
 --- - addr: hook interior address. `addr`: number = offset from target fn,
----   "+0x90" = local offset, "0xfb043009" = global VA. `len` (>=5,
----   boundary-extended) / `expect` guard the stolen span. Default replays
+---   "+0x90" = local offset, "0xfb043009" = global VA. `expect_len` (>=5,
+---   boundary-extended) / `expect` guard the stolen span (default expect_len 5). Default replays
 ---   stolen insns after the callback; `redirect=true` consumes them (callback
 ---   must replicate). `locals`/`fields` cells. ctx:exit(addr) jumps to addr
 ---   at any mode (wmtk.addr("Name") + 0xOFF for interior labels); bare
 ---   ctx:exit() at head/return cancels (fake return).
 --- - call: nth direct call to `target` (callee name or VA) inside host fn
 ---   (first inject arg). `shift` = before (default: bridge, then relocated
----   call) or after (call, then bridge). `nth` 1-based, -1 = last.
+---   call) or after (call, then bridge). `nth` 0-based, -1 = last.
 ---   `call_args` = callee stack args (arg0 at esp; exclusive with `args`).
----   `ret` = callee return type (after defaults i32, ctx.ret seeded).
+---   `call_ret` = callee return type (default i32 when shift=after; ctx.ret
+---   seeded). `ret` is the host function return type (not callee).
 ---   `redirect` (before only) skips the call. `expect` = prefix guard.
 --- - inst: nth instruction matching `target` inside host fn. `target`:
 ---   mnemonic ("mov", case-insensitive), text form "mov eax, 0x5a"
 ---   (mnemonic + register/immediate/[mem] operands), byte-string prefix
----   ("\x99" style), or opcode byte number. `shift`/`nth` as call;
+---   ("\x99" style), or opcode byte number. `shift`/`nth` as call (0-based);
+---   `call_ret` = return value type after instruction / skipped call (i32
+---   when shift=after); `ret` = host function return type.
 ---   default executes the insn (before: after callback; after: before
 ---   callback), `redirect` (before only, insn len>=5) skips it.
 --- Unwind: `unwind=true` on addr/call/inst enables ctx:flow{} cancel to
@@ -121,6 +136,9 @@
 ---   fake-return / set ret; addr/call/inst: unwind with unwind=true, else
 ---   error). ctx:flow{addr=a} jumps to a; ctx:flow{addr=a, ret=v} = old
 ---   ctx:exit(a, v) (jump + ret cell write).
+--- Guards: mixin.guard(target, spec, guard[, fn]) installs guard checks
+--- separately at the same site, default priority 100, chained ahead of
+--- mixins); mixin.inject/inject_c reject spec.guard.
 --- Common: `expect` guard at site = raw byte string (contains non-printable
 ---   bytes) OR assembly text matched against instruction(s) at site
 ---   (e.g. "mov eax,ecx", "mov eax,[ecx+8]", "push esi; mov eax,ecx";
@@ -131,15 +149,26 @@
 ---@field addr? number|WmtkNamedAddress
 ---@field ret? number
 
+---@class WmtkGuardCheck
+---@field type? WmtkCType
+---@field idx? number
+---@field reg? string
+---@field stack? string
+---@field cmp? WmtkGuardCmp|string
+---@field value? number
+---@field exit? boolean
+---@field addr? number|string
+
 ---@class WmtkInjectSpecHeadReturn
 ---@field at? "head"|"return"
 ---@field conv? WmtkCallConv
 ---@field ret? WmtkCType
 ---@field addr? number|string
----@field len? number
+---@field expect_len? number
 ---@field expect? string
 ---@field stack_bytes? number
 ---@field unwind? boolean
+---@field priority? number
 ---@field args? table<string, WmtkCType|WmtkInjectArg>
 ---@field locals? table<string, WmtkReg|WmtkInjectLocal>
 ---@field fields? table<string, WmtkInjectField>
@@ -147,10 +176,11 @@
 ---@class WmtkInjectSpecAddr
 ---@field at? "addr"
 ---@field addr? number|string
----@field len? number
+---@field expect_len? number
 ---@field expect? string
 ---@field redirect? boolean
 ---@field unwind? boolean
+---@field priority? number
 ---@field locals? table<string, WmtkReg|WmtkInjectLocal>
 ---@field fields? table<string, WmtkInjectField>
 
@@ -162,10 +192,12 @@
 ---@field redirect? boolean
 ---@field unwind? boolean
 ---@field ret? WmtkCType
+---@field call_ret? WmtkCType
 ---@field conv? WmtkCallConv
 ---@field stack_bytes? number
 ---@field expect? string
 ---@field call_args? table<string, WmtkCType|WmtkInjectArg>
+---@field priority? number
 ---@field locals? table<string, WmtkReg|WmtkInjectLocal>
 ---@field fields? table<string, WmtkInjectField>
 
@@ -177,23 +209,36 @@
 ---@field redirect? boolean
 ---@field unwind? boolean
 ---@field ret? WmtkCType
+---@field call_ret? WmtkCType
 ---@field conv? WmtkCallConv
 ---@field stack_bytes? number
 ---@field expect? string
----@field len? number
+---@field expect_len? number
+---@field priority? number
 ---@field locals? table<string, WmtkReg|WmtkInjectLocal>
 ---@field fields? table<string, WmtkInjectField>
 
 ---@alias WmtkInjectSpec WmtkInjectSpecHeadReturn|WmtkInjectSpecAddr|WmtkInjectSpecCall|WmtkInjectSpecInst
+
+---@class WmtkMixinInfo
+---@field mode integer
+---@field priority integer
+---@field redirect boolean
+---@field site number
+---@field func number
+---@field cont number
+---@field id integer
+---@field label string
+---@field shift? "before"|"after"
+---@field nth? integer
+---@field call_target? number
 
 ---@class WmtkMixinCtx
 ---@field this number
 ---@field return_addr number
 ---@field ret number
 ---@field params table
----@field shift? "before"|"after"
----@field call_target? number
----@field call_nth? number
+---@field mi WmtkMixinInfo
 ---@field cancel fun(self: WmtkMixinCtx, v?: number)
 ---@field exit fun(self: WmtkMixinCtx, addr?: number|WmtkNamedAddress, v?: number)
 ---@field flow fun(self: WmtkMixinCtx, opts?: WmtkFlowOpts)
@@ -204,8 +249,9 @@
 --- wmtk toolkit Lua API.
 ---@class wmtk
 wmtk = {}
---- --- named addresses
----@param name WmtkNamedAddress
+--- --- named addresses: name string, var/field descriptor table, or
+--- raw address (as_addr unwraps tables)
+---@param name number|table|WmtkNamedAddress
 ---@return number
 function wmtk.addr(name) end
 
@@ -274,6 +320,24 @@ function wmtk.exec_console(cmd) end
 ---@return boolean
 function wmtk.exec_tsc(cmd) end
 
+---@param ptr number|table
+---@param field WmtkStructField|WmtkVar|table|string|number
+---@param field_name string
+---@return number
+function wmtk.field_get(ptr, field, field_name) end
+
+--- Struct field access: field is a wmtk.structs.<Class>.<field> table
+--- (also wmtk.vars.* table, "Class.field" / bare field-name string, raw
+--- byte offset, or three-arg (class table/string, field name)). Single
+--- arg: a var/field descriptor alone. field_ptr returns the field
+--- address (0 when invalid); field_get returns the typed value (0 when
+--- unreadable/invalid, like wmtk.mem reads)
+---@param ptr number|table
+---@param field WmtkStructField|WmtkVar|table|string|number
+---@param field_name string
+---@return number
+function wmtk.field_ptr(ptr, field, field_name) end
+
 --- Live position of one player as x, y, z (nil when unavailable)
 --- slot: 0-based player index (default 0)
 ---@param slot number?
@@ -332,13 +396,14 @@ function wmtk.overlay_open(on) end
 ---@return any
 function wmtk.player_count() end
 
---- Profiler window visibility: no arg reads, arg sets (and returns
---- the new state). Opening enables profiling (see profiler.cpp)
+--- Profiler tab of the wmtk window: no arg reads, arg selects the tab
+--- (applied on next window draw; returns requested state). Profiling
+--- runs while the tab is selected (see profiler.cpp)
 ---@param on boolean?
 ---@return boolean
 function wmtk.profiler_open(on) end
 
----@param name WmtkNamedAddress
+---@param name number|table|WmtkNamedAddress
 ---@return number
 function wmtk.ptr(name) end
 
@@ -362,7 +427,7 @@ function wmtk.require_mod(name) end
 --- Engine handle -> object resolution via HandleManager_Z::GetPtr (level()
 --- manager) Returns the object pointer or 0. Handles the engine's slow-resolve
 --- path, unlike a hand-rolled table walk
----@param h number
+---@param h number|table
 ---@return any
 function wmtk.resolve_handle(h) end
 
@@ -417,8 +482,22 @@ function wmtk.ws(name, text) end
 
 --- Current global object pointers (call to get the address).
 wmtk.g = {}
---- TSC script state object.
----@return number
+---@return any
+function wmtk.g.fade_mgr() end
+
+---@return any
+function wmtk.g.gData() end
+
+---@return any
+function wmtk.g.g_scriptManager() end
+
+---@return any
+function wmtk.g.renderer() end
+
+---@return any
+function wmtk.g.split_mgr() end
+
+---@return any
 function wmtk.g.tsc_state() end
 
 --- Action input hook: block/override raw action values per input slot.
@@ -513,41 +592,41 @@ wmtk.log.level = {
 }
 --- Raw memory read/write primitives.
 wmtk.mem = {}
----@param a number
+---@param a number|table
 ---@param n number
 ---@return string
 function wmtk.mem.read_bytes(a, n) end
 
----@param a number
+---@param a number|table
 ---@return number
 function wmtk.mem.read_f32(a) end
 
----@param a number
+---@param a number|table
 ---@return number
 function wmtk.mem.read_f64(a) end
 
----@param a number
+---@param a number|table
 ---@return number
 function wmtk.mem.read_i32(a) end
 
----@param a number
+---@param a number|table
 ---@return number
 function wmtk.mem.read_ptr(a) end
 
----@param a number
+---@param a number|table
 ---@param maxlen number?
 ---@return string
 function wmtk.mem.read_str(a, maxlen) end
 
----@param a number
+---@param a number|table
 ---@return number
 function wmtk.mem.read_u16(a) end
 
----@param a number
+---@param a number|table
 ---@return number
 function wmtk.mem.read_u32(a) end
 
----@param a number
+---@param a number|table
 ---@return number
 function wmtk.mem.read_u8(a) end
 
@@ -567,43 +646,43 @@ function wmtk.mem.scan_f32(x, y, z, tol) end
 ---@return table
 function wmtk.mem.scan_f64(x, y, z, tol) end
 
----@param a number
+---@param a number|table
 ---@param s string
 ---@return boolean
 function wmtk.mem.write_bytes(a, s) end
 
----@param a number
+---@param a number|table
 ---@param v number
 ---@return number
 function wmtk.mem.write_f32(a, v) end
 
----@param a number
+---@param a number|table
 ---@param v number
 ---@return number
 function wmtk.mem.write_f64(a, v) end
 
----@param a number
----@param v number
+---@param a number|table
+---@param v number|table
 ---@return number
 function wmtk.mem.write_i32(a, v) end
 
----@param a number
----@param v number
+---@param a number|table
+---@param v number|table
 ---@return number
 function wmtk.mem.write_ptr(a, v) end
 
----@param a number
----@param v number
+---@param a number|table
+---@param v number|table
 ---@return number
 function wmtk.mem.write_u16(a, v) end
 
----@param a number
----@param v number
+---@param a number|table
+---@param v number|table
 ---@return number
 function wmtk.mem.write_u32(a, v) end
 
----@param a number
----@param v number
+---@param a number|table
+---@param v number|table
 ---@return number
 function wmtk.mem.write_u8(a, v) end
 
@@ -2241,8 +2320,8 @@ asm = {}
 function asm.add(reg, imm) end
 
 --- call rel32 to target
----@param site number
----@param target number
+---@param site number|table
+---@param target number|table
 ---@return string
 function asm.call(site, target) end
 
@@ -2302,72 +2381,72 @@ function asm.hex(s) end
 function asm.inc(reg) end
 
 --- ja rel32 to target
----@param site number
----@param target number
+---@param site number|table
+---@param target number|table
 ---@return string
 function asm.ja(site, target) end
 
 --- jae rel32 to target
----@param site number
----@param target number
+---@param site number|table
+---@param target number|table
 ---@return string
 function asm.jae(site, target) end
 
 --- jb rel32 to target (mirror of jz)
----@param site number
----@param target number
+---@param site number|table
+---@param target number|table
 ---@return string
 function asm.jb(site, target) end
 
 --- jbe rel32 to target
----@param site number
----@param target number
+---@param site number|table
+---@param target number|table
 ---@return string
 function asm.jbe(site, target) end
 
 --- jg rel32 to target
----@param site number
----@param target number
+---@param site number|table
+---@param target number|table
 ---@return string
 function asm.jg(site, target) end
 
 --- jge rel32 to target
----@param site number
----@param target number
+---@param site number|table
+---@param target number|table
 ---@return string
 function asm.jge(site, target) end
 
 --- jl rel32 to target
----@param site number
----@param target number
+---@param site number|table
+---@param target number|table
 ---@return string
 function asm.jl(site, target) end
 
 --- jle rel32 to target
----@param site number
----@param target number
+---@param site number|table
+---@param target number|table
 ---@return string
 function asm.jle(site, target) end
 
----@param site number
----@param target number
+---@param site number|table
+---@param target number|table
 ---@return string
 function asm.jmp(site, target) end
 
 --- jne rel32 to target (alias of jnz)
----@param site number
----@param target number
+---@param site number|table
+---@param target number|table
 ---@return string
 function asm.jne(site, target) end
 
 --- jnz rel32 to target
----@param site number
----@param target number
+---@param site number|table
+---@param target number|table
 ---@return string
 function asm.jnz(site, target) end
 
----@param site number
----@param target number
+---@param site number|table
+---@param target number|table
 ---@return string
 function asm.jz(site, target) end
 
@@ -2395,25 +2474,25 @@ function asm.mov(dst, src, disp) end
 
 --- mov reg,[abs32]
 ---@param dst string
----@param addr number
+---@param addr number|table
 ---@return string
 function asm.mov_abs(dst, addr) end
 
 --- mov [abs32],al
----@param addr number
+---@param addr number|table
 ---@return string
 function asm.mov_abs_al(addr) end
 
 --- mov reg,imm32
 ---@param dst string
----@param imm number
+---@param imm number|table
 ---@return string
 function asm.mov_imm(dst, imm) end
 
 --- mov dword [base+disp],imm32
 ---@param base string
 ---@param disp number
----@param imm number
+---@param imm number|table
 ---@return string
 function asm.mov_mem(base, disp, imm) end
 
@@ -2425,13 +2504,13 @@ function asm.mov_mem(base, disp, imm) end
 function asm.mov_store(base, disp, src) end
 
 --- mov [abs32],src
----@param addr number
+---@param addr number|table
 ---@param src string
 ---@return string
 function asm.mov_store_abs(addr, src) end
 
 --- mov byte [abs32],imm8
----@param addr number
+---@param addr number|table
 ---@param imm number
 ---@return string
 function asm.mov_store_abs_imm8(addr, imm) end
@@ -2452,7 +2531,7 @@ function asm.movzx(dst, base, disp) end
 
 --- movzx reg,byte [abs32]
 ---@param dst string
----@param addr number
+---@param addr number|table
 ---@return string
 function asm.movzx_abs(dst, addr) end
 
@@ -2511,7 +2590,7 @@ function asm.test(dst, src) end
 ---@return string
 function asm.test_mem(base, disp, imm) end
 
----@param n number
+---@param n number|table
 ---@return string
 function asm.u32(n) end
 
@@ -2535,20 +2614,30 @@ function mixin.alloc(size) end
 ---@return boolean
 function mixin.bytes(addr, expect, repl) end
 
+--- Guard-only install (default priority 100): guard table checks run in
+--- the bridge before any Lua/C callback; optional fn runs after all
+--- checks pass. Canonical use: null/range pre-checks on hot paths
+---@param target number|WmtkNamedAddress
+---@param spec WmtkInjectSpec
+---@param guard table<string, WmtkGuardCheck>
+---@param fn fun(ctx: WmtkMixinCtx)?
+---@return any
+function mixin.guard(target, spec, guard, fn) end
+
 --- Install a hook. spec.at: head(default)|return|addr|call|inst
---- head/return: args (stack idx from 0), ret, addr=offset from target,
---- len/expect stolen prologue/epilogue replayed; ctx:cancel fake-returns
+--- head/return: args (stack idx from 0), ret=host function ret, addr=offset,
+--- expect_len/expect stolen prologue/epilogue replayed; ctx:cancel fake-ret
 --- addr: addr offset ("+0x90" local, "0x..." global VA, number=offset),
---- len/expect, locals/fields; stolen replayed unless redirect=true
---- call: target=callee, shift=before|after, nth (1-based, -1 last),
---- call_args (arg0 at esp), ret=callee ret; redirect (before) skips call
+--- expect_len/expect, locals/fields; stolen replayed unless redirect=true
+--- call: target=callee, shift=before|after, nth (0-based, -1 last),
+--- call_args (arg0 at esp), call_ret=callee ret; redirect (before) skips
+--- call
 --- inst: target="mov"|"mov eax, 0x5a"|byte-string|opcode byte, shift, nth,
---- locals/fields; redirect (before) skips insn (needs insn len>=5)
+--- locals/fields, call_ret; redirect (before) skips insn (needs len>=5)
 --- common: conv/stack_bytes optional (auto-detected when nil), nth where
---- applicable, redirect; expect is raw bytes or asm text ("mov eax,ecx",
---- ';'-separated sequence matched at site); ctx:exit(addr[, value]) jumps to
---- addr at any mode (wmtk.addr(...) + off for interior labels); bare
---- ctx:exit() at head/return cancels (ctx:cancel for fake return with value)
+--- applicable, redirect, priority (default 0; guard installs 100);
+--- guard= is mixin.guard-only (inject rejects it): install guards
+--- separately at same site - they chain by priority ahead of mixins.
 ---@param target number|WmtkNamedAddress
 ---@param spec WmtkInjectSpec
 ---@param fn fun(ctx: WmtkMixinCtx)
@@ -2586,3 +2675,12 @@ function mixin.resolve(name) end
 ---@return boolean
 function mixin.set_params(id, params) end
 
+---@enum WmtkGuardCmp
+mixin.cmp = {
+    eq = 2, -- Inject::GuardEq
+    ge = 1, -- Inject::GuardGe
+    gt = 0, -- Inject::GuardGt
+    le = 4, -- Inject::GuardLe
+    lt = 3, -- Inject::GuardLt
+    ne = 5, -- Inject::GuardNe
+}

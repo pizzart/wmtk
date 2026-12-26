@@ -16,6 +16,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <imgui.h>
@@ -36,9 +37,150 @@
 #include "core/tsc_commands.h"
 #include "hooks/hooks.h"
 #include "ui/console/console.h"
-#include "ui/profiler/profiler.h"
 
 using std::string;
+
+static string lua_quote_string(const char *s, size_t len) {
+  string out = "\"";
+  for (size_t i = 0; i < len; ++i) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    switch (c) {
+    case '"':
+      out += "\\\"";
+      break;
+    case '\\':
+      out += "\\\\";
+      break;
+    case '\n':
+      out += "\\n";
+      break;
+    case '\r':
+      out += "\\r";
+      break;
+    case '\t':
+      out += "\\t";
+      break;
+    default:
+      if (c < 0x20 || c == 0x7f) {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "\\%03u", static_cast<unsigned>(c));
+        out += buf;
+      } else {
+        out.push_back(static_cast<char>(c));
+      }
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+static string lua_raw_tostring(lua_State *L, int idx) {
+  size_t len = 0;
+  const char *ts = luaL_tolstring(L, idx, &len);
+  string out = ts != nullptr ? string(ts, len) : string("?");
+  lua_pop(L, 1);
+  return out;
+}
+
+static string lua_format_value(lua_State *L, int idx, int indent, int depth,
+                               std::vector<const void *> &seen) {
+  idx = lua_absindex(L, idx);
+  const int type = lua_type(L, idx);
+  if (type == LUA_TSTRING) {
+    size_t len = 0;
+    const char *s = lua_tolstring(L, idx, &len);
+    return lua_quote_string(s != nullptr ? s : "", len);
+  }
+  if (type != LUA_TTABLE)
+    return lua_raw_tostring(L, idx);
+  // Respect custom __tostring metamethods on tables
+  if (luaL_getmetafield(L, idx, "__tostring") != LUA_TNIL) {
+    lua_pop(L, 1);
+    return lua_raw_tostring(L, idx);
+  }
+  const void *ptr = lua_topointer(L, idx);
+  for (const void *p : seen)
+    if (p == ptr)
+      return "<cycle>";
+  if (depth >= 6)
+    return "{...}";
+
+  struct Field {
+    int kind; // 0 numeric key, 1 identifier key, 2 other key
+    double num;
+    string key;
+    string value;
+  };
+  std::vector<Field> fields;
+  seen.push_back(ptr);
+  lua_pushnil(L);
+  while (lua_next(L, idx) != 0) {
+    // key at -2, value at -1
+    Field f;
+    const int ktype = lua_type(L, -2);
+    if (ktype == LUA_TNUMBER) {
+      f.kind = 0;
+      f.num = static_cast<double>(lua_tonumber(L, -2));
+      char buf[64];
+      snprintf(buf, sizeof(buf), "%.14g", f.num);
+      f.key = buf;
+    } else if (ktype == LUA_TSTRING) {
+      size_t klen = 0;
+      const char *ks = lua_tolstring(L, -2, &klen);
+      string kstr = ks != nullptr ? string(ks, klen) : string();
+      bool ident = !kstr.empty() && !(kstr[0] >= '0' && kstr[0] <= '9');
+      for (char ch : kstr)
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= '0' && ch <= '9') || ch == '_')) {
+          ident = false;
+          break;
+        }
+      if (ident) {
+        f.kind = 1;
+        f.key = kstr;
+      } else {
+        f.kind = 2;
+        f.key = lua_quote_string(kstr.c_str(), kstr.size());
+      }
+      f.num = 0;
+    } else {
+      f.kind = 2;
+      f.key = lua_format_value(L, -2, indent + 2, depth + 1, seen);
+      f.num = 0;
+    }
+    f.value = lua_format_value(L, -1, indent + 2, depth + 1, seen);
+    fields.push_back(std::move(f));
+    lua_pop(L, 1);
+  }
+  seen.pop_back();
+
+  if (fields.empty())
+    return "{}";
+  std::sort(fields.begin(), fields.end(), [](const Field &a, const Field &b) {
+    if (a.kind != b.kind)
+      return a.kind < b.kind;
+    if (a.kind == 0)
+      return a.num < b.num;
+    return a.key < b.key;
+  });
+  string out = "{\n";
+  const string pad(static_cast<size_t>(indent + 2), ' ');
+  for (const Field &f : fields) {
+    out += pad;
+    if (f.kind == 0)
+      out += "[" + f.key + "]";
+    else if (f.kind == 1)
+      out += f.key;
+    else
+      out += "[" + f.key + "]";
+    out += " = ";
+    out += f.value;
+    out += ",\n";
+  }
+  out += string(static_cast<size_t>(indent), ' ');
+  out.push_back('}');
+  return out;
+}
 
 // --- Console + overlay UI
 
@@ -881,39 +1023,14 @@ struct Console {
     logger->sinks()[2] = fresh;
   }
 
-  void Draw() {
-    ImGui::SetNextWindowSize(ImVec2(540, 620), ImGuiCond_FirstUseEver);
-    ImGui::Begin("wmtk");
-
-    if (ImGui::Button("Clear")) {
-      ClearLog();
-    }
-    ImGui::SameLine();
-    bool copy_to_clipboard = ImGui::Button("Copy");
-
-    ImGui::SameLine();
-    Filter.Draw("Filter", 180);
-
-    // Options combo, right-aligned in the window (preview "Options" plus
-    // the combo arrow); popup below it with right edges aligned. Combo
-    // popup content is arbitrary widgets, not just selectables
-    const float options_w = ImGui::CalcTextSize("Options").x * 1.25f +
-                            ImGui::GetStyle().FramePadding.x * 2.0f +
-                            ImGui::GetFrameHeight();
-    ImGui::SameLine();
-    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - options_w -
-                         ImGui::GetStyle().WindowPadding.x);
-    ImGui::SetNextItemWidth(options_w);
+  // Options menu in the window menu bar (drawn by ui.cpp via
+  // draw_options, so it stays reachable when the Console tab is
+  // hidden/unselected). Menubar items auto-fit the label, keeping the
+  // text symmetric/centered in the item. Popup content is arbitrary widgets
+  void DrawOptions() {
     ImGui::SetNextItemShortcut(ImGuiMod_Ctrl | ImGuiKey_O,
                                ImGuiInputFlags_Tooltip);
-    const ImVec2 combo_min = ImGui::GetCursorScreenPos();
-    ImGui::SetNextWindowPos(
-        ImVec2(combo_min.x + options_w, combo_min.y + ImGui::GetFrameHeight()),
-        ImGuiCond_Always, ImVec2(1.0f, 0.0f));
-    if (ImGui::BeginCombo("##Options", "Options")) {
-      ImGui::Checkbox("Auto-scroll", &AutoScroll);
-      ImGui::Checkbox("Log TSC Commands", &g_log_tsc_commands);
-      ImGui::Checkbox("Profiler", &ui::profiler::g_visible);
+    if (ImGui::BeginMenu("Options")) {
       {
         bool consume = wmtk_hooks::consume_input();
         ImGui::SetNextItemShortcut(ImGuiMod_Ctrl | ImGuiKey_I,
@@ -921,6 +1038,8 @@ struct Console {
         if (ImGui::Checkbox("Consume Input", &consume))
           wmtk_hooks::set_consume_input(consume);
       }
+      ImGui::Checkbox("Auto-scroll", &AutoScroll);
+      ImGui::Checkbox("Log TSC Commands", &g_log_tsc_commands);
       static const char *kLogLevelNames[] = {
           "trace", "debug", "info", "warn", "err", "critical", "off"};
       ImGui::Text("Log level");
@@ -947,10 +1066,20 @@ struct Console {
         SetScrollbackSize(ScrollbackSize);
       // ImGui::SameLine();
       // ImGui::TextUnformatted(kLogLevelNames[LogLevel]);
-      ImGui::EndCombo();
+      ImGui::EndMenu();
     }
+  }
 
-    // ImGui::Separator();
+  // Console tab content; the wmtk window/tab bar lives in ui.cpp
+  void DrawTab() {
+    if (ImGui::Button("Clear")) {
+      ClearLog();
+    }
+    ImGui::SameLine();
+    bool copy_to_clipboard = ImGui::Button("Copy");
+
+    ImGui::SameLine();
+    Filter.Draw("Filter", 180);
 
     ImGui::Separator();
 
@@ -1121,9 +1250,10 @@ struct Console {
 
     tsc_input.DrawInput("TSC", true);
     lua_input.DrawInput("Lua", false);
+  }
 
-    ImGui::End();
-
+  // Input completion popup (own window, drawn after the wmtk window ends)
+  void DrawPopup() {
     if ((tsc_input.CompletionPopupOpen || lua_input.CompletionPopupOpen) &&
         (ImGui::IsKeyPressed(ImGuiKey_Backspace) ||
          ImGui::IsKeyPressed(ImGuiKey_Delete) ||
@@ -1182,20 +1312,43 @@ struct Console {
     SPDLOG_INFO("# {}", s);
     lua_input.AddToHistory(s);
     sol::state &lua = theLua();
-    auto result = lua.safe_script(s);
-    if (!result.valid()) {
-      sol::error err = result;
-      SPDLOG_ERROR(err.what());
+    lua_State *L = lua.lua_state();
+    const int base = lua_gettop(L);
+    lua_pushcfunction(L, &lua_state::traceback_msgh);
+    const int msgh = lua_gettop(L);
+    // Try expression form first so bare calls print their return values;
+    // fall back to statement form (assignments, control flow, `return ...`)
+    int status = luaL_loadstring(L, (string("return ") + s).c_str());
+    if (status != LUA_OK) {
+      lua_pop(L, 1);
+      status = luaL_loadstring(L, s);
+    }
+    if (status == LUA_OK)
+      status = lua_pcall(L, 0, LUA_MULTRET, msgh);
+    if (status != LUA_OK) {
+      const char *err = lua_tostring(L, -1);
+      SPDLOG_ERROR("lua error:\n{}", err != nullptr ? err : "(lua error)");
     } else {
       // Print each non-nil return value (function calls /
       // expressions); statements simply yield nothing
-      for (auto obj : result) {
-        if (obj.get_type() == sol::type::nil)
+      const int top = lua_gettop(L);
+      for (int i = msgh + 1; i <= top; ++i) {
+        if (lua_isnil(L, i))
           continue;
-        sol::object ts = lua["tostring"](obj);
-        SPDLOG_INFO("{}", ts.is<string>() ? ts.as<string>() : "?");
+        string out;
+        if (lua_istable(L, i)) {
+          std::vector<const void *> seen;
+          out = lua_format_value(L, i, 0, 0, seen);
+        } else {
+          size_t len = 0;
+          const char *ts = luaL_tolstring(L, i, &len);
+          out = ts != nullptr ? string(ts, len) : string("?");
+          lua_pop(L, 1);
+        }
+        SPDLOG_INFO("{}", out);
       }
     }
+    lua_settop(L, base);
     // Remember after running (memory only, no file write), so a helper
     // call in this line still sees the previous command as the last one
     snippets::note_last_command(s);
@@ -1238,10 +1391,16 @@ struct Console {
 namespace ui {
 namespace console {
 
-void draw() {
-  static Console console;
-  console.Draw();
+Console &console_instance() {
+  static Console instance;
+  return instance;
 }
+
+void draw_tab() { console_instance().DrawTab(); }
+
+void draw_options() { console_instance().DrawOptions(); }
+
+void draw_popup() { console_instance().DrawPopup(); }
 
 } // namespace console
 } // namespace ui

@@ -15,6 +15,7 @@
 #include <spdlog/spdlog.h>
 
 #include "backward.hpp"
+#include "api/lua/lua_state.h"
 #include "core/addr.h"
 #include "crash/crash.h"
 
@@ -211,6 +212,23 @@ void crash_log_exception(EXCEPTION_POINTERS *ep, const char *tag) {
                static_cast<unsigned>(mods[i].base),
                static_cast<unsigned>(mods[i].end - mods[i].base), mods[i].name);
   crash_scan_stack(r.esp, r.ebp, mods, nmods, tag);
+  {
+    const std::string ls = lua_state::crash_stack_str();
+    const char *p = ls.c_str();
+    while (*p != '\0') {
+      const char *nl = std::strchr(p, '\n');
+      const size_t len =
+          nl != nullptr ? static_cast<size_t>(nl - p) : std::strlen(p);
+      char line[1024];
+      const size_t n = len < sizeof(line) - 32 ? len : sizeof(line) - 32;
+      std::snprintf(line, sizeof(line), "%s lua: %.*s", tag,
+                    static_cast<int>(n), p);
+      crash_logf("%s", line);
+      if (nl == nullptr)
+        break;
+      p = nl + 1;
+    }
+  }
 }
 
 LONG CALLBACK wmtk_veh(EXCEPTION_POINTERS *ep) {
@@ -270,6 +288,8 @@ LONG WINAPI wmtk_unhandled_filter(EXCEPTION_POINTERS *ep) {
       er->ExceptionCode, where, r.eip, r.eax, r.ebx, r.ecx, r.edx, r.esi, r.edi,
       r.ebp, r.esp);
   SPDLOG_CRITICAL("wmtk: faulting stack (full dump in .wmtk/logs/crash.log)");
+  SPDLOG_CRITICAL("wmtk: lua stack at fault:\n{}",
+                  lua_state::crash_stack_str());
   spdlog::default_logger()->flush();
   TerminateProcess(GetCurrentProcess(), er->ExceptionCode);
   return EXCEPTION_EXECUTE_HANDLER;

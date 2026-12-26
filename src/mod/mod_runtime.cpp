@@ -49,6 +49,16 @@ namespace {
 
 constexpr uint32_t kPreferredBase = 0x400000;
 bool g_scripts_loaded = false;
+bool g_no_sandbox = false;
+
+bool sandbox_disabled() { return g_no_sandbox; }
+
+bool has_cli_flag(const vector<string> &args, const char *flag) {
+  for (const auto &a : args)
+    if (a == flag)
+      return true;
+  return false;
+}
 
 // --- path helpers
 
@@ -204,6 +214,7 @@ struct SharedRefs {
   int ffi_load = LUA_NOREF;
   int load = LUA_NOREF;
   int loadstring = LUA_NOREF;
+  int require = LUA_NOREF;
 };
 SharedRefs g_refs;
 
@@ -256,6 +267,7 @@ void init_refs(lua_State *L) {
   g_refs.ffi_load = ref_field("ffi", "load");
   g_refs.load = ref_field("_G", "load");
   g_refs.loadstring = ref_field("_G", "loadstring");
+  g_refs.require = ref_field("_G", "require");
 }
 
 void push_ref(lua_State *L, int ref) {
@@ -589,14 +601,16 @@ bool load_local_module(lua_State *L, ModRuntime *rt, const string &name,
     return false;
   string rel = name;
   std::replace(rel.begin(), rel.end(), '.', '/');
-  if (rel.find("..") != string::npos || rel[0] == '/' || rel[0] == '\\')
+  if (!sandbox_disabled() &&
+      (rel.find("..") != string::npos || rel[0] == '/' || rel[0] == '\\'))
     return false;
   if (rel.size() < 4 || rel.compare(rel.size() - 4, 4, ".lua") != 0)
     rel += ".lua";
   wstring path = normalize_abs(utf8_to_wide(rel), rt->mod_dir_w);
-  if (path.empty() || !path_within(path, rt->mod_dir_w) ||
-      lowercase(path) == lowercase(strip_trailing_slash(rt->mod_dir_w)) ||
-      !file_exists_w(path))
+  if (path.empty() || !file_exists_w(path) ||
+      (!sandbox_disabled() &&
+       (!path_within(path, rt->mod_dir_w) ||
+        lowercase(path) == lowercase(strip_trailing_slash(rt->mod_dir_w)))))
     return false;
   found = true;
 
@@ -647,7 +661,7 @@ int push_mod_exports(lua_State *L, ModRuntime *rt, const string &name) {
   auto it = g_by_name.find(name);
   if (it == g_by_name.end())
     return luaL_error(L, "mod '%s' is not installed", name.c_str());
-  bool declared = false;
+  bool declared = sandbox_disabled();
   for (const auto &d : rt->deps)
     if (d == name) {
       declared = true;
@@ -692,6 +706,19 @@ int l_require(lua_State *L) {
   load_local_module(L, rt, name, found);
   if (found)
     return 1;
+  if (g_by_name.find(name) != g_by_name.end())
+    return push_mod_exports(L, rt, name);
+  if (sandbox_disabled()) {
+    int real_require = g_refs.require;
+    if (real_require != LUA_NOREF) {
+      const int base = lua_gettop(L);
+      push_ref(L, real_require);
+      lua_pushvalue(L, 1);
+      if (lua_pcall(L, 1, LUA_MULTRET, 0) != LUA_OK)
+        return lua_error(L);
+      return lua_gettop(L) - base;
+    }
+  }
   return push_mod_exports(L, rt, name);
 }
 
@@ -950,14 +977,20 @@ int l_loadfile(lua_State *L) {
     lua_pushliteral(L, "loadfile expects a path");
     return 2;
   }
-  wstring out;
-  string err;
-  if (!resolve_mod_path(rt, L, 1, false, out, err)) {
-    lua_pushnil(L);
-    lua_pushstring(L, err.c_str());
-    return 2;
+  string p;
+  if (sandbox_disabled()) {
+    p = lua_tostring(L, 1);
+  } else {
+    wstring out;
+    string err;
+    if (!resolve_mod_path(rt, L, 1, false, out, err)) {
+      lua_pushnil(L);
+      lua_pushstring(L, err.c_str());
+      return 2;
+    }
+    p = wide_to_utf8(out);
   }
-  string p = wide_to_utf8(out);
+  string err;
   if (!load_chunk_checked(L, rt, p, err)) {
     lua_pushnil(L);
     lua_pushstring(L, err.c_str());
@@ -968,12 +1001,18 @@ int l_loadfile(lua_State *L) {
 
 int l_dofile(lua_State *L) {
   ModRuntime *rt = upvalue_mod(L);
-  wstring out;
-  string err;
-  if (!resolve_mod_path(rt, L, 1, false, out, err))
-    return raise_path_error(L, err);
-  string p = wide_to_utf8(out);
+  string p;
+  if (sandbox_disabled()) {
+    p = lua_tostring(L, 1);
+  } else {
+    wstring out;
+    string err;
+    if (!resolve_mod_path(rt, L, 1, false, out, err))
+      return raise_path_error(L, err);
+    p = wide_to_utf8(out);
+  }
   const int base = lua_gettop(L);
+  string err;
   if (!load_chunk_checked(L, rt, p, err))
     return luaL_error(L, "dofile: %s", err.c_str());
   if (lua_pcall(L, 0, LUA_MULTRET, 0) != LUA_OK)
@@ -983,13 +1022,13 @@ int l_dofile(lua_State *L) {
 
 int l_load(lua_State *L) {
   ModRuntime *rt = upvalue_mod(L);
-  if (lua_type(L, 1) == LUA_TSTRING) {
+  if (!sandbox_disabled() && lua_type(L, 1) == LUA_TSTRING) {
     size_t n = 0;
     const char *s = lua_tolstring(L, 1, &n);
     if (n > 0 && s[0] == '\x1b')
       return luaL_error(L, "wmtk sandbox: binary chunks are not allowed");
   }
-  if (lua_type(L, 3) == LUA_TSTRING) {
+  if (!sandbox_disabled() && lua_type(L, 3) == LUA_TSTRING) {
     string mode = lua_tostring(L, 3);
     if (mode.find('b') != string::npos)
       return luaL_error(L, "wmtk sandbox: binary chunks are not allowed");
@@ -1010,7 +1049,7 @@ int l_load(lua_State *L) {
 
 int l_loadstring(lua_State *L) {
   ModRuntime *rt = upvalue_mod(L);
-  if (lua_type(L, 1) == LUA_TSTRING) {
+  if (!sandbox_disabled() && lua_type(L, 1) == LUA_TSTRING) {
     size_t n = 0;
     const char *s = lua_tolstring(L, 1, &n);
     if (n > 0 && s[0] == '\x1b')
@@ -1036,7 +1075,7 @@ int l_wmtk_index(lua_State *L) {
   (void)rt;
   if (lua_type(L, 2) == LUA_TSTRING) {
     const char *k = lua_tostring(L, 2);
-    if (strcmp(k, "mods") == 0) {
+    if (strcmp(k, "mods") == 0 && !sandbox_disabled()) {
       lua_pushnil(L);
       return 1;
     }
@@ -1105,6 +1144,16 @@ int make_mod_env(ModRuntime *rt) {
     else
       lua_pop(L, 1);
   }
+  if (sandbox_disabled()) {
+    static const char *kExtraGlobals[] = {"debug", "package", "jit"};
+    for (const char *name : kExtraGlobals) {
+      lua_getglobal(L, name);
+      if (!lua_isnil(L, -1))
+        lua_setfield(L, env, name);
+      else
+        lua_pop(L, 1);
+    }
+  }
 
   // per-mod wmtk proxy: blocks mods, context-bound functions
   lua_newtable(L);
@@ -1131,17 +1180,23 @@ int make_mod_env(ModRuntime *rt) {
   // io wrapper (copy real io then override path funcs)
   lua_getglobal(L, "io");
   if (lua_istable(L, -1)) {
-    copy_table_shallow(L, -1);
-    const int wr = lua_gettop(L);
-    set_cfunc(L, wr, "open", l_io_open, rt);
-    set_cfunc(L, wr, "lines", l_io_lines, rt);
-    set_cfunc(L, wr, "input", l_io_input, rt);
-    set_cfunc(L, wr, "output", l_io_output, rt);
-    lua_pushnil(L);
-    lua_setfield(L, wr, "popen");
-    lua_pushnil(L);
-    lua_setfield(L, wr, "tmpfile");
-    lua_setfield(L, env, "io");
+    if (sandbox_disabled()) {
+      lua_pushvalue(L, -1);
+      lua_setfield(L, env, "io");
+    } else {
+      copy_table_shallow(L, -1);
+      const int wr = lua_gettop(L);
+      set_cfunc(L, wr, "open", l_io_open, rt);
+      set_cfunc(L, wr, "lines", l_io_lines, rt);
+      set_cfunc(L, wr, "input", l_io_input, rt);
+      set_cfunc(L, wr, "output", l_io_output, rt);
+      lua_pushnil(L);
+      lua_setfield(L, wr, "popen");
+      lua_pushnil(L);
+      lua_setfield(L, wr, "tmpfile");
+      lua_setfield(L, env, "io");
+      lua_pop(L, 1); // wrapper
+    }
     lua_pop(L, 1); // real io
   } else {
     lua_pop(L, 1);
@@ -1150,18 +1205,24 @@ int make_mod_env(ModRuntime *rt) {
   // os wrapper
   lua_getglobal(L, "os");
   if (lua_istable(L, -1)) {
-    copy_table_shallow(L, -1);
-    const int wr = lua_gettop(L);
-    set_cfunc(L, wr, "remove", l_os_remove, rt);
-    set_cfunc(L, wr, "rename", l_os_rename, rt);
-    lua_pushnil(L);
-    lua_setfield(L, wr, "execute");
-    lua_pushnil(L);
-    lua_setfield(L, wr, "tmpname");
-    lua_pushnil(L);
-    lua_setfield(L, wr, "getenv");
-    lua_setfield(L, env, "os");
-    lua_pop(L, 1);
+    if (sandbox_disabled()) {
+      lua_pushvalue(L, -1);
+      lua_setfield(L, env, "os");
+    } else {
+      copy_table_shallow(L, -1);
+      const int wr = lua_gettop(L);
+      set_cfunc(L, wr, "remove", l_os_remove, rt);
+      set_cfunc(L, wr, "rename", l_os_rename, rt);
+      lua_pushnil(L);
+      lua_setfield(L, wr, "execute");
+      lua_pushnil(L);
+      lua_setfield(L, wr, "tmpname");
+      lua_pushnil(L);
+      lua_setfield(L, wr, "getenv");
+      lua_setfield(L, env, "os");
+      lua_pop(L, 1); // wrapper
+    }
+    lua_pop(L, 1); // real os
   } else {
     lua_pop(L, 1);
   }
@@ -1169,33 +1230,39 @@ int make_mod_env(ModRuntime *rt) {
   // ffi wrapper: keep ffi, restrict load, shadow C
   lua_getglobal(L, "ffi");
   if (lua_istable(L, -1)) {
-    lua_newtable(L);
-    const int wr = lua_gettop(L);
-    lua_pushvalue(L, -2);
-    const int real = lua_gettop(L);
-    lua_pushnil(L);
-    while (lua_next(L, real) != 0) {
-      if (lua_type(L, -2) == LUA_TSTRING) {
-        const char *k = lua_tostring(L, -2);
-        if (strcmp(k, "load") != 0 && strcmp(k, "C") != 0) {
-          lua_pushvalue(L, -2);
-          lua_pushvalue(L, -2);
-          lua_rawset(L, wr);
+    if (sandbox_disabled()) {
+      lua_pushvalue(L, -1);
+      lua_setfield(L, env, "ffi");
+    } else {
+      lua_newtable(L);
+      const int wr = lua_gettop(L);
+      lua_pushvalue(L, -2);
+      const int real = lua_gettop(L);
+      lua_pushnil(L);
+      while (lua_next(L, real) != 0) {
+        if (lua_type(L, -2) == LUA_TSTRING) {
+          const char *k = lua_tostring(L, -2);
+          if (strcmp(k, "load") != 0 && strcmp(k, "C") != 0) {
+            lua_pushvalue(L, -2);
+            lua_pushvalue(L, -2);
+            lua_rawset(L, wr);
+          }
         }
+        lua_pop(L, 1);
       }
-      lua_pop(L, 1);
+      lua_pop(L, 1); // real
+      set_cfunc(L, wr, "load", l_ffi_load, rt);
+      // ffi.C error proxy
+      lua_newtable(L);
+      const int ctab = lua_gettop(L);
+      lua_newtable(L);
+      lua_pushcfunction(L, l_ffi_c_index);
+      lua_setfield(L, -2, "__index");
+      lua_setmetatable(L, ctab);
+      lua_setfield(L, wr, "C");
+      lua_setfield(L, env, "ffi");
+      lua_pop(L, 1); // wrapper
     }
-    lua_pop(L, 1); // real
-    set_cfunc(L, wr, "load", l_ffi_load, rt);
-    // ffi.C error proxy
-    lua_newtable(L);
-    const int ctab = lua_gettop(L);
-    lua_newtable(L);
-    lua_pushcfunction(L, l_ffi_c_index);
-    lua_setfield(L, -2, "__index");
-    lua_setmetatable(L, ctab);
-    lua_setfield(L, wr, "C");
-    lua_setfield(L, env, "ffi");
     lua_pop(L, 1); // real ffi
   } else {
     lua_pop(L, 1);
@@ -1227,6 +1294,8 @@ bool parse_meta(lua_State *L, const wstring &meta_path, const string &name,
                 ModCandidate &cand) {
   const int base = lua_gettop(L);
   string p = wide_to_utf8(meta_path);
+  lua_pushcfunction(L, &lua_state::traceback_msgh);
+  const int msgh = lua_gettop(L);
   if (luaL_loadfile(L, p.c_str()) != LUA_OK) {
     const char *err = lua_tostring(L, -1);
     SPDLOG_WARN("wmtk: ignoring folder mod '{}': _META.lua load failed ({})",
@@ -1236,13 +1305,14 @@ bool parse_meta(lua_State *L, const wstring &meta_path, const string &name,
   }
   lua_newtable(L);
   lua_setfenv(L, -2);
-  if (lua_pcall(L, 0, 1, 0) != LUA_OK) {
+  if (lua_pcall(L, 0, 1, msgh) != LUA_OK) {
     const char *err = lua_tostring(L, -1);
     SPDLOG_WARN("wmtk: ignoring folder mod '{}': _META.lua error ({})", name,
                 err != nullptr ? err : "?");
     lua_settop(L, base);
     return false;
   }
+  lua_remove(L, msgh);
   if (!lua_istable(L, -1)) {
     SPDLOG_WARN("wmtk: ignoring folder mod '{}': _META.lua must return a table",
                 name);
@@ -1356,8 +1426,6 @@ bool parse_entry_return(lua_State *L, ModRuntime *rt, int result_idx,
         if (!lua_istable(L, -1)) {
           SPDLOG_WARN("wmtk: mod '{}' _wmtk.hooks must be a table", rt->name);
         } else {
-          static const char *kHookNames[5] = {"on_init", "on_frame", "on_imgui",
-                                              "on_command", "on_action"};
           lua_pushvalue(L, -1);
           const int hi = lua_gettop(L);
           lua_pushnil(L);
@@ -1365,12 +1433,9 @@ bool parse_entry_return(lua_State *L, ModRuntime *rt, int result_idx,
             // key -2, value -1
             const char *k =
                 lua_type(L, -2) == LUA_TSTRING ? lua_tostring(L, -2) : nullptr;
-            bool known = false;
-            if (k != nullptr)
-              for (const char *h : kHookNames)
-                if (strcmp(k, h) == 0)
-                  known = true;
-            if (!known) {
+            const HookId id =
+                k != nullptr ? hook_id_from_name(k) : HookId::Count;
+            if (id == HookId::Count) {
               SPDLOG_WARN("wmtk: mod '{}' unknown hook '{}'", rt->name,
                           k != nullptr ? k : "?");
             } else if (lua_type(L, -1) != LUA_TFUNCTION) {
@@ -1380,8 +1445,8 @@ bool parse_entry_return(lua_State *L, ModRuntime *rt, int result_idx,
               sol::object obj(L, lua_gettop(L));
               sol::function fn = obj.as<sol::function>();
               if (fn.valid()) {
-                *hook_for(hooks_out, k) = fn;
-                hooks_out.has[hook_index(k)] = true;
+                *slot_for(hooks_out, id) = fn;
+                hooks_out.has[hook_index(id)] = true;
                 has_hooks = true;
               }
             }
@@ -1420,6 +1485,8 @@ bool run_entry(ModRuntime *rt, bool &has_hooks) {
   lua_State *L = theLua().lua_state();
   const int base = lua_gettop(L);
   string entry = wide_to_utf8(rt->entry_w);
+  lua_pushcfunction(L, &lua_state::traceback_msgh);
+  const int msgh = lua_gettop(L);
   if (luaL_loadfile(L, entry.c_str()) != LUA_OK) {
     const char *err = lua_tostring(L, -1);
     SPDLOG_ERROR("wmtk: mod '{}' entry load failed: {}", rt->name,
@@ -1430,14 +1497,15 @@ bool run_entry(ModRuntime *rt, bool &has_hooks) {
   }
   lua_rawgeti(L, LUA_REGISTRYINDEX, rt->env_ref);
   lua_setfenv(L, -2);
-  if (lua_pcall(L, 0, 1, 0) != LUA_OK) {
+  if (lua_pcall(L, 0, 1, msgh) != LUA_OK) {
     const char *err = lua_tostring(L, -1);
-    SPDLOG_ERROR("wmtk: mod '{}' entry error: {}", rt->name,
+    SPDLOG_ERROR("wmtk: mod '{}' entry error:\n{}", rt->name,
                  err != nullptr ? err : "?");
     lua_settop(L, base);
     rt->failed = true;
     return false;
   }
+  lua_remove(L, msgh);
 
   // _META in entry warns but load continues
   lua_rawgeti(L, LUA_REGISTRYINDEX, rt->env_ref);
@@ -1448,6 +1516,7 @@ bool run_entry(ModRuntime *rt, bool &has_hooks) {
   lua_pop(L, 2);
 
   ModHookFns hooks;
+  hooks.name = rt->name;
   bool parsed_hooks = false;
   parse_entry_return(L, rt, lua_gettop(L), hooks, parsed_hooks);
   if (parsed_hooks) {
@@ -1469,15 +1538,28 @@ void load_native_dlls(ModRuntime *rt) {
   mod_native::fill_api(&api);
   for (const string &rel : rt->dlls) {
     wstring path;
-    if (!resolve_inside(rt->mod_dir_w, rel, path)) {
-      SPDLOG_WARN("wmtk: dll '{}' of mod '{}' outside mod folder; skipped", rel,
-                  rt->name);
-      continue;
-    }
-    if (!file_exists_w(path)) {
-      SPDLOG_WARN("wmtk: dll '{}' of mod '{}' not found; skipped", rel,
-                  rt->name);
-      continue;
+    if (sandbox_disabled()) {
+      path = normalize_abs(utf8_to_wide(rel), rt->mod_dir_w);
+      if (path.empty() || !file_exists_w(path)) {
+        if (!is_abs_input(utf8_to_wide(rel)))
+          path = normalize_abs(utf8_to_wide(rel), exe_dir_w());
+      }
+      if (path.empty() || !file_exists_w(path)) {
+        SPDLOG_WARN("wmtk: dll '{}' of mod '{}' not found; skipped", rel,
+                    rt->name);
+        continue;
+      }
+    } else {
+      if (!resolve_inside(rt->mod_dir_w, rel, path)) {
+        SPDLOG_WARN("wmtk: dll '{}' of mod '{}' outside mod folder; skipped",
+                    rel, rt->name);
+        continue;
+      }
+      if (!file_exists_w(path)) {
+        SPDLOG_WARN("wmtk: dll '{}' of mod '{}' not found; skipped", rel,
+                    rt->name);
+        continue;
+      }
     }
     HMODULE h = LoadLibraryW(path.c_str());
     if (h == nullptr) {
@@ -1744,6 +1826,9 @@ bool init() {
   for (size_t i = 0; i < args.size(); ++i)
     argt[i + 1] = args[i];
   lua["arg"] = argt;
+  g_no_sandbox = has_cli_flag(args, "--no-sandbox");
+  if (g_no_sandbox)
+    SPDLOG_WARN("wmtk: mod sandbox disabled (--no-sandbox)");
   trace::install(args); // no-op unless --trace present (see trace.cpp)
 
   // Load every mod from <dll_dir>\mods (fallback: .\mods)
@@ -1769,7 +1854,7 @@ bool init() {
         ++n_init;
     SPDLOG_DEBUG("wmtk: {} mod on_init hook(s) registered", n_init);
   }
-  call_lua("on_init");
+  call_lua(HookId::Init);
   return true;
 }
 

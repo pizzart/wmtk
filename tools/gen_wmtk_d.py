@@ -304,6 +304,8 @@ KNOWN_CALL_RETURNS = {
     "we::engine_ready": "boolean",
     "wmtk_overlay_visible": "boolean",
     "named_addr": "number",
+    "field_ptr_impl": "number",
+    "field_get_impl": "number",
     "find_code_cave": "number",
     "as_addr": "number",
     "pack_u32": "string",
@@ -627,7 +629,7 @@ FUNC_RE = re.compile(
 
 
 OBJECT_HELPER_TYPES = {
-    "as_addr": "number",
+    "as_addr": "number|table",
     "obj_num": "number",
     "obj_int": "number",
     "as_key": "number|string",
@@ -847,7 +849,7 @@ def parse_file(path):
     consts = []
     for m in re.finditer(
         r'([A-Za-z_]\w*)\s*\[\s*"(\w+)"\s*\]\s*=\s*'
-        r"([A-Za-z_]\w*(?:::\w+)*)\s*;",
+        r"(?:static_cast<[^>]+>\()?\s*([A-Za-z_]\w*(?:::\w+)*)\s*\)?\s*;",
         text,
     ):
         var, key, rhs = m.groups()
@@ -923,7 +925,7 @@ def resolve_path_expr(expr, var_path):
 # emit
 # ---------------------------------------------------------------------------
 
-API_CLASSES = """---@alias WmtkNamedAddress string
+API_CLASSES = """---@alias WmtkNamedAddress string|WmtkVar|WmtkStructField
 
 ---@alias WmtkCType
 ---| "void"
@@ -956,6 +958,22 @@ API_CLASSES = """---@alias WmtkNamedAddress string
 ---@field this? number|WmtkNamedAddress
 ---@field ret? WmtkCType
 
+--- Struct field descriptor (wmtk.structs.<Class>.<field>): byte offset +
+--- declared type within a struct, for wmtk.field_ptr / wmtk.field_get.
+---@class WmtkStructField
+---@field struct string
+---@field field string
+---@field offset integer
+---@field type string
+
+--- Variable descriptor (wmtk.vars.g.<name> / wmtk.vars.l.<name>): address
+--- is the preferred VA (for locals: the owning function VA), type is
+--- "global" or "local". Accepted anywhere an address/name is taken.
+---@class WmtkVar
+---@field name string
+---@field address integer
+---@field type string
+
 ---@alias WmtkReg
 ---| "eax"
 ---| "ebx"
@@ -967,13 +985,10 @@ API_CLASSES = """---@alias WmtkNamedAddress string
 
 ---@class WmtkInjectArg
 ---@field type? WmtkCType
----@field t? WmtkCType
 ---@field idx? number
----@field i? number
 
 ---@class WmtkInjectLocal
 ---@field type? WmtkCType
----@field t? WmtkCType
 ---@field reg? WmtkReg
 ---@field stack? string
 ---@field global? WmtkNamedAddress
@@ -981,33 +996,35 @@ API_CLASSES = """---@alias WmtkNamedAddress string
 
 ---@class WmtkInjectField
 ---@field type? WmtkCType
----@field t? WmtkCType
 ---@field off? number
 ---@field base? string
 
 --- mixin.inject / mixin.inject_c spec. `at` selects the applicable fields:
 --- - head (default) / return: hook target entry/epilogue. `args` = stack
 ---   args by idx (thiscall this is ctx.this), `ret` = return type, `addr` =
----   offset from target (number or "+0x.." string), `len`/`expect` = stolen
+---   offset from target (number or "+0x.." string), `expect_len`/`expect` = stolen
 ---   span (replayed), `conv`/`stack_bytes` = fake-return cleanup
 ---   (auto-detected when nil), plus `locals`/`fields` cells.
 --- - addr: hook interior address. `addr`: number = offset from target fn,
----   "+0x90" = local offset, "0xfb043009" = global VA. `len` (>=5,
----   boundary-extended) / `expect` guard the stolen span. Default replays
+---   "+0x90" = local offset, "0xfb043009" = global VA. `expect_len` (>=5,
+---   boundary-extended) / `expect` guard the stolen span (default expect_len 5). Default replays
 ---   stolen insns after the callback; `redirect=true` consumes them (callback
 ---   must replicate). `locals`/`fields` cells. ctx:exit(addr) jumps to addr
 ---   at any mode (wmtk.addr("Name") + 0xOFF for interior labels); bare
 ---   ctx:exit() at head/return cancels (fake return).
 --- - call: nth direct call to `target` (callee name or VA) inside host fn
 ---   (first inject arg). `shift` = before (default: bridge, then relocated
----   call) or after (call, then bridge). `nth` 1-based, -1 = last.
+---   call) or after (call, then bridge). `nth` 0-based, -1 = last.
 ---   `call_args` = callee stack args (arg0 at esp; exclusive with `args`).
----   `ret` = callee return type (after defaults i32, ctx.ret seeded).
+---   `call_ret` = callee return type (default i32 when shift=after; ctx.ret
+---   seeded). `ret` is the host function return type (not callee).
 ---   `redirect` (before only) skips the call. `expect` = prefix guard.
 --- - inst: nth instruction matching `target` inside host fn. `target`:
 ---   mnemonic ("mov", case-insensitive), text form "mov eax, 0x5a"
 ---   (mnemonic + register/immediate/[mem] operands), byte-string prefix
----   ("\\x99" style), or opcode byte number. `shift`/`nth` as call;
+---   ("\\x99" style), or opcode byte number. `shift`/`nth` as call (0-based);
+---   `call_ret` = return value type after instruction / skipped call (i32
+---   when shift=after); `ret` = host function return type.
 ---   default executes the insn (before: after callback; after: before
 ---   callback), `redirect` (before only, insn len>=5) skips it.
 --- Unwind: `unwind=true` on addr/call/inst enables ctx:flow{} cancel to
@@ -1020,6 +1037,9 @@ API_CLASSES = """---@alias WmtkNamedAddress string
 ---   fake-return / set ret; addr/call/inst: unwind with unwind=true, else
 ---   error). ctx:flow{addr=a} jumps to a; ctx:flow{addr=a, ret=v} = old
 ---   ctx:exit(a, v) (jump + ret cell write).
+--- Guards: mixin.guard(target, spec, guard[, fn]) installs guard checks
+--- separately at the same site, default priority 100, chained ahead of
+--- mixins); mixin.inject/inject_c reject spec.guard.
 --- Common: `expect` guard at site = raw byte string (contains non-printable
 ---   bytes) OR assembly text matched against instruction(s) at site
 ---   (e.g. "mov eax,ecx", "mov eax,[ecx+8]", "push esi; mov eax,ecx";
@@ -1030,15 +1050,26 @@ API_CLASSES = """---@alias WmtkNamedAddress string
 ---@field addr? number|WmtkNamedAddress
 ---@field ret? number
 
+---@class WmtkGuardCheck
+---@field type? WmtkCType
+---@field idx? number
+---@field reg? string
+---@field stack? string
+---@field cmp? WmtkGuardCmp|string
+---@field value? number
+---@field exit? boolean
+---@field addr? number|string
+
 ---@class WmtkInjectSpecHeadReturn
 ---@field at? "head"|"return"
 ---@field conv? WmtkCallConv
 ---@field ret? WmtkCType
 ---@field addr? number|string
----@field len? number
+---@field expect_len? number
 ---@field expect? string
 ---@field stack_bytes? number
 ---@field unwind? boolean
+---@field priority? number
 ---@field args? table<string, WmtkCType|WmtkInjectArg>
 ---@field locals? table<string, WmtkReg|WmtkInjectLocal>
 ---@field fields? table<string, WmtkInjectField>
@@ -1046,10 +1077,11 @@ API_CLASSES = """---@alias WmtkNamedAddress string
 ---@class WmtkInjectSpecAddr
 ---@field at? "addr"
 ---@field addr? number|string
----@field len? number
+---@field expect_len? number
 ---@field expect? string
 ---@field redirect? boolean
 ---@field unwind? boolean
+---@field priority? number
 ---@field locals? table<string, WmtkReg|WmtkInjectLocal>
 ---@field fields? table<string, WmtkInjectField>
 
@@ -1061,10 +1093,12 @@ API_CLASSES = """---@alias WmtkNamedAddress string
 ---@field redirect? boolean
 ---@field unwind? boolean
 ---@field ret? WmtkCType
+---@field call_ret? WmtkCType
 ---@field conv? WmtkCallConv
 ---@field stack_bytes? number
 ---@field expect? string
 ---@field call_args? table<string, WmtkCType|WmtkInjectArg>
+---@field priority? number
 ---@field locals? table<string, WmtkReg|WmtkInjectLocal>
 ---@field fields? table<string, WmtkInjectField>
 
@@ -1076,23 +1110,36 @@ API_CLASSES = """---@alias WmtkNamedAddress string
 ---@field redirect? boolean
 ---@field unwind? boolean
 ---@field ret? WmtkCType
+---@field call_ret? WmtkCType
 ---@field conv? WmtkCallConv
 ---@field stack_bytes? number
 ---@field expect? string
----@field len? number
+---@field expect_len? number
+---@field priority? number
 ---@field locals? table<string, WmtkReg|WmtkInjectLocal>
 ---@field fields? table<string, WmtkInjectField>
 
 ---@alias WmtkInjectSpec WmtkInjectSpecHeadReturn|WmtkInjectSpecAddr|WmtkInjectSpecCall|WmtkInjectSpecInst
+
+---@class WmtkMixinInfo
+---@field mode integer
+---@field priority integer
+---@field redirect boolean
+---@field site number
+---@field func number
+---@field cont number
+---@field id integer
+---@field label string
+---@field shift? "before"|"after"
+---@field nth? integer
+---@field call_target? number
 
 ---@class WmtkMixinCtx
 ---@field this number
 ---@field return_addr number
 ---@field ret number
 ---@field params table
----@field shift? "before"|"after"
----@field call_target? number
----@field call_nth? number
+---@field mi WmtkMixinInfo
 ---@field cancel fun(self: WmtkMixinCtx, v?: number)
 ---@field exit fun(self: WmtkMixinCtx, addr?: number|WmtkNamedAddress, v?: number)
 ---@field flow fun(self: WmtkMixinCtx, opts?: WmtkFlowOpts)
@@ -1104,8 +1151,8 @@ API_CLASSES = """---@alias WmtkNamedAddress string
 # wmtk.g.* accessor docs (create_table_with entries).
 G_DOCS = {
     "tsc_state": "TSC script state object.",
-    "game_data": "Game data object.",
-    "level": "Current level object.",
+    "g_scriptManager": "ScriptManager_G singleton (game_data).",
+    "gData": "HandleManager_Z singleton (level/GetPtr this).",
     "renderer": "Renderer object.",
     "split_mgr": "Split-screen manager object.",
     "fade_mgr": "Fade manager object.",
@@ -1207,14 +1254,24 @@ ADDRESS_NAME_PARAMS = {
     "wmtk.ptr": ("name",),
     "mixin.inject": ("target",),
     "mixin.inject_c": ("target",),
+    "mixin.guard": ("target",),
     "mixin.bytes": ("addr",),
     "mixin.resolve": ("name",),
 }
 
 PARAM_TYPE_OVERRIDES = {
+    ("wmtk.field_ptr", "ptr"): "number|table",
+    ("wmtk.field_ptr", "field"): "WmtkStructField|WmtkVar|table|string|number",
+    ("wmtk.field_ptr", "field_name"): "string",
+    ("wmtk.field_get", "ptr"): "number|table",
+    ("wmtk.field_get", "field"): "WmtkStructField|WmtkVar|table|string|number",
+    ("wmtk.field_get", "field_name"): "string",
     ("mixin.inject", "spec"): "WmtkInjectSpec",
     ("mixin.inject", "fn"): "fun(ctx: WmtkMixinCtx)",
     ("mixin.inject_c", "spec"): "WmtkInjectSpec",
+    ("mixin.guard", "spec"): "WmtkInjectSpec",
+    ("mixin.guard", "guard"): "table<string, WmtkGuardCheck>",
+    ("mixin.guard", "fn"): "fun(ctx: WmtkMixinCtx)?",
 }
 
 CALL_FUNCS = ("wmtk.call", "wmtk.call_thiscall", "wmtk.call_cdecl")
@@ -1319,10 +1376,10 @@ def build_named_tables(entries):
                 fns.setdefault(key, {})[member] = (name, alias_type)
         elif typ == "Global":
             for name in names:
-                vars_g[name] = name
+                vars_g[name] = (va, "global")
         elif typ == "Local":
             for name in names:
-                vars_l[name] = name
+                vars_l[name] = (va, "local")
     return fns, vars_g, vars_l, alias_types
 
 
@@ -1450,10 +1507,16 @@ def emit_api(path_funcs, consts, out):
         if info["consts"]:
             if path in TABLE_DOCS:
                 a(f"--- {TABLE_DOCS[path]}")
+            if path == "mixin.cmp":
+                a("---@enum WmtkGuardCmp")
             a(f"{path} = {{")
             for key, rhs in sorted(info["consts"]):
                 k = f'["{key}"]' if key in LUA_KEYWORDS else key
                 v = enum_values().get(rhs)
+                if v is None and rhs.startswith("Inject::Guard"):
+                    v = {"GuardGt": 0, "GuardGe": 1, "GuardEq": 2,
+                         "GuardLt": 3, "GuardLe": 4, "GuardNe": 5}.get(
+                        rhs.rsplit("::", 1)[1], 0)
                 if v is None and rhs.startswith("spdlog::level::"):
                     v = {"trace": 0, "debug": 1, "info": 2, "warn": 3,
                          "err": 4, "critical": 5, "off": 6}.get(
@@ -1554,11 +1617,17 @@ def emit_vars(vars_g, vars_l, out):
     a("wmtk.vars = {")
     a("    g = {")
     for name in sorted(vars_g):
-        a(f"        {lua_key(name)} = {lua_string(name)},")
+        va, typ = vars_g[name]
+        a("        ---@type WmtkVar")
+        a(f"        {lua_key(name)} = {{ name = {lua_string(name)}, "
+          f"address = 0x{va:x}, type = {lua_string(typ)} }},")
     a("    },")
     a("    l = {")
     for name in sorted(vars_l):
-        a(f"        {lua_key(name)} = {lua_string(name)},")
+        va, typ = vars_l[name]
+        a("        ---@type WmtkVar")
+        a(f"        {lua_key(name)} = {{ name = {lua_string(name)}, "
+          f"address = 0x{va:x}, type = {lua_string(typ)} }},")
     a("    },")
     a("}")
     write_if_changed(Path(out), "\n".join(lines) + "\n")

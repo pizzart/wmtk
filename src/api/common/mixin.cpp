@@ -143,8 +143,33 @@ struct Inject {
   int call_nth = 1;
   int call_cleanup = 0; // callee cleanup bytes for call_args base (after)
   bool call_cleanup_known = false;
-  Type ret_type = Type::I32;
-  int stack_bytes = 0; // callee-cleanup amount for EXIT at head
+  Type ret_type = Type::I32;       // host function return type (head/return)
+  Type call_ret_type = Type::Void; // call/inst return value type
+  int stack_bytes = 0;             // callee-cleanup amount for EXIT at head
+  // Priority chain at a shared site (higher runs first; guard-only
+  // injects default 100, mixins/guard-with-callback default 0)
+  int priority = 0;
+  enum GuardCmp : uint8_t {
+    GuardGt,
+    GuardGe,
+    GuardEq,
+    GuardLt,
+    GuardLe,
+    GuardNe
+  };
+  struct GuardCheck {
+    CellSpec cell;
+    uint8_t cmp = GuardEq;
+    double value = 0;
+    bool has_exit = false;
+    bool has_jump = false;
+    uintptr_t jump_runtime = 0;
+  };
+  vector<GuardCheck> guards;
+  string stolen_bytes; // owner only: site bytes for chained expect checks
+  Inject *chain_next = nullptr;
+  Inject *chain_head = nullptr;
+  bool chain_owner = false;
   vector<CellSpec> cells;
   sol::function fn;
   bool fn_valid =
@@ -448,19 +473,208 @@ uintptr_t pref_of_runtime(uintptr_t rt) {
   return rt;
 }
 
-// Lua target arg: string name (unique registry lookup) or number (preferred VA)
+// --- error log context helpers ---------------------------------------------
+
+const char *mode_name_cstr(Mode m) {
+  switch (m) {
+  case Mode::Head:
+    return "head";
+  case Mode::Return:
+    return "return";
+  case Mode::Addr:
+    return "addr";
+  case Mode::Call:
+    return "call";
+  case Mode::Inst:
+    return "inst";
+  }
+  return "?";
+}
+
+const char *conv_name_cstr(Conv c) {
+  switch (c) {
+  case Conv::Cdecl:
+    return "cdecl";
+  case Conv::Thiscall:
+    return "thiscall";
+  case Conv::Stdcall:
+    return "stdcall";
+  case Conv::Fastcall:
+    return "fastcall";
+  }
+  return "?";
+}
+
+const char *type_name_cstr(Type t) {
+  switch (t) {
+  case Type::Void:
+    return "void";
+  case Type::U8:
+    return "u8";
+  case Type::I8:
+    return "i8";
+  case Type::U16:
+    return "u16";
+  case Type::I16:
+    return "i16";
+  case Type::U32:
+    return "u32";
+  case Type::I32:
+    return "i32";
+  case Type::Ptr:
+    return "ptr";
+  case Type::F32:
+    return "f32";
+  case Type::F64:
+    return "f64";
+  case Type::I64:
+    return "i64";
+  case Type::U64:
+    return "u64";
+  }
+  return "?";
+}
+
+string hex_bytes(const string &s, size_t max = 32) {
+  string out;
+  const size_t n = std::min(s.size(), max);
+  for (size_t i = 0; i < n; ++i) {
+    if (i != 0)
+      out += ' ';
+    out += fmt::format("{:02X}", static_cast<unsigned char>(s[i]));
+  }
+  if (s.size() > max)
+    out += fmt::format(" ...(+{})", s.size() - max);
+  return out;
+}
+
+string lua_traceback_str(lua_State *L, int level = 1) {
+  return lua_state::traceback_str(L, level);
+}
+
+string describe_lua_obj_impl(const sol::object &o, int depth) {
+  if (!o.valid())
+    return "nil";
+  switch (o.get_type()) {
+  case sol::type::none:
+    return "none";
+  case sol::type::lua_nil:
+    return "nil";
+  case sol::type::boolean:
+    return o.as<bool>() ? "bool(true)" : "bool(false)";
+  case sol::type::number: {
+    double d = o.as<double>();
+    return fmt::format("number({:g} / 0x{:X})", d,
+                       static_cast<uint32_t>(static_cast<int64_t>(d)));
+  }
+  case sol::type::string: {
+    string s = o.as<string>();
+    if (s.size() > 200)
+      s = s.substr(0, 200) + "...";
+    return "string('" + s + "')";
+  }
+  case sol::type::function:
+    return "function";
+  case sol::type::userdata:
+    return "userdata";
+  case sol::type::thread:
+    return "thread";
+  case sol::type::lightuserdata:
+    return "lightuserdata";
+  case sol::type::table: {
+    if (depth > 1)
+      return "table{...}";
+    sol::table t = o.as<sol::table>();
+    string fields;
+    const char *keys[] = {"name",   "address", "type", "struct", "field",
+                          "offset", "conv",    "this", "ret"};
+    for (const char *k : keys) {
+      sol::object v = t[k];
+      if (!v.valid())
+        continue;
+      if (!fields.empty())
+        fields += ',';
+      fields += k;
+      fields += '=';
+      fields += describe_lua_obj_impl(v, depth + 1);
+    }
+    if (fields.empty()) {
+      string ks;
+      int n = 0;
+      for (auto &kv : t) {
+        if (n >= 8) {
+          ks += ",...";
+          break;
+        }
+        if (!ks.empty())
+          ks += ',';
+        ks += describe_lua_obj_impl(sol::object(kv.first), depth + 1);
+        ++n;
+      }
+      fields = "keys{" + ks + "}";
+    }
+    return "table{" + fields + "}";
+  }
+  default:
+    return "other";
+  }
+}
+
+string describe_lua_obj(const sol::object &o) {
+  try {
+    return describe_lua_obj_impl(o, 0);
+  } catch (...) {
+    return "<unprintable>";
+  }
+}
+
+string inject_summary(const Inject &inj) {
+  string out = fmt::format(
+      "mixin id={} label='{}' mode={} func=0x{:X} site=0x{:X} cont=0x{:X} "
+      "priority={} redirect={} ret={} stack_bytes={} handler='{}'",
+      inj.id, inj.label, mode_name_cstr(inj.mode), pref_of_runtime(inj.func),
+      pref_of_runtime(inj.site), pref_of_runtime(inj.cont), inj.priority,
+      inj.redirect, type_name_cstr(inj.ret_type), inj.stack_bytes, inj.handler);
+  if (inj.mode == Mode::Call || inj.mode == Mode::Inst) {
+    out += fmt::format(" shift={} nth={} call_target=0x{:X}",
+                       inj.call_after ? "after" : "before", inj.call_nth,
+                       pref_of_runtime(inj.call_target));
+  }
+  if (inj.fn_valid)
+    out += " fn=lua";
+  return out;
+}
+
+// Lua target arg: string name (unique registry lookup), var/field
+// descriptor table, or number (preferred VA)
 uintptr_t resolve_target(const sol::object &target, const char *what) {
+  if (target.is<sol::table>()) {
+    sol::table t = target.as<sol::table>();
+    sol::object addr_o = t["address"];
+    sol::object name_o = t["name"];
+    if (!addr_o.valid() && name_o.valid() && name_o.is<string>()) {
+      string name = name_o.as<string>();
+      uintptr_t pref = we::resolve_named_va(name.c_str());
+      if (pref == 0)
+        throw sol::error(string("mixin: ") + what + " name '" + name +
+                         "' not found or ambiguous (" +
+                         describe_lua_obj(target) + ")");
+      return runtime_of_pref(pref);
+    }
+  }
   if (target.is<string>()) {
     string name = target.as<string>();
     uintptr_t pref = we::resolve_named_va(name.c_str());
     if (pref == 0)
       throw sol::error(string("mixin: ") + what + " name '" + name +
-                       "' not found or ambiguous");
+                       "' not found or ambiguous (" + describe_lua_obj(target) +
+                       ")");
     return runtime_of_pref(pref);
   }
   uintptr_t n = as_addr(target);
   if (n == 0)
-    throw sol::error(string("mixin: ") + what + " needs name or address");
+    throw sol::error(string("mixin: ") + what + " needs name or address (got " +
+                     describe_lua_obj(target) + ")");
   // Numbers are preferred VAs inside the exe image; runtime addresses
   // (in-image when rebased, or heap/vtable pointers outside it) pass
   // through unchanged - wmtk.call targets include vtable slot34 fns
@@ -492,6 +706,92 @@ int64_t spec_num(const sol::table &spec, const char *key, int64_t def) {
 bool spec_has(const sol::table &spec, const char *key) {
   sol::object o = spec[key];
   return o.valid();
+}
+
+string describe_spec_subtable(const sol::table &spec, const char *key,
+                              size_t cap = 600) {
+  sol::object o = spec[key];
+  if (!o.valid())
+    return string();
+  if (!o.is<sol::table>())
+    return describe_lua_obj(o);
+  sol::table t = o.as<sol::table>();
+  string out = "{";
+  for (auto &kv : t) {
+    if (out.size() > cap) {
+      out += ",...";
+      break;
+    }
+    if (out.size() > 1)
+      out += ',';
+    out += describe_lua_obj(sol::object(kv.first));
+    out += ':';
+    out += describe_lua_obj(sol::object(kv.second));
+  }
+  out += '}';
+  return out;
+}
+
+string describe_spec_for_log(const sol::table &spec, const sol::object &target,
+                             const sol::function &fn, const string &handler,
+                             bool is_guard) {
+  try {
+    string out = "target=" + describe_lua_obj(target);
+    out += fn.valid() ? " fn=lua" : " fn=none";
+    out += " handler='" + handler + "'";
+    out += is_guard ? " guard=true" : " guard=false";
+    out += " resolved_site=";
+    try {
+      uintptr_t rt = resolve_target(target, "target");
+      out += fmt::format("0x{:X}", pref_of_runtime(rt));
+    } catch (const std::exception &e) {
+      out += string("unresolved(") + e.what() + ")";
+    } catch (...) {
+      out += "unresolved";
+    }
+    string keys;
+    for (auto &kv : spec) {
+      if (keys.size() > 300) {
+        keys += ",...";
+        break;
+      }
+      if (!keys.empty())
+        keys += ',';
+      keys += describe_lua_obj(sol::object(kv.first));
+    }
+    out += " keys=[" + keys + "]";
+    const char *keys_list[] = {"at",  "addr",       "target",   "shift",
+                               "nth", "expect_len", "priority", "conv",
+                               "ret", "call_ret",   "redirect", "unwind"};
+    for (const char *k : keys_list) {
+      if (!spec_has(spec, k))
+        continue;
+      out += fmt::format(" {}={}", k, describe_lua_obj(spec[k]));
+    }
+    sol::object exp = spec["expect"];
+    if (exp.valid()) {
+      if (exp.is<string>()) {
+        string s = exp.as<string>();
+        bool printable = true;
+        for (unsigned char c : s)
+          if (c < 0x20 || c > 0x7e)
+            printable = false;
+        out += printable ? " expect_asm='" + s + "'"
+                         : " expect_hex=[" + hex_bytes(s) + "]";
+      } else {
+        out += " expect=" + describe_lua_obj(exp);
+      }
+    }
+    const char *subkeys[] = {"args", "call_args", "locals", "fields", "guard"};
+    for (const char *k : subkeys) {
+      if (!spec_has(spec, k))
+        continue;
+      out += fmt::format(" {}={}", k, describe_spec_subtable(spec, k));
+    }
+    return out;
+  } catch (...) {
+    return "spec=<unprintable>";
+  }
 }
 
 string trim_copy(const string &s) {
@@ -544,8 +844,6 @@ uintptr_t resolve_numeric_va(uint64_t v) {
 
 string type_str_of(const sol::table &t) {
   sol::object o = t["type"];
-  if (o.get_type() == sol::type::lua_nil)
-    o = t["t"];
   return o.is<string>() ? o.as<string>() : string("i32");
 }
 
@@ -607,6 +905,62 @@ uintptr_t cell_addr(const BridgeCtx &b, const CellSpec &c) {
   return 0;
 }
 
+string cell_value_desc(const BridgeCtx &b, const CellSpec &c) {
+  const uintptr_t a = cell_addr(b, c);
+  const double v = read_typed(a, c.type);
+  switch (c.type) {
+  case Type::F32:
+  case Type::F64:
+    return fmt::format("{}={:g}", c.name, v);
+  case Type::I32:
+    return fmt::format("{}={:d}", c.name, static_cast<int32_t>(v));
+  case Type::U32:
+  case Type::Ptr:
+    return fmt::format("{}={} (0x{:08X})", c.name, static_cast<uint32_t>(v),
+                       static_cast<uint32_t>(v));
+  case Type::U8:
+  case Type::I8:
+  case Type::U16:
+  case Type::I16:
+  case Type::I64:
+  case Type::U64:
+  default:
+    return fmt::format("{}={:g}", c.name, v);
+  }
+}
+
+string bridge_summary(const BridgeCtx &b) {
+  const Inject &inj = *b.inj;
+  string out = inject_summary(inj);
+  out +=
+      fmt::format(" regs[eax=0x{:08X} ecx=0x{:08X} edx=0x{:08X} ebx=0x{:08X} "
+                  "esi=0x{:08X} edi=0x{:08X} ebp=0x{:08X} esp=0x{:08X} "
+                  "eflags=0x{:08X}]",
+                  b.snap[kSnapEax], b.snap[kSnapEcx], b.snap[kSnapEdx],
+                  b.snap[kSnapEbx], b.snap[kSnapEsi], b.snap[kSnapEdi],
+                  b.snap[kSnapEbp], orig_esp_of(b), b.snap[kSnapFlags]);
+  if (!inj.cells.empty()) {
+    out += " cells{";
+    for (size_t i = 0; i < inj.cells.size(); ++i) {
+      if (i != 0)
+        out += ' ';
+      out += cell_value_desc(b, inj.cells[i]);
+    }
+    out += '}';
+  }
+  out += " stack[";
+  for (int i = 0; i < 6; ++i) {
+    uint32_t w = 0;
+    if (!mem_read<uint32_t>(orig_esp_of(b) + static_cast<uintptr_t>(i) * 4, w))
+      break;
+    if (i != 0)
+      out += ',';
+    out += fmt::format("+0x{:X}:0x{:08X}", i * 4, w);
+  }
+  out += ']';
+  return out;
+}
+
 const CellSpec *find_cell(const Inject &inj, const string &name) {
   for (const auto &c : inj.cells)
     if (c.name == name)
@@ -614,11 +968,16 @@ const CellSpec *find_cell(const Inject &inj, const string &name) {
   return nullptr;
 }
 
-void set_ret_value(BridgeCtx &b, const sol::object &v) {
+Type value_ret_type(const Inject &inj) {
+  return (inj.mode == Mode::Call || inj.mode == Mode::Inst) ? inj.call_ret_type
+                                                            : inj.ret_type;
+}
+
+void set_ret_value_as(BridgeCtx &b, const sol::object &v, Type rt) {
   double d = v.is<bool>()     ? (v.as<bool>() ? 1 : 0)
              : v.is<double>() ? v.as<double>()
                               : static_cast<double>(as_addr(v));
-  switch (b.inj->ret_type) {
+  switch (rt) {
   case Type::F64: {
     double x = d;
     uint64_t bits = 0;
@@ -648,8 +1007,12 @@ void set_ret_value(BridgeCtx &b, const sol::object &v) {
   b.meta[kMetaHasRet] = 1;
 }
 
+void set_ret_value(BridgeCtx &b, const sol::object &v) {
+  set_ret_value_as(b, v, value_ret_type(*b.inj));
+}
+
 double get_ret_value(const BridgeCtx &b) {
-  switch (b.inj->ret_type) {
+  switch (value_ret_type(*b.inj)) {
   case Type::F64: {
     uint64_t bits =
         b.meta[kMetaRetLo] | (static_cast<uint64_t>(b.meta[kMetaRetHi]) << 32);
@@ -785,13 +1148,24 @@ sol::object ctx_index(MixinCtx &self, const string &key) {
     mem_read<uint32_t>(orig_esp_of(b), ra);
     return sol::make_object(lua, static_cast<double>(ra));
   }
-  if (key == "shift" &&
-      (b.inj->mode == Mode::Call || b.inj->mode == Mode::Inst))
-    return sol::make_object(lua, b.inj->call_after ? "after" : "before");
-  if (key == "call_target" && b.inj->mode == Mode::Call)
-    return sol::make_object(lua, static_cast<double>(b.inj->call_target));
-  if (key == "call_nth" && b.inj->mode == Mode::Call)
-    return sol::make_object(lua, static_cast<double>(b.inj->call_nth));
+  if (key == "mi") {
+    sol::table mi = lua.create_table();
+    mi["mode"] = static_cast<int>(b.inj->mode);
+    mi["priority"] = b.inj->priority;
+    mi["redirect"] = b.inj->redirect;
+    mi["site"] = static_cast<double>(b.inj->site);
+    mi["func"] = static_cast<double>(b.inj->func);
+    mi["cont"] = static_cast<double>(b.inj->cont);
+    mi["id"] = b.inj->id;
+    mi["label"] = b.inj->label;
+    if (b.inj->mode == Mode::Call || b.inj->mode == Mode::Inst) {
+      mi["shift"] = b.inj->call_after ? "after" : "before";
+      mi["nth"] = b.inj->call_nth;
+      if (b.inj->mode == Mode::Call)
+        mi["call_target"] = static_cast<double>(b.inj->call_target);
+    }
+    return sol::make_object(lua, mi);
+  }
   if (key == "ret")
     return sol::make_object(lua, get_ret_value(b));
   if (key == "params" && b.inj->params.valid())
@@ -810,13 +1184,15 @@ void ctx_new_index(MixinCtx &self, const string &key, const sol::object &v) {
 void ctx_cancel(MixinCtx &self, sol::optional<double> v) {
   BridgeCtx &b = *self.b;
   if (b.inj->mode == Mode::Addr) {
-    SPDLOG_ERROR(
-        "wmtk.mixin: cancel only valid at head/return/call/inst hooks");
+    SPDLOG_ERROR("wmtk.mixin: cancel only valid at head/return/call/inst "
+                 "hooks ({})",
+                 bridge_summary(b));
     return;
   }
   if (b.inj->mode == Mode::Inst) {
     if (b.inj->call_after) {
-      SPDLOG_ERROR("wmtk.mixin: cancel at inst only valid shift=before");
+      SPDLOG_ERROR("wmtk.mixin: cancel at inst only valid shift=before ({})",
+                   bridge_summary(b));
       return;
     }
     if (v.has_value())
@@ -826,7 +1202,8 @@ void ctx_cancel(MixinCtx &self, sol::optional<double> v) {
   }
   if (b.inj->mode == Mode::Call) {
     if (b.inj->call_after) {
-      SPDLOG_ERROR("wmtk.mixin: cancel at call only valid shift=before");
+      SPDLOG_ERROR("wmtk.mixin: cancel at call only valid shift=before ({})",
+                   bridge_summary(b));
       return;
     }
     if (v.has_value())
@@ -848,14 +1225,17 @@ void ctx_exit(MixinCtx &self, const sol::object &target,
       ctx_cancel(self, v);
       return;
     }
-    SPDLOG_ERROR("wmtk.mixin: ctx:exit at addr/call/inst needs target addr");
+    SPDLOG_ERROR("wmtk.mixin: ctx:exit at addr/call/inst needs target addr "
+                 "(target={}, {})",
+                 describe_lua_obj(target), bridge_summary(b));
     return;
   }
   uintptr_t t = 0;
   try {
     t = resolve_target(target, "exit target");
   } catch (const std::exception &e) {
-    SPDLOG_ERROR("wmtk.mixin: ctx:exit failed: {}", e.what());
+    SPDLOG_ERROR("wmtk.mixin: ctx:exit failed: {} (target={}, {})", e.what(),
+                 describe_lua_obj(target), bridge_summary(b));
     return;
   }
   if (v.has_value())
@@ -870,7 +1250,8 @@ void ctx_flow(MixinCtx &self, const sol::object &opts) {
   sol::object addr_o, ret_o;
   if (opts.valid()) {
     if (!opts.is<sol::table>()) {
-      SPDLOG_ERROR("wmtk.mixin: ctx:flow expects options table");
+      SPDLOG_ERROR("wmtk.mixin: ctx:flow expects options table (got {}, {})",
+                   describe_lua_obj(opts), bridge_summary(b));
       return;
     }
     sol::table t = opts.as<sol::table>();
@@ -892,7 +1273,8 @@ void ctx_flow(MixinCtx &self, const sol::object &opts) {
       else if (ret_o.is<bool>())
         val = ret_o.as<bool>() ? 1 : 0;
       else {
-        SPDLOG_ERROR("wmtk.mixin: ctx:flow ret must be numeric");
+        SPDLOG_ERROR("wmtk.mixin: ctx:flow ret must be numeric (ret={}, {})",
+                     describe_lua_obj(ret_o), bridge_summary(b));
         return;
       }
       ctx_cancel(self, val);
@@ -900,19 +1282,21 @@ void ctx_flow(MixinCtx &self, const sol::object &opts) {
     }
     if (!b.inj->unwind || b.inj->unwind_pending == 0) {
       SPDLOG_ERROR("wmtk.mixin: ctx:flow cancel at addr/call/inst needs "
-                   "unwind=true");
+                   "unwind=true ({})",
+                   bridge_summary(b));
       return;
     }
     uint32_t cur_esp = static_cast<uint32_t>(orig_esp_of(b));
     const UnwindSnap *s =
         unwind_find_snap(static_cast<uint32_t>(b.inj->func), cur_esp);
     if (s == nullptr) {
-      SPDLOG_ERROR("wmtk.mixin: ctx:flow no active head snapshot for 0x{:X}",
-                   b.inj->func);
+      SPDLOG_ERROR("wmtk.mixin: ctx:flow no active head snapshot for 0x{:X} "
+                   "({})",
+                   pref_of_runtime(b.inj->func), bridge_summary(b));
       return;
     }
     if (has_ret)
-      set_ret_value(b, ret_o);
+      set_ret_value_as(b, ret_o, b.inj->ret_type);
     auto *p = ptr_at<UnwindPending>(b.inj->unwind_pending);
     p->ebx = s->ebx;
     p->esi = s->esi;
@@ -928,7 +1312,8 @@ void ctx_flow(MixinCtx &self, const sol::object &opts) {
   try {
     t = resolve_target(addr_o, "flow addr");
   } catch (const std::exception &e) {
-    SPDLOG_ERROR("wmtk.mixin: ctx:flow addr failed: {}", e.what());
+    SPDLOG_ERROR("wmtk.mixin: ctx:flow addr failed: {} (addr={}, {})", e.what(),
+                 describe_lua_obj(addr_o), bridge_summary(b));
     return;
   }
   if (has_ret)
@@ -943,7 +1328,8 @@ void ctx_jump(MixinCtx &self, const sol::object &target,
   try {
     t = resolve_target(target, "jump target");
   } catch (const std::exception &e) {
-    SPDLOG_ERROR("wmtk.mixin: ctx:jump failed: {}", e.what());
+    SPDLOG_ERROR("wmtk.mixin: ctx:jump failed: {} (target={}, {})", e.what(),
+                 describe_lua_obj(target), bridge_summary(*self.b));
     return;
   }
   if (off.has_value())
@@ -964,11 +1350,7 @@ void ctx_set(MixinCtx &self, const string &name, const sol::object &v) {
 int g_ctx_orig_index_ref = 0;
 
 // lua_pcall msgh for raw callback path: error object -> traceback string
-int ctx_traceback_msgh(lua_State *L) {
-  const char *msg = lua_tostring(L, 1);
-  luaL_traceback(L, L, msg != nullptr ? msg : "(error object)", 1);
-  return 1;
-}
+int ctx_traceback_msgh(lua_State *L) { return lua_state::traceback_msgh(L); }
 
 int ctx_index_delegate(lua_State *L) {
   lua_rawgeti(L, LUA_REGISTRYINDEX, g_ctx_orig_index_ref);
@@ -1011,17 +1393,23 @@ int ctx_index_raw(lua_State *L) {
     }
     return 1;
   }
-  if (std::strcmp(key, "shift") == 0 &&
-      (b.inj->mode == Mode::Call || b.inj->mode == Mode::Inst)) {
-    lua_pushstring(L, b.inj->call_after ? "after" : "before");
-    return 1;
-  }
-  if (std::strcmp(key, "call_target") == 0 && b.inj->mode == Mode::Call) {
-    lua_pushnumber(L, static_cast<double>(b.inj->call_target));
-    return 1;
-  }
-  if (std::strcmp(key, "call_nth") == 0 && b.inj->mode == Mode::Call) {
-    lua_pushnumber(L, b.inj->call_nth);
+  if (std::strcmp(key, "mi") == 0) {
+    sol::table mi = theLua().create_table();
+    mi["mode"] = static_cast<int>(b.inj->mode);
+    mi["priority"] = b.inj->priority;
+    mi["redirect"] = b.inj->redirect;
+    mi["site"] = static_cast<double>(b.inj->site);
+    mi["func"] = static_cast<double>(b.inj->func);
+    mi["cont"] = static_cast<double>(b.inj->cont);
+    mi["id"] = b.inj->id;
+    mi["label"] = b.inj->label;
+    if (b.inj->mode == Mode::Call || b.inj->mode == Mode::Inst) {
+      mi["shift"] = b.inj->call_after ? "after" : "before";
+      mi["nth"] = b.inj->call_nth;
+      if (b.inj->mode == Mode::Call)
+        mi["call_target"] = static_cast<double>(b.inj->call_target);
+    }
+    mi.push();
     return 1;
   }
   if (std::strcmp(key, "ret") == 0) {
@@ -1158,6 +1546,7 @@ string build_cave(const Inject &inj, const string &stolen, uintptr_t cave_at,
   using namespace patch_asm;
   CaveBuilder cb;
   cb.at = cave_at;
+  const Type vt = (inj.mode == Mode::Inst) ? inj.call_ret_type : inj.ret_type;
   // at=inst shift=after: execute stolen span verbatim first, bridge after
   if (inj.mode == Mode::Inst && inj.call_after)
     cb.code += stolen;
@@ -1202,8 +1591,7 @@ string build_cave(const Inject &inj, const string &stolen, uintptr_t cave_at,
   cb.bytes("\x83\x7C\x24\x30\x00", 5); // cmp dword [esp+48],0 (has_ret)
   cb.jcc(0x84, "pass_no_ret");         // je skip ret load
   cb.code += encode_mov_rm(0, 4, 40);  // mov eax,[esp+40] ret_lo
-  if (inj.ret_type == Type::I64 || inj.ret_type == Type::U64 ||
-      inj.ret_type == Type::F64)
+  if (vt == Type::I64 || vt == Type::U64 || vt == Type::F64)
     cb.code += encode_mov_rm(2, 4, 44); // mov edx,[esp+44] ret_hi
   cb.label("pass_no_ret");
   emit_pop_snapshot(cb);
@@ -1255,12 +1643,11 @@ string build_cave(const Inject &inj, const string &stolen, uintptr_t cave_at,
     cb.bytes("\x83\x7C\x24\x30\x00", 5); // cmp has_ret
     cb.jcc(0x84, "skipinst_no_ret");
     cb.code += encode_mov_rm(0, 4, 40);
-    if (inj.ret_type == Type::I64 || inj.ret_type == Type::U64 ||
-        inj.ret_type == Type::F64)
+    if (vt == Type::I64 || vt == Type::U64 || vt == Type::F64)
       cb.code += encode_mov_rm(2, 4, 44);
-    if (inj.ret_type == Type::F32)
+    if (vt == Type::F32)
       cb.bytes("\xD9\x44\x24\x28", 4);
-    if (inj.ret_type == Type::F64)
+    if (vt == Type::F64)
       cb.bytes("\xDB\x44\x24\x28", 4);
     cb.label("skipinst_no_ret");
     emit_pop_snapshot(cb);
@@ -1323,8 +1710,8 @@ string build_call_cave(const Inject &inj, uintptr_t cave_at,
     cb.bytes("\x83\x7C\x24\x30\x00", 5); // has_ret: load eax/edx from meta
     cb.jcc(0x84, "pass_no_ret");
     cb.code += encode_mov_rm(0, 4, 40);
-    if (inj.ret_type == Type::I64 || inj.ret_type == Type::U64 ||
-        inj.ret_type == Type::F64)
+    if (inj.call_ret_type == Type::I64 || inj.call_ret_type == Type::U64 ||
+        inj.call_ret_type == Type::F64)
       cb.code += encode_mov_rm(2, 4, 44);
     cb.label("pass_no_ret");
   }
@@ -1361,12 +1748,12 @@ string build_call_cave(const Inject &inj, uintptr_t cave_at,
   cb.bytes("\x83\x7C\x24\x30\x00", 5); // cmp has_ret
   cb.jcc(0x84, "skip_no_ret");
   cb.code += encode_mov_rm(0, 4, 40);
-  if (inj.ret_type == Type::I64 || inj.ret_type == Type::U64 ||
-      inj.ret_type == Type::F64)
+  if (inj.call_ret_type == Type::I64 || inj.call_ret_type == Type::U64 ||
+      inj.call_ret_type == Type::F64)
     cb.code += encode_mov_rm(2, 4, 44);
-  if (inj.ret_type == Type::F32)
+  if (inj.call_ret_type == Type::F32)
     cb.bytes("\xD9\x44\x24\x28", 4);
-  if (inj.ret_type == Type::F64)
+  if (inj.call_ret_type == Type::F64)
     cb.bytes("\xDB\x44\x24\x28", 4);
   cb.label("skip_no_ret");
   emit_pop_snapshot(cb);
@@ -1413,128 +1800,199 @@ extern "C" int mixin_bridge(int id, uint32_t *snap) {
   }
   if (inj == nullptr)
     return 0;
-  ProfScope prof(inj);
-  if (inj->mode == Mode::Head && inj->unwind_capture) {
-    uint32_t entry_esp = meta[kMetaOrigEsp];
-    uint32_t ret = 0;
-    mem_read(entry_esp, ret);
-    unwind_capture_snap(static_cast<uint32_t>(inj->func), entry_esp, ret,
-                        snap[kSnapEbx], snap[kSnapEsi], snap[kSnapEdi],
-                        snap[kSnapEbp], snap[kSnapFlags],
-                        static_cast<uint32_t>(inj->stack_bytes));
-  }
-  if (inj->mode == Mode::Call || inj->mode == Mode::Inst) {
-    if (inj->call_after && inj->ret_type != Type::Void &&
-        inj->ret_type != Type::F32 && inj->ret_type != Type::F64) {
-      meta[kMetaRetLo] = snap[kSnapEax];
-      meta[kMetaRetHi] = snap[kSnapEdx];
-      meta[kMetaHasRet] = 1;
+  // Priority chain at this site (owner cave): guards/mixins in descending
+  // priority order; first EXIT/JUMP action stops the chain
+  Inject *owner = inj;
+  for (Inject *cur = owner->chain_head != nullptr ? owner->chain_head : owner;
+       cur != nullptr; cur = cur->chain_next) {
+    inj = cur;
+    ProfScope prof(inj);
+    if (inj->mode == Mode::Head && inj->unwind_capture) {
+      uint32_t entry_esp = meta[kMetaOrigEsp];
+      uint32_t ret = 0;
+      mem_read(entry_esp, ret);
+      unwind_capture_snap(static_cast<uint32_t>(inj->func), entry_esp, ret,
+                          snap[kSnapEbx], snap[kSnapEsi], snap[kSnapEdi],
+                          snap[kSnapEbp], snap[kSnapFlags],
+                          static_cast<uint32_t>(inj->stack_bytes));
     }
-  }
-  // Lua state is single-threaded: Lua callbacks only on the owner thread.
-  // C handlers below run on any thread (they never enter the VM)
-  if (inj->handler.empty() && g_lua_thread != 0 &&
-      GetCurrentThreadId() != g_lua_thread) {
-    // Site-mode stolen insns are normally replicated by the callback;
-    // with no callback on this thread, replay them verbatim instead
-    if (inj->mode == Mode::Addr ||
-        (inj->mode == Mode::Inst && !inj->call_after))
-      meta[kMetaReplay] = 1;
-    prof.passthrough = true;
-    return 0;
-  }
+    if (inj->mode == Mode::Call || inj->mode == Mode::Inst) {
+      if (inj->call_after && inj->call_ret_type != Type::Void &&
+          inj->call_ret_type != Type::F32 && inj->call_ret_type != Type::F64) {
+        meta[kMetaRetLo] = snap[kSnapEax];
+        meta[kMetaRetHi] = snap[kSnapEdx];
+        meta[kMetaHasRet] = 1;
+      }
+    }
+    // Guard checks (any thread): fail+addr/exit stops chain, fail alone
+    // skips only this inject, all-pass on guard-only inject continues chain
+    if (!inj->guards.empty()) {
+      BridgeCtx bc{inj, snap, meta};
+      bool skip_inject = false;
+      for (const auto &gc : inj->guards) {
+        const double v = read_typed(cell_addr(bc, gc.cell), gc.cell.type);
+        bool pass = false;
+        switch (gc.cmp) {
+        case Inject::GuardGt:
+          pass = v > gc.value;
+          break;
+        case Inject::GuardGe:
+          pass = v >= gc.value;
+          break;
+        case Inject::GuardEq:
+          pass = v == gc.value;
+          break;
+        case Inject::GuardLt:
+          pass = v < gc.value;
+          break;
+        case Inject::GuardLe:
+          pass = v <= gc.value;
+          break;
+        case Inject::GuardNe:
+          pass = v != gc.value;
+          break;
+        }
+        if (!pass) {
+          if (gc.has_jump) {
+            meta[kMetaAction] = WMTK_ACT_JUMP;
+            meta[kMetaTarget] = static_cast<uint32_t>(gc.jump_runtime);
+            meta[kMetaRetLo] = 0;
+            meta[kMetaRetHi] = 0;
+            meta[kMetaHasRet] = 1;
+            return 0;
+          }
+          if (gc.has_exit) {
+            meta[kMetaAction] = WMTK_ACT_EXIT;
+            meta[kMetaRetLo] = 0;
+            meta[kMetaRetHi] = 0;
+            meta[kMetaHasRet] = 1;
+            return 0;
+          }
+          skip_inject = true;
+          break;
+        }
+      }
+      if (skip_inject)
+        continue;
+      if (!inj->fn_valid && inj->handler.empty())
+        continue;
+    }
 
-  if (!inj->handler.empty()) {
-    WmtkHookHandler handler_fn = inj->handler_fn;
-    if (handler_fn == nullptr) {
-      const auto it = g_handlers.find(inj->handler);
-      if (it == g_handlers.end())
+    // Lua state is single-threaded: Lua callbacks only on the owner thread.
+    // C handlers below run on any thread (they never enter the VM)
+    if (inj->handler.empty() && g_lua_thread != 0 &&
+        GetCurrentThreadId() != g_lua_thread) {
+      // Site-mode stolen insns are normally replicated by the callback;
+      // with no callback on this thread, replay them verbatim instead
+      if (inj->mode == Mode::Addr ||
+          (inj->mode == Mode::Inst && !inj->call_after))
+        meta[kMetaReplay] = 1;
+      prof.passthrough = true;
+      continue;
+    }
+
+    if (!inj->handler.empty()) {
+      WmtkHookHandler handler_fn = inj->handler_fn;
+      if (handler_fn == nullptr) {
+        const auto it = g_handlers.find(inj->handler);
+        if (it == g_handlers.end())
+          continue;
+        handler_fn = it->second;
+      }
+      WmtkHookCtx hc{};
+      hc.eax = snap[kSnapEax];
+      hc.ecx = snap[kSnapEcx];
+      hc.edx = snap[kSnapEdx];
+      hc.ebx = snap[kSnapEbx];
+      hc.esi = snap[kSnapEsi];
+      hc.edi = snap[kSnapEdi];
+      hc.ebp = snap[kSnapEbp];
+      hc.eflags = snap[kSnapFlags];
+      hc.orig_esp = meta[kMetaOrigEsp];
+      if ((inj->mode == Mode::Call || inj->mode == Mode::Inst) &&
+          inj->call_after && inj->call_ret_type != Type::Void &&
+          inj->call_ret_type != Type::F32 && inj->call_ret_type != Type::F64) {
+        hc.ret_lo = snap[kSnapEax];
+        hc.ret_hi = snap[kSnapEdx];
+        hc.has_ret = 1;
+      }
+      if (inj->mode == Mode::Call || inj->mode == Mode::Inst)
+        hc.return_addr = static_cast<uint32_t>(inj->cont);
+      else
+        mem_read<uint32_t>(hc.orig_esp, hc.return_addr);
+      hc.action = WMTK_ACT_PASS;
+      hc.user = inj;
+      handler_fn(&hc);
+      snap[kSnapEax] = hc.eax;
+      snap[kSnapEcx] = hc.ecx;
+      snap[kSnapEdx] = hc.edx;
+      snap[kSnapEbx] = hc.ebx;
+      snap[kSnapEsi] = hc.esi;
+      snap[kSnapEdi] = hc.edi;
+      snap[kSnapEbp] = hc.ebp;
+      snap[kSnapFlags] = hc.eflags;
+      meta[kMetaAction] = static_cast<uint32_t>(hc.action);
+      meta[kMetaTarget] = hc.jump_target;
+      meta[kMetaRetLo] = hc.ret_lo;
+      meta[kMetaRetHi] = hc.ret_hi;
+      meta[kMetaHasRet] = static_cast<uint32_t>(hc.has_ret);
+      if (meta[kMetaAction] != WMTK_ACT_PASS)
         return 0;
-      handler_fn = it->second;
+      meta[kMetaAction] = WMTK_ACT_PASS;
+      meta[kMetaTarget] = 0;
+      meta[kMetaHasRet] = 0;
+      continue;
     }
-    WmtkHookCtx hc{};
-    hc.eax = snap[kSnapEax];
-    hc.ecx = snap[kSnapEcx];
-    hc.edx = snap[kSnapEdx];
-    hc.ebx = snap[kSnapEbx];
-    hc.esi = snap[kSnapEsi];
-    hc.edi = snap[kSnapEdi];
-    hc.ebp = snap[kSnapEbp];
-    hc.eflags = snap[kSnapFlags];
-    hc.orig_esp = meta[kMetaOrigEsp];
-    if ((inj->mode == Mode::Call || inj->mode == Mode::Inst) &&
-        inj->call_after && inj->ret_type != Type::Void &&
-        inj->ret_type != Type::F32 && inj->ret_type != Type::F64) {
-      hc.ret_lo = snap[kSnapEax];
-      hc.ret_hi = snap[kSnapEdx];
-      hc.has_ret = 1;
-    }
-    if (inj->mode == Mode::Call || inj->mode == Mode::Inst)
-      hc.return_addr = static_cast<uint32_t>(inj->cont);
-    else
-      mem_read<uint32_t>(hc.orig_esp, hc.return_addr);
-    hc.action = WMTK_ACT_PASS;
-    hc.user = inj;
-    handler_fn(&hc);
-    snap[kSnapEax] = hc.eax;
-    snap[kSnapEcx] = hc.ecx;
-    snap[kSnapEdx] = hc.edx;
-    snap[kSnapEbx] = hc.ebx;
-    snap[kSnapEsi] = hc.esi;
-    snap[kSnapEdi] = hc.edi;
-    snap[kSnapEbp] = hc.ebp;
-    snap[kSnapFlags] = hc.eflags;
-    meta[kMetaAction] = static_cast<uint32_t>(hc.action);
-    meta[kMetaTarget] = hc.jump_target;
-    meta[kMetaRetLo] = hc.ret_lo;
-    meta[kMetaRetHi] = hc.ret_hi;
-    meta[kMetaHasRet] = static_cast<uint32_t>(hc.has_ret);
-    return 0;
-  }
 
-  if (!inj->fn_valid)
-    return 0;
-  sol::state_view lua = theLua();
-  // Reuse per-depth ctx userdata from the inject pool (main thread
-  // only reaches here); slot bc refreshed per call
-  const int depth = inj->ctx_depth;
-  if (depth >= static_cast<int>(inj->ctx_pool.size())) {
-    auto slot = std::make_unique<Inject::CtxSlot>();
-    Inject::CtxSlot *raw = slot.get();
-    raw->bc = BridgeCtx{inj, snap, meta};
-    raw->obj = sol::make_object(lua, MixinCtx{&raw->bc});
-    inj->ctx_pool.push_back(std::move(slot));
-  }
-  Inject::CtxSlot &slot = *inj->ctx_pool[static_cast<size_t>(depth)];
-  slot.bc = BridgeCtx{inj, snap, meta};
-  struct CtxDepthGuard {
-    Inject *inj;
-    explicit CtxDepthGuard(Inject *i) : inj(i) { inj->ctx_depth++; }
-    ~CtxDepthGuard() { inj->ctx_depth--; }
-  } depth_guard(inj);
-  if (inj->fn_ref >= 0) {
-    // Raw pcall path: bypasses sol protected-function call machinery
-    lua_State *L = lua.lua_state();
-    const int base = lua_gettop(L);
-    lua_pushcfunction(L, &ctx_traceback_msgh);
-    const int msgh = lua_gettop(L);
-    lua_rawgeti(L, LUA_REGISTRYINDEX, inj->fn_ref);
-    slot.obj.push();
-    if (lua_pcall(L, 1, 0, msgh) != 0) {
-      const char *err = lua_tostring(L, -1);
-      SPDLOG_ERROR("wmtk.mixin: callback failed: {}",
-                   err != nullptr ? err : "?");
-      meta[kMetaAction] = WMTK_ACT_PASS;
+    if (!inj->fn_valid)
+      continue;
+    sol::state_view lua = theLua();
+    // Reuse per-depth ctx userdata from the inject pool (main thread
+    // only reaches here); slot bc refreshed per call
+    const int depth = inj->ctx_depth;
+    if (depth >= static_cast<int>(inj->ctx_pool.size())) {
+      auto slot = std::make_unique<Inject::CtxSlot>();
+      Inject::CtxSlot *raw = slot.get();
+      raw->bc = BridgeCtx{inj, snap, meta};
+      raw->obj = sol::make_object(lua, MixinCtx{&raw->bc});
+      inj->ctx_pool.push_back(std::move(slot));
     }
-    lua_settop(L, base);
-  } else {
-    auto result = inj->fn(slot.obj);
-    if (!result.valid()) {
-      sol::error err = result;
-      SPDLOG_ERROR("wmtk.mixin: callback failed: {}", err.what());
-      meta[kMetaAction] = WMTK_ACT_PASS;
+    Inject::CtxSlot &slot = *inj->ctx_pool[static_cast<size_t>(depth)];
+    slot.bc = BridgeCtx{inj, snap, meta};
+    struct CtxDepthGuard {
+      Inject *inj;
+      explicit CtxDepthGuard(Inject *i) : inj(i) { inj->ctx_depth++; }
+      ~CtxDepthGuard() { inj->ctx_depth--; }
+    } depth_guard(inj);
+    if (inj->fn_ref >= 0) {
+      // Raw pcall path: bypasses sol protected-function call machinery
+      lua_State *L = lua.lua_state();
+      const int base = lua_gettop(L);
+      lua_pushcfunction(L, &ctx_traceback_msgh);
+      const int msgh = lua_gettop(L);
+      lua_rawgeti(L, LUA_REGISTRYINDEX, inj->fn_ref);
+      slot.obj.push();
+      if (lua_pcall(L, 1, 0, msgh) != 0) {
+        const char *err = lua_tostring(L, -1);
+        SPDLOG_ERROR("wmtk.mixin: callback failed: {}\n  {}",
+                     err != nullptr ? err : "?", bridge_summary(slot.bc));
+        meta[kMetaAction] = WMTK_ACT_PASS;
+      }
+      lua_settop(L, base);
+    } else {
+      auto result = inj->fn(slot.obj);
+      if (!result.valid()) {
+        sol::error err = result;
+        SPDLOG_ERROR("wmtk.mixin: callback failed: {}\n  {}\n  lua "
+                     "traceback:\n{}",
+                     err.what(), bridge_summary(slot.bc),
+                     lua_traceback_str(lua.lua_state(), 1));
+        meta[kMetaAction] = WMTK_ACT_PASS;
+      }
     }
-  }
+    if (meta[kMetaAction] != WMTK_ACT_PASS)
+      return 0;
+  } // for chain
   return 0;
 }
 
@@ -2190,7 +2648,7 @@ string mnemonic_of(const DecodedInsn &d) {
   default:
     break;
   }
-  if (op >= 0xD0 && op <= 0xD3)
+  if (op == 0xC0 || op == 0xC1 || (op >= 0xD0 && op <= 0xD3))
     return shift[d.reg & 7];
   if (op == 0xD9) {
     if (d.mod == 3 && d.reg == 5 && d.rm == 0)
@@ -2600,7 +3058,11 @@ void ensure_unwind_head_capture(uintptr_t func_rt, int cleanup_bytes) {
 
 int install_inject_inner(const sol::object &target, const sol::table &spec,
                          const sol::function &fn, const string &handler,
-                         const sol::table &params) {
+                         const sol::table &params, int default_priority = 0,
+                         bool is_guard = false) {
+  if (!is_guard && spec_has(spec, "guard"))
+    throw sol::error("mixin: spec.guard only valid via mixin.guard "
+                     "(install separately at the same site)");
   if (!we::resolve_exe_module())
     throw sol::error("mixin: exe base unresolved");
   if (g_lua_thread == 0)
@@ -2611,12 +3073,6 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
   inj.fn_valid = fn.valid();
   inj.handler = handler;
   inj.params = params;
-
-  if (spec_has(spec, "off"))
-    throw sol::error("mixin: spec.off removed, use spec.addr");
-  if (spec_has(spec, "after_call") || spec_has(spec, "before_call"))
-    throw sol::error("mixin: after_call/before_call removed, use at=call "
-                     "target/shift");
 
   string at = spec_str(spec, "at", "head");
   if (at == "head")
@@ -2648,9 +3104,10 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
                            inj.mode == Mode::Inst)
                               ? "void"
                               : "i32"));
+  inj.call_ret_type = parse_type(spec_str(spec, "call_ret", "void"));
 
   int64_t addr_off = spec_num(spec, "addr", 0);
-  int nth = static_cast<int>(spec_num(spec, "nth", 1));
+  int nth = static_cast<int>(spec_num(spec, "nth", 0));
   uintptr_t site = inj.func + static_cast<uintptr_t>(addr_off);
   {
     sol::object addr_o = spec["addr"];
@@ -2697,13 +3154,12 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
     inj.call_after = shift_s == "after";
     if (inj.redirect && inj.call_after)
       throw sol::error("mixin: spec.redirect at=call only valid shift=before");
-    if (inj.call_after && !spec_has(spec, "ret"))
-      inj.ret_type = parse_type("i32");
+    if (inj.call_after && !spec_has(spec, "call_ret"))
+      inj.call_ret_type = parse_type("i32");
     inj.call_nth = nth;
     vector<uintptr_t> sites = find_call_sites(inj.func, inj.call_target);
-    int idx = nth == -1 ? static_cast<int>(sites.size()) - 1 : nth - 1;
-    if (nth == 0 || nth < -1 || idx < 0 ||
-        idx >= static_cast<int>(sites.size()))
+    int idx = nth == -1 ? static_cast<int>(sites.size()) - 1 : nth;
+    if (nth < -1 || idx < 0 || idx >= static_cast<int>(sites.size()))
       throw sol::error(
           "mixin: call target not found (nth=" + std::to_string(nth) +
           ", found=" + std::to_string(sites.size()) + ")");
@@ -2720,14 +3176,13 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
     inj.call_after = shift_s == "after";
     if (inj.redirect && inj.call_after)
       throw sol::error("mixin: spec.redirect at=inst only valid shift=before");
-    if (inj.call_after && !spec_has(spec, "ret"))
-      inj.ret_type = parse_type("i32");
+    if (inj.call_after && !spec_has(spec, "call_ret"))
+      inj.call_ret_type = parse_type("i32");
     inj.call_nth = nth;
     InstMatcher matcher = parse_inst_target(call_target_o);
     vector<uintptr_t> sites = find_inst_sites(inj.func, matcher);
-    int idx = nth == -1 ? static_cast<int>(sites.size()) - 1 : nth - 1;
-    if (nth == 0 || nth < -1 || idx < 0 ||
-        idx >= static_cast<int>(sites.size()))
+    int idx = nth == -1 ? static_cast<int>(sites.size()) - 1 : nth;
+    if (nth < -1 || idx < 0 || idx >= static_cast<int>(sites.size()))
       throw sol::error(
           "mixin: inst target not found (nth=" + std::to_string(nth) +
           ", found=" + std::to_string(sites.size()) + ")");
@@ -2759,6 +3214,24 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
   }
   inj.site = site;
 
+  // Site chain: an earlier inject owning this exact site already patched
+  // it. Chain this inject behind it (sorted by priority desc) instead of
+  // overwriting; owner cave/bridge runs the whole chain. Same mode only
+  Inject *chain_owner_ptr = nullptr;
+  {
+    std::shared_lock lock(g_injects_mutex);
+    for (auto &cand : g_injects)
+      if (cand->chain_owner && cand->site == site) {
+        chain_owner_ptr = cand.get();
+        break;
+      }
+  }
+  const bool chained = chain_owner_ptr != nullptr;
+  if (chained && chain_owner_ptr->mode != inj.mode)
+    throw sol::error(fmt::format(
+        "mixin: site 0x{:X} already hooked mode {} - chain needs same mode",
+        site, static_cast<int>(chain_owner_ptr->mode)));
+
   string expect;
   sol::object exp_o = spec["expect"];
   if (exp_o.is<string>())
@@ -2784,7 +3257,8 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
       }
       if (asm_pats.empty())
         throw sol::error("mixin: expect asm pattern empty");
-      string look = read_bytes_at(site, 64);
+      string look =
+          chained ? chain_owner_ptr->stolen_bytes : read_bytes_at(site, 64);
       size_t pos = 0;
       for (const InstMatcher &m : asm_pats) {
         size_t il = 0;
@@ -2793,17 +3267,23 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
                          look.size() - pos, il) ||
             il == 0)
           throw sol::error(fmt::format(
-              "mixin: expect asm decode failed at site 0x{:X}", site + pos));
+              "mixin: expect asm decode failed at site 0x{:X} "
+              "(expect='{}', bytes=[{}], look_len={})",
+              site + pos, expect,
+              hex_bytes(look.size() > pos ? look.substr(pos, 8) : string()),
+              look.size()));
         InsnRec rec{site + pos, il, look.substr(pos, il)};
         if (!inst_matches(m, rec))
-          throw sol::error(fmt::format(
-              "mixin: expect asm mismatch at site 0x{:X}", site + pos));
+          throw sol::error(
+              fmt::format("mixin: expect asm mismatch at site 0x{:X} "
+                          "(expect='{}', got=[{}])",
+                          site + pos, expect, hex_bytes(rec.bytes)));
         pos += il;
       }
       asm_bytes = pos;
     }
   }
-  int64_t len64 = spec_num(spec, "len", 0);
+  int64_t len64 = spec_num(spec, "expect_len", 0);
   size_t site_len = len64 > 0
                         ? static_cast<size_t>(len64)
                         : (!expect.empty() && !expect_asm ? expect.size() : 5);
@@ -2813,15 +3293,15 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
     site_len = std::max(site_len, asm_bytes);
   if (inj.mode == Mode::Call) {
     if (len64 > 0 && len64 != 5)
-      throw sol::error("mixin: at=call len fixed at 5 (E8 rel32)");
+      throw sol::error("mixin: at=call expect_len fixed at 5 (E8 rel32)");
     if (expect_asm && asm_bytes > 5)
       throw sol::error("mixin: at=call expect asm must fit 5 bytes");
     site_len = 5;
   } else {
     if (site_len < 5)
-      throw sol::error("mixin: site len/expect must cover >= 5 bytes");
+      throw sol::error("mixin: site expect_len/expect must cover >= 5 bytes");
     // Never resume mid-instruction when len/expect stop inside an instruction
-    string look = read_bytes_at(site, site_len + 15);
+    string look = chained ? string() : read_bytes_at(site, site_len + 15);
     if (look.size() == site_len + 15) {
       const size_t full =
           x86_site_boundary(reinterpret_cast<const uint8_t *>(look.data()),
@@ -2839,15 +3319,23 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
     }
   }
 
-  string stolen = read_bytes_at(site, site_len);
+  if (chained)
+    site_len = chain_owner_ptr->cont - chain_owner_ptr->site;
+  string stolen = chained ? chain_owner_ptr->stolen_bytes.substr(0, site_len)
+                          : read_bytes_at(site, site_len);
   if (stolen.size() != site_len)
-    throw sol::error("mixin: cannot read site bytes");
+    throw sol::error(
+        fmt::format("mixin: cannot read site bytes at 0x{:X} len={} (got {})",
+                    site, site_len, stolen.size()));
   if (!expect.empty() && !expect_asm) {
     size_t cmp_len = inj.mode == Mode::Call ? std::min(expect.size(), size_t{5})
                                             : expect.size();
     if (stolen.compare(0, cmp_len, expect, 0, cmp_len) != 0)
-      throw sol::error("mixin: expect bytes mismatch at site 0x" +
-                       std::to_string(site));
+      throw sol::error(
+          fmt::format("mixin: expect bytes mismatch at site 0x{:X} "
+                      "(expect=[{}], got=[{}])",
+                      site, hex_bytes(expect.substr(0, cmp_len)),
+                      hex_bytes(stolen.substr(0, cmp_len))));
   }
   if ((inj.mode == Mode::Addr && !inj.redirect) || inj.mode == Mode::Inst) {
     const uint8_t *sp = reinterpret_cast<const uint8_t *>(stolen.data());
@@ -2912,8 +3400,6 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
         auto t = kv.second.as<sol::table>();
         c.type = parse_type(type_str_of(t));
         sol::object io = t["idx"];
-        if (io.get_type() == sol::type::lua_nil)
-          io = t["i"];
         if (io.is<double>())
           idx = static_cast<int>(io.as<double>());
       } else {
@@ -2929,6 +3415,11 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
       ++arg_seq;
     }
   }
+  inj.priority =
+      spec_has(spec, "priority")
+          ? static_cast<int>(spec_num(spec, "priority", default_priority))
+          : default_priority;
+
   // conv/stack_bytes: explicit spec > detected ret cleanup > name inference
   {
     int64_t sb_spec = spec_num(spec, "stack_bytes", 0);
@@ -2985,8 +3476,6 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
           auto t = kv.second.as<sol::table>();
           c.type = parse_type(type_str_of(t));
           sol::object io = t["idx"];
-          if (io.get_type() == sol::type::lua_nil)
-            io = t["i"];
           if (io.is<double>())
             idx = static_cast<int>(io.as<double>());
         } else {
@@ -3068,9 +3557,87 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
     }
   }
 
-  if (spec_has(spec, "exit") || spec_has(spec, "exit_off"))
-    throw sol::error("mixin: spec.exit/exit_off removed, pass addr to "
-                     "ctx:exit(addr[, value])");
+  // guard checks: name -> {t/type, idx|reg|stack, cmp, value, exit?, addr?}
+  // cmp: "gt"/"ge"/"eq"/"lt"/"le"/"ne" (mixin.cmp.gt etc.) or 0..5. Fail
+  // action: addr -> jump, exit -> fake-return (head), neither -> skip inject.
+  {
+    sol::object guard_o = spec["guard"];
+    if (guard_o.is<sol::table>()) {
+      for (auto &kv : guard_o.as<sol::table>()) {
+        if (!kv.first.is<string>() || !kv.second.is<sol::table>())
+          continue;
+        auto t = kv.second.as<sol::table>();
+        Inject::GuardCheck gc;
+        gc.cell.name = kv.first.as<string>();
+        gc.cell.type = parse_type(type_str_of(t));
+        const string cname = gc.cell.name;
+        sol::object reg_o = t["reg"];
+        sol::object stack_o = t["stack"];
+        sol::object idx_o = t["idx"];
+        if (cname == "this" && !reg_o.is<string>() && !stack_o.is<string>() &&
+            !idx_o.is<double>()) {
+          gc.cell.kind = CellSpec::Reg;
+          gc.cell.reg_snap = kSnapEcx;
+        } else if (reg_o.is<string>()) {
+          gc.cell.kind = CellSpec::Reg;
+          gc.cell.reg_snap = snap_index_of(reg_o.as<string>());
+          if (gc.cell.reg_snap < 0)
+            throw sol::error("mixin: guard unknown register '" + cname + "'");
+        } else if (stack_o.is<string>()) {
+          bool ebp = false;
+          int64_t so = 0;
+          if (!parse_stack_ref(stack_o.as<string>(), ebp, so))
+            throw sol::error("mixin: guard bad stack ref '" + cname + "'");
+          gc.cell.kind = ebp ? CellSpec::StackEbp : CellSpec::StackEsp;
+          gc.cell.off = so;
+        } else if (idx_o.is<double>()) {
+          gc.cell.kind = CellSpec::Arg;
+          gc.cell.off = static_cast<int64_t>(idx_o.as<double>()) * 4;
+        } else {
+          const CellSpec *existing = find_cell(inj, cname);
+          if (existing == nullptr)
+            throw sol::error("mixin: guard unknown cell '" + cname + "'");
+          gc.cell = *existing;
+        }
+        sol::object cmp_o = t["cmp"];
+        if (cmp_o.is<string>()) {
+          const string cs = cmp_o.as<string>();
+          if (cs == "gt")
+            gc.cmp = Inject::GuardGt;
+          else if (cs == "ge")
+            gc.cmp = Inject::GuardGe;
+          else if (cs == "eq")
+            gc.cmp = Inject::GuardEq;
+          else if (cs == "lt")
+            gc.cmp = Inject::GuardLt;
+          else if (cs == "le")
+            gc.cmp = Inject::GuardLe;
+          else if (cs == "ne")
+            gc.cmp = Inject::GuardNe;
+          else
+            throw sol::error("mixin: guard bad cmp '" + cs + "'");
+        } else if (cmp_o.is<double>()) {
+          const int ci = static_cast<int>(cmp_o.as<double>());
+          if (ci < Inject::GuardGt || ci > Inject::GuardNe)
+            throw sol::error("mixin: guard cmp out of range");
+          gc.cmp = static_cast<uint8_t>(ci);
+        }
+        sol::object val_o = t["value"];
+        gc.value = val_o.is<double>() ? val_o.as<double>() : 0.0;
+        sol::object exit_o = t["exit"];
+        gc.has_exit = exit_o.is<bool>() && exit_o.as<bool>();
+        if (gc.has_exit && inj.mode != Mode::Head)
+          throw sol::error(
+              "mixin: guard exit=true only valid at head (fake-return)");
+        sol::object addr_o = t["addr"];
+        if (addr_o.valid()) {
+          gc.jump_runtime = resolve_target(addr_o, "guard addr");
+          gc.has_jump = true;
+        }
+        inj.guards.push_back(gc);
+      }
+    }
+  }
 
   if (!handler.empty()) {
     const auto hit = g_handlers.find(handler);
@@ -3109,17 +3676,24 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
       }
     }
   }
-  string code = inj.mode == Mode::Call
-                    ? build_call_cave(inj, 0, addr_of(&mixin_bridge))
-                    : build_cave(inj, stolen, 0, addr_of(&mixin_bridge));
-  uintptr_t cave = patch_asm::find_code_cave(code.size() + 16);
-  if (cave == 0)
-    throw sol::error("mixin: no code cave found");
-  code = inj.mode == Mode::Call
-             ? build_call_cave(inj, cave, addr_of(&mixin_bridge))
-             : build_cave(inj, stolen, cave, addr_of(&mixin_bridge));
-  if (!patch_asm::protect_write(cave, code.data(), code.size()))
-    throw sol::error("mixin: cave write failed");
+  uintptr_t cave = 0;
+  if (!chained) {
+    string code = inj.mode == Mode::Call
+                      ? build_call_cave(inj, 0, addr_of(&mixin_bridge))
+                      : build_cave(inj, stolen, 0, addr_of(&mixin_bridge));
+    cave = patch_asm::find_code_cave(code.size() + 16);
+    if (cave == 0)
+      throw sol::error(
+          fmt::format("mixin: no code cave found (need {} bytes, site 0x{:X})",
+                      code.size() + 16, site));
+    code = inj.mode == Mode::Call
+               ? build_call_cave(inj, cave, addr_of(&mixin_bridge))
+               : build_cave(inj, stolen, cave, addr_of(&mixin_bridge));
+    if (!patch_asm::protect_write(cave, code.data(), code.size()))
+      throw sol::error(fmt::format(
+          "mixin: cave write failed (cave 0x{:X}, size {}, site 0x{:X})", cave,
+          code.size(), site));
+  }
 
   if (inj.fn_valid) {
     lua_State *L = theLua().lua_state();
@@ -3133,13 +3707,47 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
     g_injects.push_back(std::make_unique<Inject>(std::move(inj)));
     stored_ptr = g_injects.back().get();
     publish_inject_locked(stored_ptr);
+    if (chained) {
+      Inject *own = chain_owner_ptr;
+      if (own->chain_head == nullptr)
+        own->chain_head = own;
+      bool dup_pri = false;
+      for (Inject *c = own->chain_head; c != nullptr; c = c->chain_next)
+        if (c->priority == stored_ptr->priority)
+          dup_pri = true;
+      if (dup_pri)
+        SPDLOG_WARN("wmtk.mixin: chained inject id={} at site 0x{:X} shares "
+                    "priority {} with existing chain member (set distinct "
+                    "spec.priority to silence)",
+                    stored_ptr->id, site, stored_ptr->priority);
+      if (own->chain_head->priority < stored_ptr->priority) {
+        stored_ptr->chain_next = own->chain_head;
+        own->chain_head = stored_ptr;
+      } else {
+        Inject *cur = own->chain_head;
+        while (cur->chain_next != nullptr &&
+               cur->chain_next->priority >= stored_ptr->priority)
+          cur = cur->chain_next;
+        stored_ptr->chain_next = cur->chain_next;
+        cur->chain_next = stored_ptr;
+      }
+    } else {
+      stored_ptr->chain_owner = true;
+      stored_ptr->chain_head = stored_ptr;
+      stored_ptr->stolen_bytes = stolen;
+    }
   }
   Inject &stored = *stored_ptr;
-  string patch =
-      patch_asm::encode_jmp(site, cave) + string(site_len - 5, '\x90');
-  bool ok = patch_asm::protect_write(site, patch.data(), patch.size());
+  bool ok = true;
+  if (!chained) {
+    string patch =
+        patch_asm::encode_jmp(site, cave) + string(site_len - 5, '\x90');
+    ok = patch_asm::protect_write(site, patch.data(), patch.size());
+  }
   if (!ok)
-    throw sol::error("mixin: site write failed");
+    throw sol::error(fmt::format(
+        "mixin: site write failed (site 0x{:X}, len {}, cave 0x{:X})", site,
+        site_len, cave));
   ++g_next_id;
   SPDLOG_DEBUG("wmtk.mixin: inject id={} site=0x{:X} cave=0x{:X} mode={} "
                "handler={}",
@@ -3152,13 +3760,21 @@ int install_inject_inner(const sol::object &target, const sol::table &spec,
 // through LuaJIT frames hangs instead of raising a catchable error)
 int install_inject(const sol::object &target, const sol::table &spec,
                    const sol::function &fn, const string &handler,
-                   const sol::table &params) {
+                   const sol::table &params, int default_priority = 0,
+                   bool is_guard = false) {
   try {
-    return install_inject_inner(target, spec, fn, handler, params);
+    return install_inject_inner(target, spec, fn, handler, params,
+                                default_priority, is_guard);
   } catch (const std::exception &e) {
-    SPDLOG_ERROR("wmtk.mixin: inject failed: {}", e.what());
+    SPDLOG_ERROR("wmtk.mixin: inject failed: {}\n  {}\n  lua traceback:\n{}",
+                 e.what(),
+                 describe_spec_for_log(spec, target, fn, handler, is_guard),
+                 lua_traceback_str(theLua().lua_state(), 1));
   } catch (...) {
-    SPDLOG_ERROR("wmtk.mixin: inject failed (unknown exception)");
+    SPDLOG_ERROR("wmtk.mixin: inject failed (unknown exception)\n  {}\n  lua "
+                 "traceback:\n{}",
+                 describe_spec_for_log(spec, target, fn, handler, is_guard),
+                 lua_traceback_str(theLua().lua_state(), 1));
   }
   return -1;
 }
@@ -3334,7 +3950,19 @@ string class_of(const string &name) {
 }
 
 uintptr_t global_object_of(const string &global_name) {
-  uintptr_t pref = we::resolve_named_va(global_name.c_str());
+  // Prefer Global entries: a same-named local (e.g. local "gData") must
+  // not shadow the global singleton this resolution
+  const we::NamedAddress *hits[64];
+  int n = we::find_named_all(global_name.c_str(), hits, 64);
+  uintptr_t pref = 0;
+  for (int i = 0; i < n && i < 64; ++i) {
+    if (hits[i]->type == we::NamedAddressType::Global) {
+      pref = hits[i]->va;
+      break;
+    }
+  }
+  if (pref == 0)
+    pref = we::resolve_named_va(global_name.c_str());
   if (pref == 0)
     return 0;
   uintptr_t obj = 0;
@@ -3365,6 +3993,11 @@ uintptr_t lua_arg_value(const sol::object &o) {
 sol::object call_impl_inner(sol::this_state ts, sol::variadic_args args,
                             const char *forced_conv) {
   sol::state_view lua = ts;
+  // Snapshot caller stack: native SEH faults inside the calleee bypass
+  // the catch below, crash handler falls back to this snapshot.
+  lua_state::note_context(forced_conv != nullptr && forced_conv[0] != '\0'
+                              ? "wmtk.call_thiscall/cdecl"
+                              : "wmtk.call");
   if (args.size() < 1)
     throw sol::error("wmtk.call: missing target");
   const sol::object &target = args[0];
@@ -3459,14 +4092,54 @@ sol::object call_impl_inner(sol::this_state ts, sol::variadic_args args,
   }
 }
 
+string call_log_desc(const char *forced_conv, sol::variadic_args args) {
+  try {
+    string impl = "wmtk.call";
+    if (forced_conv != nullptr && forced_conv[0] != '\0')
+      impl = string("wmtk.call_") + forced_conv;
+    string out = fmt::format("impl={} argc={}", impl, args.size());
+    sol::object target = args.size() > 0 ? args[0] : sol::object();
+    out += " target=" + describe_lua_obj(target);
+    size_t start = 1;
+    if (args.size() > 1) {
+      sol::object second = args[1];
+      if (second.is<sol::table>()) {
+        sol::table t = second.as<sol::table>();
+        sol::object co = t["conv"];
+        sol::object to = t["this"];
+        sol::object ro = t["ret"];
+        out += " opts=" + describe_lua_obj(second);
+        if (co.is<string>() || to.is<double>() || to.is<string>() ||
+            ro.is<string>())
+          start = 2;
+      }
+    }
+    out += " args=[";
+    for (size_t i = start; i < args.size(); ++i) {
+      if (i != start)
+        out += ", ";
+      out += describe_lua_obj(sol::object(args[static_cast<int>(i)]));
+    }
+    out += ']';
+    return out;
+  } catch (...) {
+    return "call=<unprintable>";
+  }
+}
+
 sol::object call_impl(sol::this_state ts, sol::variadic_args args,
                       const char *forced_conv) {
   try {
     return call_impl_inner(ts, args, forced_conv);
   } catch (const std::exception &e) {
-    SPDLOG_ERROR("wmtk.call failed: {}", e.what());
+    SPDLOG_ERROR("wmtk.call failed: {}\n  {}\n  lua traceback:\n{}", e.what(),
+                 call_log_desc(forced_conv, args),
+                 lua_traceback_str(theLua().lua_state(), 1));
   } catch (...) {
-    SPDLOG_ERROR("wmtk.call failed (unknown exception)");
+    SPDLOG_ERROR("wmtk.call failed (unknown exception)\n  {}\n  lua "
+                 "traceback:\n{}",
+                 call_log_desc(forced_conv, args),
+                 lua_traceback_str(theLua().lua_state(), 1));
   }
   return sol::make_object(sol::state_view(ts), sol::nil);
 }
@@ -3539,16 +4212,25 @@ void register_all(sol::state &lua) {
 
   sol::table mx = lua.create_table();
   // Install a hook. spec.at: head(default)|return|addr|call|inst
-  // head/return: args (stack idx from 0), ret, addr=offset from target,
-  //   len/expect stolen prologue/epilogue replayed; ctx:cancel fake-returns
+  // head/return: args (stack idx from 0), ret=host function ret, addr=offset,
+  //   expect_len/expect stolen prologue/epilogue replayed; ctx:cancel fake-ret
   // addr: addr offset ("+0x90" local, "0x..." global VA, number=offset),
-  //   len/expect, locals/fields; stolen replayed unless redirect=true
-  // call: target=callee, shift=before|after, nth (1-based, -1 last),
-  //   call_args (arg0 at esp), ret=callee ret; redirect (before) skips call
+  //   expect_len/expect, locals/fields; stolen replayed unless redirect=true
+  // call: target=callee, shift=before|after, nth (0-based, -1 last),
+  //   call_args (arg0 at esp), call_ret=callee ret; redirect (before) skips
+  //   call
   // inst: target="mov"|"mov eax, 0x5a"|byte-string|opcode byte, shift, nth,
-  //   locals/fields; redirect (before) skips insn (needs insn len>=5)
+  //   locals/fields, call_ret; redirect (before) skips insn (needs len>=5)
   // common: conv/stack_bytes optional (auto-detected when nil), nth where
-  //   applicable, redirect; expect is raw bytes or asm text ("mov eax,ecx",
+  //   applicable, redirect, priority (default 0; guard installs 100);
+  //   guard= is mixin.guard-only (inject rejects it): install guards
+  //   separately at same site - they chain by priority ahead of mixins.
+  //   guard={name={type,idx|reg|stack,cmp=mixin.cmp.gt/ge/eq/lt/le/ne,value,
+  //   exit=true|addr=target}} bridge checks (fail+exit/addr stops chain,
+  //   fail alone skips guard); multiple injects at one
+  //   site chain by descending priority (equal priorities warn);
+  //   expect is raw bytes or asm
+  //   text ("mov eax,ecx",
   //   ';'-separated sequence matched at site); ctx:exit(addr[, value]) jumps to
   //   addr at any mode (wmtk.addr(...) + off for interior labels); bare
   //   ctx:exit() at head/return cancels (ctx:cancel for fake return with value)
@@ -3558,6 +4240,21 @@ void register_all(sol::state &lua) {
                     (void)ts;
                     return install_inject(target, spec, fn, "", sol::nil);
                   });
+  // Guard-only install (default priority 100): guard table checks run in
+  // the bridge before any Lua/C callback; optional fn runs after all
+  // checks pass. Canonical use: null/range pre-checks on hot paths
+  mx.set_function("guard", [](sol::this_state ts, const sol::object &target,
+                              const sol::table &spec, const sol::table &guard,
+                              const sol::optional<sol::function> &fn) {
+    (void)ts;
+    sol::table merged = theLua().create_table();
+    for (auto &kv : spec)
+      merged[kv.first] = kv.second;
+    merged["guard"] = guard;
+    return install_inject(target, merged,
+                          fn.has_value() ? *fn : sol::function(sol::nil), "",
+                          sol::nil, 100, true);
+  });
   mx.set_function("inject_c", [](sol::this_state ts, const sol::object &target,
                                  const sol::table &spec, const string &handler,
                                  const sol::optional<sol::table> &params) {
@@ -3609,14 +4306,16 @@ void register_all(sol::state &lua) {
               !x86_len_one(reinterpret_cast<const uint8_t *>(look.data()) + pos,
                            look.size() - pos, il) ||
               il == 0) {
-            SPDLOG_WARN("wmtk.mixin.bytes: expect asm decode failed at 0x{:X}",
-                        site + pos);
+            SPDLOG_WARN("wmtk.mixin.bytes: expect asm decode failed at 0x{:X} "
+                        "(expect='{}', look_len={})",
+                        site + pos, expect, look.size());
             return false;
           }
           InsnRec rec{site + pos, il, look.substr(pos, il)};
           if (!inst_matches(m, rec)) {
-            SPDLOG_WARN("wmtk.mixin.bytes: expect asm mismatch at 0x{:X}",
-                        site + pos);
+            SPDLOG_WARN("wmtk.mixin.bytes: expect asm mismatch at 0x{:X} "
+                        "(expect='{}', got=[{}])",
+                        site + pos, expect, hex_bytes(rec.bytes));
             return false;
           }
           pos += il;
@@ -3624,13 +4323,22 @@ void register_all(sol::state &lua) {
       } else if (!expect.empty()) {
         string cur = read_bytes_at(site, expect.size());
         if (cur != expect) {
-          SPDLOG_WARN("wmtk.mixin.bytes: expect mismatch at 0x{:X}", site);
+          SPDLOG_WARN("wmtk.mixin.bytes: expect mismatch at 0x{:X} "
+                      "(expect=[{}], got=[{}])",
+                      site, hex_bytes(expect), hex_bytes(cur));
           return false;
         }
       }
-      return patch_asm::protect_write(site, repl.data(), repl.size());
+      bool ok = patch_asm::protect_write(site, repl.data(), repl.size());
+      if (!ok)
+        SPDLOG_WARN("wmtk.mixin.bytes: write failed at 0x{:X} (len {})", site,
+                    repl.size());
+      return ok;
     } catch (const std::exception &e) {
-      SPDLOG_WARN("wmtk.mixin.bytes failed: {}", e.what());
+      SPDLOG_WARN("wmtk.mixin.bytes failed: {}\n  addr={} expect='{}' "
+                  "repl=[{}]\n  lua traceback:\n{}",
+                  e.what(), describe_lua_obj(addr), expect, hex_bytes(repl),
+                  lua_traceback_str(theLua().lua_state(), 1));
       return false;
     }
   });
@@ -3681,6 +4389,16 @@ void register_all(sol::state &lua) {
     return out;
   });
   lua["mixin"] = mx;
+
+  // Guard comparison operators (spec.guard cmp): numbers 0..5
+  sol::table cmp = lua.create_table();
+  cmp["gt"] = static_cast<int>(Inject::GuardGt);
+  cmp["ge"] = static_cast<int>(Inject::GuardGe);
+  cmp["eq"] = static_cast<int>(Inject::GuardEq);
+  cmp["lt"] = static_cast<int>(Inject::GuardLt);
+  cmp["le"] = static_cast<int>(Inject::GuardLe);
+  cmp["ne"] = static_cast<int>(Inject::GuardNe);
+  mx["cmp"] = cmp;
 
   sol::table wmtk = lua["wmtk"];
   wmtk.set_function("call", [](sol::this_state ts, sol::variadic_args args) {

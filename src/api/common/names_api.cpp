@@ -1,4 +1,5 @@
-// names_api.cpp - nested named-address tables (wmtk.fns / wmtk.vars)
+// names_api.cpp - nested named-address tables (wmtk.fns / wmtk.vars /
+// wmtk.structs)
 
 #include "api/common/names_api.h"
 
@@ -45,9 +46,18 @@ sol::table get_or_create_table(sol::state &lua, sol::table &parent,
   return child;
 }
 
+sol::table make_var_table(sol::state &lua, const char *name, uintptr_t va,
+                          const char *type) {
+  sol::table t = lua.create_table();
+  t["name"] = name;
+  t["address"] = static_cast<double>(va);
+  t["type"] = type;
+  return t;
+}
+
 void add_name(sol::state &lua, sol::table &fns, sol::table &fns_g,
               sol::table &vars_g, sol::table &vars_l, const char *name,
-              we::NamedAddressType type) {
+              we::NamedAddressType type, uintptr_t va) {
   if (name == nullptr)
     return;
   switch (type) {
@@ -65,10 +75,10 @@ void add_name(sol::state &lua, sol::table &fns, sol::table &fns_g,
     break;
   }
   case we::NamedAddressType::Global:
-    vars_g[name] = name;
+    vars_g[name] = make_var_table(lua, name, va, "global");
     break;
   case we::NamedAddressType::Local:
-    vars_l[name] = name;
+    vars_l[name] = make_var_table(lua, name, va, "local");
     break;
   }
 }
@@ -76,9 +86,10 @@ void add_name(sol::state &lua, sol::table &fns, sol::table &fns_g,
 void add_entry(sol::state &lua, sol::table &fns, sol::table &fns_g,
                sol::table &vars_g, sol::table &vars_l,
                const we::NamedAddress &entry) {
-  add_name(lua, fns, fns_g, vars_g, vars_l, entry.name, entry.type);
+  add_name(lua, fns, fns_g, vars_g, vars_l, entry.name, entry.type, entry.va);
   for (uint16_t i = 0; i < entry.alias_count; ++i)
-    add_name(lua, fns, fns_g, vars_g, vars_l, entry.aliases[i], entry.type);
+    add_name(lua, fns, fns_g, vars_g, vars_l, entry.aliases[i], entry.type,
+             entry.va);
 }
 
 } // namespace
@@ -97,9 +108,23 @@ void register_all(sol::state &lua) {
   for (const auto &entry : we::kNamedAddresses)
     add_entry(lua, fns, fns_g, vars_g, vars_l, entry);
 
+  // Struct field descriptors: wmtk.structs.<Class>.<field> =
+  // {struct=, field=, offset=, type=} (we::kStructFields, gen_addr.py)
+  sol::table structs = lua.create_table();
+  for (const auto &f : we::kStructFields) {
+    sol::table class_table = get_or_create_table(lua, structs, f.struct_name);
+    sol::table field = lua.create_table();
+    field["struct"] = f.struct_name;
+    field["field"] = f.field_name;
+    field["offset"] = f.offset;
+    field["type"] = f.type;
+    class_table[f.field_name] = field;
+  }
+
   sol::table wmtk = lua["wmtk"];
   wmtk["fns"] = fns;
   wmtk["vars"] = vars;
+  wmtk["structs"] = structs;
 }
 
 } // namespace names_api

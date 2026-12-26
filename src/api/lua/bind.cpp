@@ -210,11 +210,12 @@ void register_all(sol::state &lua) {
       g_show_overlay = on.value();
     return g_show_overlay;
   });
-  // Profiler window visibility: no arg reads, arg sets (and returns
-  // the new state). Opening enables profiling (see profiler.cpp)
+  // Profiler tab of the wmtk window: no arg reads, arg selects the tab
+  // (applied on next window draw; returns requested state). Profiling
+  // runs while the tab is selected (see profiler.cpp)
   wmtk.set_function("profiler_open", [](sol::optional<bool> on) -> bool {
     if (on.has_value())
-      ui::profiler::g_visible = on.value();
+      ui::profiler::request_visible(on.value());
     return ui::profiler::g_visible;
   });
   // Latest published Lua profiler snapshot rows (sampling runs while the
@@ -254,13 +255,20 @@ void register_all(sol::state &lua) {
     return to_num(obj);
   });
 
-  // --- named addresses
-  wmtk.set_function("addr", [](const char *name) -> double {
-    uintptr_t a = engine_api::named_addr(name);
+  // --- named addresses: name string, var/field descriptor table, or
+  // raw address (as_addr unwraps tables)
+  wmtk.set_function("addr", [](const sol::object &name) -> double {
+    if (name.is<string>()) {
+      uintptr_t a = engine_api::named_addr(name.as<string>().c_str());
+      return a ? to_num(a) : 0.0;
+    }
+    uintptr_t a = as_addr(name);
     return a ? to_num(a) : 0.0;
   });
-  wmtk.set_function("ptr", [](const char *name) -> double {
-    uintptr_t a = engine_api::named_addr(name);
+  wmtk.set_function("ptr", [](const sol::object &name) -> double {
+    uintptr_t a = name.is<string>()
+                      ? engine_api::named_addr(name.as<string>().c_str())
+                      : as_addr(name);
     if (a == 0)
       return 0.0;
     uintptr_t obj = 0;
@@ -271,14 +279,35 @@ void register_all(sol::state &lua) {
   // Named-address tables (names_api.cpp)
   names_api::register_all(lua);
 
+  // Struct field access: field is a wmtk.structs.<Class>.<field> table
+  // (also wmtk.vars.* table, "Class.field" / bare field-name string, raw
+  // byte offset, or three-arg (class table/string, field name)). Single
+  // arg: a var/field descriptor alone. field_ptr returns the field
+  // address (0 when invalid); field_get returns the typed value (0 when
+  // unreadable/invalid, like wmtk.mem reads)
+  wmtk.set_function("field_ptr", [](const sol::object &ptr,
+                                    sol::optional<sol::object> field,
+                                    sol::optional<sol::object> field_name) {
+    return field_ptr_impl(ptr, field ? *field : sol::object(),
+                          field_name ? *field_name : sol::object());
+  });
+  wmtk.set_function("field_get", [](const sol::object &ptr,
+                                    sol::optional<sol::object> field,
+                                    sol::optional<sol::object> field_name) {
+    return field_get_impl(ptr, field ? *field : sol::object(),
+                          field_name ? *field_name : sol::object());
+  });
+
   // Convenience: current global object pointers as numbers
-  wmtk["g"] = lua.create_table_with(
-      "tsc_state", []() { return to_num(we::tsc_state()); }, "game_data",
-      []() { return to_num(we::game_data()); }, "level",
-      []() { return to_num(we::level()); }, "renderer",
-      []() { return to_num(we::renderer()); }, "split_mgr",
-      []() { return to_num(we::split_mgr()); }, "fade_mgr",
-      []() { return to_num(we::fade_mgr()); });
+  sol::table g = lua.create_table();
+  g.set_function("tsc_state", []() { return to_num(we::tsc_state()); });
+  g.set_function("g_scriptManager",
+                 []() { return to_num(we::game_data()); });
+  g.set_function("gData", []() { return to_num(we::level()); });
+  g.set_function("renderer", []() { return to_num(we::renderer()); });
+  g.set_function("split_mgr", []() { return to_num(we::split_mgr()); });
+  g.set_function("fade_mgr", []() { return to_num(we::fade_mgr()); });
+  wmtk["g"] = g;
 
   // --- render objects
   wmtk.set_function("hwnd", []() { return to_num(we::g_hwnd); });

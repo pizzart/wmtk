@@ -227,6 +227,94 @@ void poll_imgui_mouse() {
     io.AddMouseButtonEvent(i, (GetAsyncKeyState(vk_buttons[i]) & 0x8000) != 0);
 }
 
+// Unified wmtk window: Console and Profiler tabs (Profiler keeps its own
+// Lua/Mixin subtabs). Profiler tab selection syncs profiler::g_visible
+// (profiling gate), and a pending request_visible selects the tab once.
+// Window menu bar (outside the tabs): View menu (tab toggles + Mods
+// sub-menu, per-mod on_imgui enable), then console Options menu
+void draw_overlay_window() {
+  static bool show_console_tab = true;
+  static bool show_profiler_tab = true;
+  static int selected_tab = 0; // last drawn tab: 0 Console, 1 Profiler
+
+  ImGui::SetNextWindowSize(ImVec2(940, 620), ImGuiCond_FirstUseEver);
+  if (!ImGui::Begin("wmtk", &g_show_overlay, ImGuiWindowFlags_MenuBar)) {
+    ImGui::End();
+    return;
+  }
+
+  // Menu bar: View (extra inline padding via label spaces — menubar
+  // items auto-fit their label, so padding stays symmetric; padded
+  // popup window), then Options (auto-fit, label symmetric/centered)
+  if (ImGui::BeginMenuBar()) {
+    const float view_pad = ImGui::GetStyle().FramePadding.x * 2.0f;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(view_pad, view_pad * 0.75f));
+    if (ImGui::BeginMenu("  View  ")) {
+      ImGui::MenuItem("Console", nullptr, &show_console_tab);
+      ImGui::MenuItem("Profiler", nullptr, &show_profiler_tab);
+      if (ImGui::BeginMenu("Mods")) {
+        bool any = false;
+        for (auto &mh : g_mod_hooks) {
+          if (!mh.has[hook_index(HookId::ImGui)])
+            continue; // only mods drawing ImGui get a toggle
+          any = true;
+          ImGui::MenuItem(mh.name.empty() ? "(unnamed)" : mh.name.c_str(),
+                          nullptr, &mh.imgui_enabled);
+        }
+        if (!any)
+          ImGui::MenuItem("(none)", nullptr, false, false);
+        ImGui::EndMenu();
+      }
+      ImGui::EndMenu();
+    }
+    ImGui::PopStyleVar();
+    ui::console::draw_options();
+    ImGui::EndMenuBar();
+  }
+
+  const int tab_req = ui::profiler::take_tab_request();
+  bool force_console = false, force_profiler = false;
+  if (tab_req == 0) {
+    show_console_tab = true;
+    force_console = true;
+  } else if (tab_req == 1) {
+    show_profiler_tab = true;
+    force_profiler = true;
+  }
+  // A tab hidden this frame cannot stay selected: fall back to the other
+  if (!show_console_tab && selected_tab == 0 && show_profiler_tab)
+    force_profiler = true;
+  if (!show_profiler_tab && selected_tab == 1 && show_console_tab)
+    force_console = true;
+
+  bool profiler_tab = false;
+  if (ImGui::BeginTabBar("##MainTabs")) {
+    if (show_console_tab &&
+        ImGui::BeginTabItem("Console", nullptr,
+                            force_console ? ImGuiTabItemFlags_SetSelected
+                                          : 0)) {
+      selected_tab = 0;
+      ui::console::draw_tab();
+      ImGui::EndTabItem();
+    }
+    if (show_profiler_tab &&
+        ImGui::BeginTabItem("Profiler", nullptr,
+                            force_profiler ? ImGuiTabItemFlags_SetSelected
+                                           : 0)) {
+      selected_tab = 1;
+      profiler_tab = true;
+      ui::profiler::draw_tab();
+      ImGui::EndTabItem();
+    }
+    ImGui::EndTabBar();
+  }
+  ui::profiler::g_visible = profiler_tab;
+
+  ImGui::End();
+  ui::console::draw_popup();
+}
+
 } // namespace
 
 namespace ui {
@@ -294,15 +382,14 @@ void frame(bool scripts_loaded) {
   poll_imgui_mouse();
   ImGui::NewFrame();
 
-  if (g_show_overlay) {
-    ui::console::draw();
-    ui::profiler::draw();
-  }
+  if (g_show_overlay)
+    draw_overlay_window();
 
-  // Lua UI hook: mods draw ImGui widgets here (wmtk.ui bindings). Runs
-  // every rendered frame so mods can do always-on HUDs too
+  // Lua UI hook: mods draw ImGui widgets here (wmtk.ui bindings).
+  // call_lua only dispatches while the overlay is shown and the mod is
+  // enabled (View > Mods), so no always-on HUDs with the overlay closed
   if (scripts_loaded)
-    call_lua("on_imgui");
+    call_lua(HookId::ImGui);
 
   // Rendering
   ImGui::EndFrame();
@@ -341,7 +428,7 @@ void shutdown() {
 
 bool is_ready() { return g_imgui_ready; }
 
-bool imgui_active() { return g_show_overlay || has_lua_hook("on_imgui"); }
+bool imgui_active() { return g_show_overlay; }
 
 bool device_ready() {
   return g_dx9_state.last_state == WMTKDX9DeviceState::Ready &&

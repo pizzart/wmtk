@@ -138,15 +138,51 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.resolve_handle",
-        "wmtk.resolve_handle(h: number) -> any",
+        "wmtk.resolve_handle(h: number|table) -> any",
     },
     {
         "wmtk.addr",
-        "wmtk.addr(name: WmtkNamedAddress) -> number",
+        "wmtk.addr(name: number|table|WmtkNamedAddress) -> number",
     },
     {
         "wmtk.ptr",
-        "wmtk.ptr(name: WmtkNamedAddress) -> number",
+        "wmtk.ptr(name: number|table|WmtkNamedAddress) -> number",
+    },
+    {
+        "wmtk.field_ptr",
+        "wmtk.field_ptr(ptr: number|table, field: "
+        "WmtkStructField|WmtkVar|table|string|number, field_name: string) -> "
+        "number",
+    },
+    {
+        "wmtk.field_get",
+        "wmtk.field_get(ptr: number|table, field: "
+        "WmtkStructField|WmtkVar|table|string|number, field_name: string) -> "
+        "number",
+    },
+    {
+        "wmtk.g.tsc_state",
+        "wmtk.g.tsc_state() -> any",
+    },
+    {
+        "wmtk.g.g_scriptManager",
+        "wmtk.g.g_scriptManager() -> any",
+    },
+    {
+        "wmtk.g.gData",
+        "wmtk.g.gData() -> any",
+    },
+    {
+        "wmtk.g.renderer",
+        "wmtk.g.renderer() -> any",
+    },
+    {
+        "wmtk.g.split_mgr",
+        "wmtk.g.split_mgr() -> any",
+    },
+    {
+        "wmtk.g.fade_mgr",
+        "wmtk.g.fade_mgr() -> any",
     },
     {
         "wmtk.hwnd",
@@ -158,39 +194,39 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.mem.read_u8",
-        "wmtk.mem.read_u8(a: number) -> number",
+        "wmtk.mem.read_u8(a: number|table) -> number",
     },
     {
         "wmtk.mem.read_u16",
-        "wmtk.mem.read_u16(a: number) -> number",
+        "wmtk.mem.read_u16(a: number|table) -> number",
     },
     {
         "wmtk.mem.read_u32",
-        "wmtk.mem.read_u32(a: number) -> number",
+        "wmtk.mem.read_u32(a: number|table) -> number",
     },
     {
         "wmtk.mem.read_i32",
-        "wmtk.mem.read_i32(a: number) -> number",
+        "wmtk.mem.read_i32(a: number|table) -> number",
     },
     {
         "wmtk.mem.read_f32",
-        "wmtk.mem.read_f32(a: number) -> number",
+        "wmtk.mem.read_f32(a: number|table) -> number",
     },
     {
         "wmtk.mem.read_f64",
-        "wmtk.mem.read_f64(a: number) -> number",
+        "wmtk.mem.read_f64(a: number|table) -> number",
     },
     {
         "wmtk.mem.read_ptr",
-        "wmtk.mem.read_ptr(a: number) -> number",
+        "wmtk.mem.read_ptr(a: number|table) -> number",
     },
     {
         "wmtk.mem.read_str",
-        "wmtk.mem.read_str(a: number, maxlen: number?) -> string",
+        "wmtk.mem.read_str(a: number|table, maxlen: number?) -> string",
     },
     {
         "wmtk.mem.read_bytes",
-        "wmtk.mem.read_bytes(a: number, n: number) -> string",
+        "wmtk.mem.read_bytes(a: number|table, n: number) -> string",
     },
     {
         "wmtk.mem.scan_f32",
@@ -204,35 +240,35 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "wmtk.mem.write_u8",
-        "wmtk.mem.write_u8(a: number, v: number) -> number",
+        "wmtk.mem.write_u8(a: number|table, v: number|table) -> number",
     },
     {
         "wmtk.mem.write_u16",
-        "wmtk.mem.write_u16(a: number, v: number) -> number",
+        "wmtk.mem.write_u16(a: number|table, v: number|table) -> number",
     },
     {
         "wmtk.mem.write_u32",
-        "wmtk.mem.write_u32(a: number, v: number) -> number",
+        "wmtk.mem.write_u32(a: number|table, v: number|table) -> number",
     },
     {
         "wmtk.mem.write_i32",
-        "wmtk.mem.write_i32(a: number, v: number) -> number",
+        "wmtk.mem.write_i32(a: number|table, v: number|table) -> number",
     },
     {
         "wmtk.mem.write_f32",
-        "wmtk.mem.write_f32(a: number, v: number) -> number",
+        "wmtk.mem.write_f32(a: number|table, v: number) -> number",
     },
     {
         "wmtk.mem.write_f64",
-        "wmtk.mem.write_f64(a: number, v: number) -> number",
+        "wmtk.mem.write_f64(a: number|table, v: number) -> number",
     },
     {
         "wmtk.mem.write_ptr",
-        "wmtk.mem.write_ptr(a: number, v: number) -> number",
+        "wmtk.mem.write_ptr(a: number|table, v: number|table) -> number",
     },
     {
         "wmtk.mem.write_bytes",
-        "wmtk.mem.write_bytes(a: number, s: string) -> boolean",
+        "wmtk.mem.write_bytes(a: number|table, s: string) -> boolean",
     },
     {
         "wmtk.world.get_current",
@@ -249,10 +285,6 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     {
         "wmtk.thread._sleep",
         "wmtk.thread._sleep(sec: number)",
-    },
-    {
-        "wmtk.g.tsc_state",
-        "wmtk.g.tsc_state() -> number",
     },
     {
         "wmtk.input.block",
@@ -282,55 +314,55 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "asm.jmp",
-        "asm.jmp(site: number, target: number) -> string",
+        "asm.jmp(site: number|table, target: number|table) -> string",
     },
     {
         "asm.jz",
-        "asm.jz(site: number, target: number) -> string",
+        "asm.jz(site: number|table, target: number|table) -> string",
     },
     {
         "asm.jb",
-        "asm.jb(site: number, target: number) -> string",
+        "asm.jb(site: number|table, target: number|table) -> string",
     },
     {
         "asm.jnz",
-        "asm.jnz(site: number, target: number) -> string",
+        "asm.jnz(site: number|table, target: number|table) -> string",
     },
     {
         "asm.jne",
-        "asm.jne(site: number, target: number) -> string",
+        "asm.jne(site: number|table, target: number|table) -> string",
     },
     {
         "asm.jae",
-        "asm.jae(site: number, target: number) -> string",
+        "asm.jae(site: number|table, target: number|table) -> string",
     },
     {
         "asm.ja",
-        "asm.ja(site: number, target: number) -> string",
+        "asm.ja(site: number|table, target: number|table) -> string",
     },
     {
         "asm.jbe",
-        "asm.jbe(site: number, target: number) -> string",
+        "asm.jbe(site: number|table, target: number|table) -> string",
     },
     {
         "asm.jl",
-        "asm.jl(site: number, target: number) -> string",
+        "asm.jl(site: number|table, target: number|table) -> string",
     },
     {
         "asm.jge",
-        "asm.jge(site: number, target: number) -> string",
+        "asm.jge(site: number|table, target: number|table) -> string",
     },
     {
         "asm.jle",
-        "asm.jle(site: number, target: number) -> string",
+        "asm.jle(site: number|table, target: number|table) -> string",
     },
     {
         "asm.jg",
-        "asm.jg(site: number, target: number) -> string",
+        "asm.jg(site: number|table, target: number|table) -> string",
     },
     {
         "asm.call",
-        "asm.call(site: number, target: number) -> string",
+        "asm.call(site: number|table, target: number|table) -> string",
     },
     {
         "asm.test",
@@ -342,19 +374,19 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "asm.mov_mem",
-        "asm.mov_mem(base: string, disp: number, imm: number) -> string",
+        "asm.mov_mem(base: string, disp: number, imm: number|table) -> string",
     },
     {
         "asm.mov_imm",
-        "asm.mov_imm(dst: string, imm: number) -> string",
+        "asm.mov_imm(dst: string, imm: number|table) -> string",
     },
     {
         "asm.mov_abs",
-        "asm.mov_abs(dst: string, addr: number) -> string",
+        "asm.mov_abs(dst: string, addr: number|table) -> string",
     },
     {
         "asm.mov_abs_al",
-        "asm.mov_abs_al(addr: number) -> string",
+        "asm.mov_abs_al(addr: number|table) -> string",
     },
     {
         "asm.mov_store",
@@ -362,7 +394,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "asm.mov_store_abs",
-        "asm.mov_store_abs(addr: number, src: string) -> string",
+        "asm.mov_store_abs(addr: number|table, src: string) -> string",
     },
     {
         "asm.mov_store_imm8",
@@ -370,7 +402,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "asm.mov_store_abs_imm8",
-        "asm.mov_store_abs_imm8(addr: number, imm: number) -> string",
+        "asm.mov_store_abs_imm8(addr: number|table, imm: number) -> string",
     },
     {
         "asm.movzx",
@@ -378,7 +410,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "asm.movzx_abs",
-        "asm.movzx_abs(dst: string, addr: number) -> string",
+        "asm.movzx_abs(dst: string, addr: number|table) -> string",
     },
     {
         "asm.lea",
@@ -467,7 +499,7 @@ inline constexpr LuaSignature kLuaSignatures[] = {
     },
     {
         "asm.u32",
-        "asm.u32(n: number) -> string",
+        "asm.u32(n: number|table) -> string",
     },
     {
         "asm.hex",
@@ -481,6 +513,12 @@ inline constexpr LuaSignature kLuaSignatures[] = {
         "mixin.inject",
         "mixin.inject(target: number|WmtkNamedAddress, spec: WmtkInjectSpec, "
         "fn: fun(ctx: WmtkMixinCtx)) -> any",
+    },
+    {
+        "mixin.guard",
+        "mixin.guard(target: number|WmtkNamedAddress, spec: WmtkInjectSpec, "
+        "guard: table<string, WmtkGuardCheck>, fn: fun(ctx: WmtkMixinCtx)?) -> "
+        "any",
     },
     {
         "mixin.inject_c",

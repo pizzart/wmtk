@@ -1,5 +1,0 @@
-markupsafe
-breathe
-six
-sphinx-rtd-theme
-sphinx

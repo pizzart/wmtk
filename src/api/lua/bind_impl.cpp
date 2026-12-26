@@ -27,6 +27,7 @@
 #include "api/common/mem_scan.h"
 #include "api/common/snippets.h"
 #include "api/lua/bind_impl.h"
+#include "api/lua/lua_state.h"
 #include "core/addr.h"
 #include "core/mem.h"
 
@@ -123,18 +124,24 @@ sol::object load_snip_impl(sol::this_state ts, const std::string &name) {
   }
   const int base = lua_gettop(L);
   const std::string srcname = "@.wmtk/snips/" + name;
+  lua_pushcfunction(L, &lua_state::traceback_msgh);
+  const int msgh = lua_gettop(L);
   if (luaL_loadbufferx(L, text->data(), text->size(), srcname.c_str(),
                        nullptr) != LUA_OK) {
-    lua_pop(L, 1);
+    const char *err = lua_tostring(L, -1);
+    SPDLOG_WARN("wmtk.load_snip('{}'):\n{}", name,
+                err != nullptr ? err : "(lua error)");
+    lua_settop(L, base);
     return sol::make_object(lua, *text);
   }
-  if (lua_pcall(L, 0, LUA_MULTRET, 0) != LUA_OK) {
+  if (lua_pcall(L, 0, LUA_MULTRET, msgh) != LUA_OK) {
     const char *err = lua_tostring(L, -1);
-    SPDLOG_WARN("wmtk.load_snip('{}'): {}", name,
+    SPDLOG_WARN("wmtk.load_snip('{}'):\n{}", name,
                 err != nullptr ? err : "(lua error)");
-    lua_pop(L, 1);
+    lua_settop(L, base);
     return sol::make_object(lua, sol::nil);
   }
+  lua_remove(L, msgh);
   const int nret = lua_gettop(L) - base;
   if (nret <= 0) {
     return sol::make_object(lua, true);
@@ -188,7 +195,8 @@ void tick_deferred(sol::state &lua) {
     auto r = resume(dc.co);
     if (!r.valid()) {
       auto err = r.get<sol::error>();
-      SPDLOG_ERROR("wmtk.defer: resume crashed: {}", err.what());
+      SPDLOG_ERROR("wmtk.defer: resume crashed: {}\n  lua stack:\n{}",
+                   err.what(), lua_state::stack_str(lua.lua_state(), 16, 0));
       g_deferred.erase(g_deferred.begin() + static_cast<long>(i));
       continue;
     }
@@ -248,26 +256,263 @@ sol::table scan_pattern_impl(sol::state_view lua, double x, double y, double z,
 
 sol::object defer_impl(sol::this_state ts, const sol::object &fn) {
   auto lua = sol::state_view(ts);
+  // Wrap fn in xpcall(debug.traceback) so coroutine errors carry the
+  // full Lua stack; yields pass through xpcall on LuaJIT unchanged.
+  auto wrap_tb = [&lua](const sol::object &f) -> sol::object {
+    lua_State *L = lua.lua_state();
+    const int base = lua_gettop(L);
+    sol::object wrapped = f;
+    if (luaL_loadstring(L, "return function(f)\n"
+                           "  return function(...)\n"
+                           "    local function h(m) return "
+                           "debug.traceback(m, 2) end\n"
+                           "    local r = { xpcall(f, h, ...) }\n"
+                           "    if not r[1] then error(r[2], 0) end\n"
+                           "    return unpack(r, 2)\n"
+                           "  end\n"
+                           "end") == LUA_OK &&
+        lua_pcall(L, 0, 1, 0) == LUA_OK) {
+      f.push();
+      if (lua_pcall(L, 1, 1, 0) == LUA_OK)
+        wrapped = sol::object(L, -1);
+    }
+    lua_settop(L, base);
+    return wrapped;
+  };
   sol::object co;
   if (fn.is<string>()) {
     auto lr = lua.load(fn.as<string>());
     if (!lr.valid()) {
       auto err = lr.get<sol::error>();
-      SPDLOG_WARN("wmtk.defer: load failed: {}", err.what());
+      SPDLOG_WARN("wmtk.defer: load failed: {}\n  lua stack:\n{}", err.what(),
+                  lua_state::stack_str(lua.lua_state(), 16, 0));
       return sol::object();
     }
     // protected_function owns a registry ref - must stay alive through
     // coroutine.create (the coroutine then holds its own reference)
     sol::protected_function pf = lr.get<sol::protected_function>();
-    co = lua["coroutine"]["create"](pf);
+    sol::object wrapped = wrap_tb(sol::object(pf));
+    co = lua["coroutine"]["create"](wrapped);
   } else if (fn.is<sol::function>()) {
-    co = lua["coroutine"]["create"](fn);
+    sol::object wrapped = wrap_tb(fn);
+    co = lua["coroutine"]["create"](wrapped);
   } else {
     SPDLOG_WARN("wmtk.thread.defer: expected function or code string");
     return sol::object();
   }
   g_deferred.push_back({co, 0.0});
   return co;
+}
+
+namespace {
+
+struct FieldInfo {
+  uint32_t offset = 0;
+  string type = "uint32_t";
+  bool ok = false;
+  bool absolute = false; // offset holds a preferred VA (var descriptor)
+};
+
+// Unique struct field by bare field name (ambiguous names rejected)
+const we::StructField *find_field_by_name(const string &name) {
+  const we::StructField *hit = nullptr;
+  for (const auto &f : we::kStructFields) {
+    if (name == f.field_name) {
+      if (hit != nullptr)
+        return nullptr;
+      hit = &f;
+    }
+  }
+  return hit;
+}
+
+// Field arg forms:
+// - wmtk.structs.<Class>.<field> table ({struct=, field=, offset=, type=})
+// - wmtk.vars.* var table ({name=, address=, type=}): absolute preferred
+//   VA, or bare field-name lookup when no address key
+// - "Class.field" / "Class::field" string, or bare field name (unique)
+// - raw byte offset number (type defaults uint32_t)
+FieldInfo parse_field(const sol::object &field) {
+  FieldInfo info;
+  if (field.is<sol::table>()) {
+    sol::table t = field.as<sol::table>();
+    sol::object off = t["offset"];
+    sol::object addr = t["address"];
+    sol::object typ = t["type"];
+    if (typ.valid() && typ.is<string>() && typ.as<string>() != "global" &&
+        typ.as<string>() != "local")
+      info.type = typ.as<string>();
+    if (off.valid() && (off.is<double>() || off.is<int64_t>())) {
+      info.offset = static_cast<uint32_t>(as_addr(off));
+      info.ok = true;
+      return info;
+    }
+    if (addr.valid() && (addr.is<double>() || addr.is<int64_t>())) {
+      info.offset = static_cast<uint32_t>(as_addr(addr));
+      info.absolute = true;
+      info.ok = true;
+      return info;
+    }
+    sol::object sname = t["struct"];
+    sol::object fname = t["field"];
+    if (sname.valid() && fname.valid() && sname.is<string>() &&
+        fname.is<string>()) {
+      if (const we::StructField *f = we::find_struct_field(
+              sname.as<string>().c_str(), fname.as<string>().c_str())) {
+        info.offset = f->offset;
+        info.type = f->type;
+        info.ok = true;
+      }
+      return info;
+    }
+    sol::object name = t["name"];
+    if (name.valid() && name.is<string>()) {
+      if (const we::StructField *f = find_field_by_name(name.as<string>())) {
+        info.offset = f->offset;
+        info.type = f->type;
+        info.ok = true;
+      }
+    }
+    return info;
+  }
+  if (field.is<string>()) {
+    string s = field.as<string>();
+    std::size_t sep = s.rfind('.');
+    std::size_t sep_len = 1;
+    if (sep == string::npos) {
+      sep = s.rfind("::");
+      sep_len = 2;
+    }
+    if (sep != string::npos) {
+      if (const we::StructField *f = we::find_struct_field(
+              s.substr(0, sep).c_str(), s.substr(sep + sep_len).c_str())) {
+        info.offset = f->offset;
+        info.type = f->type;
+        info.ok = true;
+      }
+      return info;
+    }
+    if (const we::StructField *f = find_field_by_name(s)) {
+      info.offset = f->offset;
+      info.type = f->type;
+      info.ok = true;
+    }
+    return info;
+  }
+  if (field.is<double>() || field.is<int64_t>()) {
+    info.offset = static_cast<uint32_t>(as_addr(field));
+    info.ok = true;
+  }
+  return info;
+}
+
+// Three-arg forms: (base, wmtk.structs.<Class> table, "field") and
+// (base, "Class", "field"). Falls back to parsing `field` alone.
+FieldInfo parse_field_args(const sol::object &field, const sol::object &extra) {
+  if (extra.valid() && extra.is<string>()) {
+    string fname = extra.as<string>();
+    if (field.is<sol::table>()) {
+      sol::object sub = field.as<sol::table>()[fname];
+      if (sub.valid())
+        return parse_field(sub);
+    } else if (field.is<string>()) {
+      if (const we::StructField *f = we::find_struct_field(
+              field.as<string>().c_str(), fname.c_str())) {
+        FieldInfo info;
+        info.offset = f->offset;
+        info.type = f->type;
+        info.ok = true;
+        return info;
+      }
+    }
+  }
+  return parse_field(field);
+}
+
+} // namespace
+
+double field_ptr_impl(const sol::object &ptr, const sol::object &field,
+                      const sol::object &extra) {
+  if (!field.valid() && !extra.valid()) {
+    // Single-arg: descriptor alone (var table -> its address, field
+    // table -> its offset)
+    FieldInfo info = parse_field(ptr);
+    if (!info.ok)
+      return 0.0;
+    return info.absolute ? to_num(pref_to_runtime(info.offset))
+                         : to_num(info.offset);
+  }
+  uintptr_t base = as_addr(ptr);
+  FieldInfo info = parse_field_args(field, extra);
+  if (!info.ok || (base == 0 && !info.absolute))
+    return 0.0;
+  return info.absolute ? to_num(pref_to_runtime(info.offset))
+                       : to_num(base + info.offset);
+}
+
+// Field value by declared type (pointer types read as uintptr_t, unknown
+// types as uint32_t); 0 on unreadable/invalid, like wmtk.mem reads
+double field_get_impl(const sol::object &ptr, const sol::object &field,
+                      const sol::object &extra) {
+  FieldInfo info;
+  uintptr_t addr = 0;
+  if (!field.valid() && !extra.valid()) {
+    // Single-arg: descriptor alone (var table -> value at its address,
+    // field table -> value at its offset from base 0)
+    info = parse_field(ptr);
+    if (!info.ok)
+      return 0.0;
+    addr = info.absolute ? pref_to_runtime(info.offset) : info.offset;
+  } else {
+    uintptr_t base = as_addr(ptr);
+    info = parse_field_args(field, extra);
+    if (!info.ok || (base == 0 && !info.absolute))
+      return 0.0;
+    addr = info.absolute ? pref_to_runtime(info.offset) : base + info.offset;
+  }
+  const string &t = info.type;
+  if (t == "float") {
+    float v = 0;
+    return mem_read(addr, v) ? static_cast<double>(v) : 0.0;
+  }
+  if (t == "double") {
+    double v = 0;
+    return mem_read(addr, v) ? v : 0.0;
+  }
+  if (t == "bool" || t == "uint8_t" || t == "char") {
+    uint8_t v = 0;
+    return mem_read(addr, v) ? static_cast<double>(v) : 0.0;
+  }
+  if (t == "int8_t") {
+    int8_t v = 0;
+    return mem_read(addr, v) ? static_cast<double>(v) : 0.0;
+  }
+  if (t == "uint16_t") {
+    uint16_t v = 0;
+    return mem_read(addr, v) ? static_cast<double>(v) : 0.0;
+  }
+  if (t == "int16_t") {
+    int16_t v = 0;
+    return mem_read(addr, v) ? static_cast<double>(v) : 0.0;
+  }
+  if (t == "int32_t" || t == "int") {
+    int32_t v = 0;
+    return mem_read(addr, v) ? static_cast<double>(v) : 0.0;
+  }
+  if (t == "uint64_t") {
+    uint64_t v = 0;
+    return mem_read(addr, v) ? static_cast<double>(v) : 0.0;
+  }
+  if (t == "int64_t") {
+    int64_t v = 0;
+    return mem_read(addr, v) ? static_cast<double>(v) : 0.0;
+  }
+  if (t.find('*') != string::npos) {
+    uintptr_t v = 0;
+    return mem_read(addr, v) ? to_num(v) : 0.0;
+  }
+  uint32_t v = 0;
+  return mem_read(addr, v) ? static_cast<double>(v) : 0.0;
 }
 
 } // namespace wmtk_bind

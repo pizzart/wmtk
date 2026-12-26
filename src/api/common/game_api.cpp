@@ -218,11 +218,12 @@ int menu_dialog_count() {
 }
 
 // --- World detection
-// Resolve game_data+0x4d4 via the level manager (HandleManager_Z::GetPtr) - the
-// path SetSPLIT/AddGamePlayer use. Menu reads "MENU"
+// Resolve g_scriptManager+0x4d4 via the handle manager
+// (HandleManager_Z::GetPtr)
+// - the path SetSPLIT/AddGamePlayer use. Menu reads "MENU"
 
-// The live world object (resolve of game_data+0x4d4), or 0 when no level is
-// loaded / the engine isn't up yet
+// The live world object (resolve of g_scriptManager+0x4d4), or 0 when no level
+// is loaded / the engine isn't up yet
 uintptr_t current_world_obj() {
   void *gd = we::game_data();
   if (gd == nullptr || we::level() == nullptr || we::resolve_handle == nullptr)

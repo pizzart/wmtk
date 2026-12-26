@@ -21,12 +21,41 @@
 
 #include "core/addr.h"
 
-// Accept integer or number; Lua numbers are doubles, addresses < 2^53
+// Preferred-image VA -> runtime address (identity outside the exe image)
+inline uintptr_t pref_to_runtime(uintptr_t va) {
+  if (!we::resolve_exe_module() || we::g_exe_size == 0)
+    return va;
+  if (va >= 0x400000 && va - 0x400000 < we::g_exe_size)
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    return reinterpret_cast<uintptr_t>(we::at(va));
+  return va;
+}
+
+// Accept integer, number, or descriptor table; Lua numbers are doubles,
+// addresses < 2^53. Tables: var descriptors (wmtk.vars.*, {name=, address=,
+// type=}) resolve via address (preferred VA) or name lookup; field
+// descriptors (wmtk.structs.*, {struct=, field=, offset=, type=}) yield
+// their byte offset (only meaningful to offset-taking callers)
 inline uintptr_t as_addr(const sol::object &obj) {
   if (obj.is<double>())
     return static_cast<uintptr_t>(obj.as<double>());
   if (obj.is<int64_t>())
     return static_cast<uintptr_t>(obj.as<int64_t>());
+  if (obj.is<sol::table>()) {
+    sol::table t = obj.as<sol::table>();
+    sol::object addr = t["address"];
+    if (addr.valid() && (addr.is<double>() || addr.is<int64_t>()))
+      return pref_to_runtime(static_cast<uintptr_t>(addr.as<double>()));
+    sol::object off = t["offset"];
+    if (off.valid() && (off.is<double>() || off.is<int64_t>()))
+      return static_cast<uintptr_t>(off.as<double>());
+    sol::object name = t["name"];
+    if (name.valid() && name.is<std::string>()) {
+      if (const we::NamedAddress *e =
+              we::find_named(name.as<std::string>().c_str()))
+        return pref_to_runtime(e->va);
+    }
+  }
   return 0;
 }
 
