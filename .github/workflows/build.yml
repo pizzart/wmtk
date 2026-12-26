@@ -96,8 +96,8 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        if gh release view nightly >/dev/null 2>&1; then
-          gh release upload nightly dist/wmtk-dinput8.zip --clobber
+        if gh release view nightly -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          gh release upload nightly dist/wmtk-dinput8.zip -R "$GITHUB_REPOSITORY" --clobber
         else
-          gh release create nightly dist/wmtk-dinput8.zip --title nightly --prerelease --target "$GITHUB_SHA"
+          gh release create nightly dist/wmtk-dinput8.zip -R "$GITHUB_REPOSITORY" --title nightly --prerelease --target "$GITHUB_SHA"
         fi
