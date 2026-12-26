@@ -35,11 +35,8 @@ wmtk.exec("SwitchGameToMUlti TU_EARTH 2")  -- run a TSC command
 wmtk.engine_ready()                        -- are engine globals live
 wmtk.current_world()                       -- active level name (nil if unknown)
 wmtk.addr("tsc_state")                     -- virtual address of a named global/function
-wmtk.ptr("tsc_state")                      -- dereferenced pointer
-wmtk.g.level()                             -- current level record object
+wmtk.ptr(wmtk.vars.g.tsc_state)                      -- dereferenced pointer
 wmtk.mem.read_u32(addr) / write_u32(addr, v) / read_str / read_bytes ...
-wmtk.patch.jmp/jz/nop/u32/hex(...)         -- x86 asm instruction encoders
-wmtk.patch.code_cave(n)                    -- executable scratch space
 wmtk.hwnd() / wmtk.d3d_device()            -- direct3d helpers
 ```
 
@@ -47,7 +44,9 @@ Check [.lua](./.lua) for LuaLS definition files (auto-generated).
 
 Mod logic can live either in Lua files or in C/C++/Rust/etc. (compiled into DLLs), but the mod initialization is always in Lua.
 
-Also check [wmtk-coop](../wmtk-coop) for an example on how to write and build mods.
+See the [wiki](https://github.com/pizzart/wmtk/wiki) for more info.
+
+Also check [wmtk-coop](https://github.com/pizzart/wmtk-coop) for an example on how to write and build mods.
 
 ## C API
 
@@ -57,7 +56,7 @@ Check [header files](./include/wmtk).
 
 ### Windows
 
-Build same as fmtk (widberg-toolchain LLVM clang-cl + Ninja). Github Actions build available.
+Build same as fmtk (widberg-toolchain LLVM clang-cl + Ninja). Github Actions build available, published to nightly releases: <https://github.com/pizzart/wmtk/releases/tag/nightly>.
 
 ### Linux (cross-compile)
 
